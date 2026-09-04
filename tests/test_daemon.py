@@ -346,49 +346,48 @@ class ReadAccessTests(unittest.TestCase):
         now[0] += 10 ** 6
         self.assertTrue(service.reap_if_idle(), "a detached subscriber still pinned the reaper")
 
-    def test_subscribe_checks_and_attaches_atomically(self):
-        # If the check and the append are separate acquisitions, a logout landing
-        # between them attaches a subscriber to a session nobody authorized.
-        #
-        # Weak guard, empirically: reverted subscribe() to the pre-fix
-        # two-acquisition form (_require_owner(peer); ...; add_subscriber())
-        # and ran this test 20 times -- 0/20 failed. The barrier only
-        # synchronizes the start of the race; it does not force the logout's
-        # internal lock acquisition to land inside subscribe()'s window, so
-        # on this machine the two threads never actually interleave badly
-        # within 20 tries. Left as documentation, not tightened to go red --
-        # do not treat a pass here as proof the atomicity fix is unnecessary.
+    def test_subscribe_cannot_attach_around_a_logout(self):
+        # Forced interleaving, not a hope: the ownership check blocks, and a logout
+        # runs on another thread while it is blocked. If the check and the append
+        # are separate lock acquisitions, the logout completes in between and the
+        # subscriber lands in a session nobody authorized it against.
         import threading
         service = make_service()
         service.call("login", CREDS, ALICE)
-        barrier = threading.Barrier(2, timeout=5)
 
-        def logout_soon():
-            barrier.wait()
-            service.call("logout", {}, ALICE)
+        checking = threading.Event()
+        proceed = threading.Event()
+        original = service._require_owner
 
-        helper = threading.Thread(target=logout_soon, daemon=True)
-        helper.start()
-        barrier.wait()
-        try:
-            sub = service.subscribe(ALICE)
-        except Talk2MError:
-            sub = None          # lost the race cleanly, which is the correct outcome
-        else:
-            # subscribe() attaches under the same lock as the ownership check
-            # (Fix 1), so if it did not raise, the attach already happened at
-            # the moment it returned. Checking this only after the concurrent
-            # logout has also fully finished (it unconditionally clears
-            # _subscribers on the way out, same as any other logout) would
-            # make this branch impossible to observe rather than racy.
-            self.assertIn(sub, service._subscribers,
-                          "subscribe returned a subscriber that was not attached")
-        helper.join(5)
+        def blocking_require_owner(peer):
+            result = original(peer)
+            checking.set()
+            proceed.wait(5)
+            return result
+
+        service._require_owner = blocking_require_owner
+        attached = []
+        subscriber = threading.Thread(
+            target=lambda: attached.append(service.subscribe(ALICE)), daemon=True)
+        subscriber.start()
+        self.assertTrue(checking.wait(5), "the ownership check never ran")
+
+        logout = threading.Thread(
+            target=lambda: service.call("logout", {}, ALICE), daemon=True)
+        logout.start()
+        logout.join(0.5)          # blocked on the lock if subscribe holds it
+        proceed.set()
+        subscriber.join(5)
+        logout.join(5)
+        service._require_owner = original
+
+        self.assertEqual(service._subscribers, [],
+                         "a subscription attached around a logout survived it")
         service.call("login", dict(CREDS, password="bobs"), BOB)
         service.call("connect", {"device": "MACHINE-042"}, BOB)
-        if sub is not None:
-            self.assertIsNone(sub.get(0),
-                              "a subscription attached around a logout saw the next session")
+        self.assertTrue(attached, "subscribe did not return")
+        self.assertIsNone(attached[0].get(0),
+                          "the stale subscription received the next owner's events")
 
     def test_a_subscription_made_during_a_reap_does_not_survive_it(self):
         # reap_if_idle releases the lock across backend.logout(), and the owner is
