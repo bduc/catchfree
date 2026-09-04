@@ -1268,8 +1268,10 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: `talk2m.protocol.Talk2M`, `talk2m.vpn` (all of Task 3 and 4), `talk2m.errors`.
-- Produces: `State` (str constants `IDLE`, `AUTHENTICATED`, `CONNECTING`, `CONNECTED`,
-  `DISCONNECTING`); `Event(step, status, message, detail)` NamedTuple where `status` is
+- Produces: `State` (str constants `IDLE`, `CONNECTING`, `CONNECTED`, `DISCONNECTING` — the
+  `AUTHENTICATING`/`AUTHENTICATED` states in the design doc's §2 machine belong to the daemon,
+  which owns login; `ConnectSession` never authenticates, so those constants would be dead here);
+  `Event(step, status, message, detail)` NamedTuple where `status` is
   `"start"|"ok"|"fail"` and `step` is one of `"endpoint"`, `"tunnel"`, `"registered"`, `"device"`,
   `"route"`; `STEPS` — the five in order; `ConnectSession(api, on_event=None, tunnel_starter=None,
   route_applier=None, local_nets=None, workdir_factory=None, poll_interval=0.25, poll_timeout=60)`
@@ -1861,6 +1863,34 @@ Run: `python3 -m unittest tests.test_session -v`
 Expected: PASS, 15 tests. The two `TunnelDeathTests` involve threads — if either hangs rather
 than fails, the pump is holding `_lock` while the main thread waits on it, which means `_teardown`
 grew a `join`.
+
+**Amendments from review.** The code above is the starting point; review found five defects in it,
+all fixed in `fef7e0d` and `c4281e1`. The shipped `talk2m/session.py` is authoritative. What changed
+and why, so none of it gets undone later:
+
+1. **`_teardown` catches `Exception`, not `Talk2MError`.** `protocol.py` wraps only
+   `xmlrpc.client.Fault`; `OSError`, `ssl.SSLError` and `ProtocolError` arrive raw — and teardown is
+   exactly when the link is likely broken. As written, a connection reset left openvpn running and
+   the OpenVPN private key on disk, and wedged the session in `DISCONNECTING`.
+2. **`disconnectDevice` and `closeUserTunnel` get separate `try` blocks.** `PROTOCOL.md` §3 step 8
+   needs both; a device that is already gone must not cost us the user tunnel, which would otherwise
+   stay registered on the account.
+3. **`status()` takes the lock and binds the tunnel once.** It was the only public method not
+   holding it, and it read `self._tunnel` twice per field — the pump nulls that attribute during
+   teardown, so a polling front-end could hit `AttributeError`. It also returns a copy of the device
+   dict, which is otherwise the same object `Talk2M.startup["deviceInfos"]` holds.
+4. **`_emit` guards the listener callback.** An exception in a front-end handler ran on the pump
+   thread and killed it, after which nothing drained openvpn's stdout — reintroducing the exact
+   freeze the pump exists to prevent.
+5. **`_wait_until_registered` checks the tunnel first, before Talk2M's view of it.** Talk2M's status
+   lags reality by seconds, so it can report the tunnel online after our openvpn has exited; testing
+   its view first meant proceeding to `connectDevice`, which acts on real hardware and disconnects
+   whoever else is on that Talk2M user. `tunnel_timeout` was also dropped — accepted, stored, never
+   read.
+
+The tests moved onto a `SessionTestCase` base whose `make_session` registers
+`self.addCleanup(session.disconnect)`, so a finished test's fixtures are no longer mutable by a
+surviving pump thread for two seconds.
 
 - [ ] **Step 5: Commit**
 
