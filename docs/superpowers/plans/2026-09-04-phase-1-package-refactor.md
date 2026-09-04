@@ -1892,6 +1892,23 @@ The tests moved onto a `SessionTestCase` base whose `make_session` registers
 `self.addCleanup(session.disconnect)`, so a finished test's fixtures are no longer mutable by a
 surviving pump thread for two seconds.
 
+A second review round found three more, fixed in `aaceeec`:
+
+6. **`Tunnel.stop()` gets its own `try`.** It was the last unguarded call in `_teardown`, and it
+   gates removing the private key: `Popen.send_signal` swallows `ProcessLookupError` but not
+   `PermissionError`, which is what an unprivileged parent gets when openvpn was started through
+   sudo or pkexec — the arrangement phase 2 builds. Worse, amendment 1's `finally` made that failure
+   silent, so a retry of `disconnect()` returned immediately and left openvpn unreachable.
+7. **`status()` no longer takes the lock.** `connect()` holds it for the whole sequence, so a
+   front-end polling during a connect blocked for up to `poll_timeout`, and a listener that waited
+   on another thread calling `status()` deadlocked by lock inversion. `_publish()` writes an
+   immutable snapshot under the lock at every transition; `status()` returns a copy of it. Any new
+   state transition must call `_publish()` or the snapshot goes stale.
+8. **The tunnel-death ordering is now pinned by a test.** `test_a_dead_tunnel_stops_us_before_connect_device`
+   uses a Talk2M fake that reports online immediately, so it fails if the checks are swapped back —
+   verified by swapping them and watching it fail. The previous test used a fake that never reported
+   online, making the two orders indistinguishable.
+
 - [ ] **Step 5: Commit**
 
 ```bash
