@@ -8,10 +8,15 @@ frame looks like.
 import json
 import re
 
-# A fleet of a few hundred devices serialises to roughly 100 KB, so a megabyte is
-# generous. The cap exists because an unprivileged client is on the other end and
-# must not be able to make the daemon buffer without limit.
-MAX_LINE = 1 << 20
+from .dump import json_default
+
+# The cap exists because an unprivileged client is on the other end of this socket
+# and must not be able to make the root daemon buffer without limit. 16 MiB is the
+# size, not an arbitrary round number: `dump` is the one call that gets close to
+# it -- a fleet of a few hundred devices, with everything the API exposes for
+# each, serialises to roughly 2 MB -- so this leaves headroom for that to grow
+# well past what any real account has without moving the cap again.
+MAX_LINE = 16 << 20
 
 
 class FrameError(Exception):
@@ -22,9 +27,11 @@ def encode(obj):
     """One frame, newline-terminated.
 
     json.dumps escapes newlines inside strings, so an openvpn log line containing
-    one cannot split a frame in two.
+    one cannot split a frame in two. default=json_default is what lets `dump`
+    cross the wire at all -- its output carries datetime objects, which plain
+    json.dumps refuses.
     """
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, default=json_default) + "\n"
 
 
 def request(request_id, method, params=None):

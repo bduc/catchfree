@@ -190,6 +190,18 @@ class Service:
                                 "Talk2M allows one device per user, so a second person cannot "
                                 "take it over. Ask them to disconnect, or use another Talk2M user.",
                                 ""))
+            if self._backend is None:
+                # An owner set with no backend behind it is a torn-down session --
+                # _owner and _backend are cleared under two separate acquisitions
+                # of this lock in places like shutdown(), so a caller can land here
+                # in the gap between them. Leaving _owner set would lock every other
+                # uid out (and reap_if_idle() returns early when backend is None
+                # too, so it would never heal on its own); clear it here instead.
+                self._owner = None
+                raise Talk2MError(
+                    "not logged in",
+                    fault=Fault(None, "NotLoggedIn", "not logged in",
+                                "run `catchfree list` first, which logs the service in", ""))
             return self._backend
 
     def _forget(self, password):

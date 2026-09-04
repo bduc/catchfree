@@ -34,7 +34,15 @@ PROTO_NAMES = {PROTO_UDP: "udp", PROTO_TCP: "tcp", PROTO_NAP: "nap(stunnel)"}
 STATUS_ONLINE = 3
 
 # A hung Talk2M must not wedge a teardown that systemd is waiting on.
-RPC_TIMEOUT = float(os.environ.get("CATCHFREE_RPC_TIMEOUT", "30"))
+_RPC_TIMEOUT_RAW = os.environ.get("CATCHFREE_RPC_TIMEOUT", "30")
+try:
+    RPC_TIMEOUT = float(_RPC_TIMEOUT_RAW)
+except ValueError:
+    # Parsed at import time, so a malformed value must not take every command
+    # down with a ValueError traceback before main() gets a chance to run.
+    print("warning: CATCHFREE_RPC_TIMEOUT=%r is not a number; using the default 30s"
+          % _RPC_TIMEOUT_RAW, file=sys.stderr)
+    RPC_TIMEOUT = 30.0
 
 # Session.stop faults on a token that is already gone; that is not worth reporting.
 EXPECTED_LOGOUT_FAULTS = ("InvalidToken", "SessionExpired")

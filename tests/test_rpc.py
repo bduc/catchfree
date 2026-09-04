@@ -19,6 +19,16 @@ class EncodeTests(unittest.TestCase):
         line = rpc.encode({"name": "Brasserie Star d'Algérie"})
         self.assertEqual(rpc.decode(line)["name"], "Brasserie Star d'Algérie")
 
+    def test_a_datetime_encodes(self):
+        # Dumps carry datetimes; without a default= the daemon answers InternalError.
+        import datetime
+        line = rpc.encode({"generated": datetime.datetime(2026, 9, 4, 12, 0, 0)})
+        self.assertIn("2026-09-04", line)
+
+    def test_the_frame_cap_fits_a_real_dump(self):
+        # A few hundred devices dump to roughly 2 MB.
+        self.assertGreater(rpc.MAX_LINE, 4 << 20)
+
 
 class DecodeTests(unittest.TestCase):
     def test_round_trip(self):

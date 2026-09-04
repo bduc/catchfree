@@ -269,6 +269,15 @@ class TunnelSurvivalTests(ServiceBackendTestCase):
         self.addCleanup(other.close)
         self.assertEqual(other.status()["state"], "connected")
 
+    def test_release_leaves_the_daemons_session_alone(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect("MACHINE-042")
+        self.backend.release()
+        other = ServiceBackend(self.path)
+        self.addCleanup(other.close)
+        self.assertEqual(other.status()["state"], "connected",
+                         "release ended the session the daemon was holding")
+
 
 if __name__ == "__main__":
     unittest.main()

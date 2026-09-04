@@ -35,6 +35,12 @@ def service_probe(socket_path=DEFAULT_SOCKET):
     to the same False, which is right for picking a backend but wrong for
     telling a user what to do about it -- see main()'s auto root-check gate.
     """
+    if not hasattr(socket, "AF_UNIX"):
+        # Windows has no Unix socket to reach, and the daemon is Linux-only for
+        # now (DaemonServer subclasses socketserver.ThreadingUnixStreamServer,
+        # POSIX-only too) -- there is nothing to probe, so report "nobody home"
+        # instead of raising AttributeError out of what every command calls.
+        return "down"
     try:
         # A context manager, so a failed connect() still closes the socket
         # instead of leaking the fd.
@@ -334,3 +340,9 @@ class ServiceBackend(Backend):
                 print("warning: logout failed: %s" % exc, file=sys.stderr)
         finally:
             self.close()
+
+    def release(self):
+        # The session, and any tunnel it holds, belong to the daemon, not to this
+        # client -- another terminal may still be using it. Just drop our socket;
+        # the daemon's idle reaper is what cleans up an abandoned session.
+        self.close()

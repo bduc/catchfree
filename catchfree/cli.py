@@ -69,6 +69,8 @@ def build_parser():
     sub.add_parser("status", help="show the current connection").set_defaults(func=cmd_status)
     sub.add_parser("disconnect", help="tear down the tunnel the service is holding") \
         .set_defaults(func=cmd_disconnect)
+    sub.add_parser("logout", help="end the Talk2M session (the service keeps running)") \
+        .set_defaults(func=cmd_logout)
     dump = sub.add_parser("dump", help="dump everything the API exposes as JSON")
     dump.add_argument("-o", "--output", help="write to a file instead of stdout")
     dump.add_argument("--full", action="store_true",
@@ -141,8 +143,20 @@ def cmd_status(backend, _args):
 
 
 def cmd_disconnect(backend, _args):
+    was_connected = backend.status().get("state") != "idle"
     backend.disconnect()
-    print("disconnected", file=sys.stderr)
+    if was_connected:
+        print("disconnected", file=sys.stderr)
+    else:
+        # Through DirectBackend in particular this is a no-op -- there is no
+        # tunnel to have been holding -- and saying "disconnected" regardless
+        # would claim an action that never happened.
+        print("nothing to disconnect", file=sys.stderr)
+
+
+def cmd_logout(backend, _args):
+    backend.logout()
+    print("logged out", file=sys.stderr)
 
 
 def cmd_dump(backend, args):
@@ -263,7 +277,12 @@ def main(argv=None):
             print("error: %s" % exc, file=sys.stderr)
         return 1
     finally:
-        backend.logout()
+        # Not logout(): through ServiceBackend that is an RPC to the daemon's
+        # do_logout, which would tear down the session -- and the tunnel -- that
+        # another terminal may be holding. release() means "I am done with this
+        # backend object", not "end the session"; only the `logout` subcommand
+        # means the latter.
+        backend.release()
     return 0
 
 

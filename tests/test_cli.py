@@ -225,6 +225,9 @@ class StatusTests(unittest.TestCase):
 
 class DisconnectTests(unittest.TestCase):
     def test_disconnect_exits_zero_and_calls_through(self):
+        # This FakeBackend is never connected, so there is nothing to disconnect --
+        # the message must say so plainly rather than claiming an action that
+        # never happened.
         calls = []
 
         class RecordingBackend(FakeBackend):
@@ -240,8 +243,24 @@ class DisconnectTests(unittest.TestCase):
                 code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
                                  "--password", "p", "disconnect"])
         self.assertEqual(code, 0)
-        self.assertIn("disconnected", err.getvalue())
+        self.assertIn("nothing to disconnect", err.getvalue())
         self.assertTrue(calls, "cmd_disconnect did not call backend.disconnect()")
+
+    def test_disconnect_reports_what_actually_happened(self):
+        class ConnectedBackend(FakeBackend):
+            def status(self):
+                return dict(super().status(), state="connected")
+
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None, service_up=None:
+                              ConnectedBackend()):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                                 "--password", "p", "disconnect"])
+        self.assertEqual(code, 0)
+        self.assertIn("disconnected", err.getvalue())
+        self.assertNotIn("nothing to disconnect", err.getvalue())
 
 
 class BackendSelectionTests(unittest.TestCase):
@@ -366,6 +385,44 @@ class RootRequirementTests(unittest.TestCase):
         with mock.patch.object(cli, "service_available") as probe:
             cli.make_backend("auto", None, "/run/catchfree/sock", service_up=True)
         probe.assert_not_called()
+
+
+class ReleaseVersusLogoutTests(unittest.TestCase):
+    def test_a_read_only_command_does_not_end_a_service_session(self):
+        # The daemon's session outlives the command; only logout ends it.
+        released = []
+
+        class Watcher(FakeBackend):
+            def logout(self):
+                released.append("logout")
+                super().logout()
+
+            def release(self):
+                released.append("release")
+
+        with mock.patch.object(cli, "make_backend", return_value=Watcher()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                      "--password", "p", "list"])
+        self.assertEqual(released, ["release"], "a read-only command logged out")
+
+    def test_the_logout_subcommand_ends_the_session(self):
+        released = []
+
+        class Watcher(FakeBackend):
+            def logout(self):
+                released.append("logout")
+                super().logout()
+
+            def release(self):
+                released.append("release")
+
+        with mock.patch.object(cli, "make_backend", return_value=Watcher()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                             "--password", "p", "logout"])
+        self.assertEqual(code, 0)
+        self.assertIn("logout", released)
 
 
 if __name__ == "__main__":

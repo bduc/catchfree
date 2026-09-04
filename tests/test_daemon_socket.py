@@ -177,11 +177,22 @@ class SubscribeTests(SocketTestCase):
 
 class ErrorHandlingTests(SocketTestCase):
     def test_an_unencodable_result_still_answers(self):
-        # Never leave a client blocked on an id that gets no reply.
+        # Never leave a client blocked on an id that gets no reply. A plain
+        # object() no longer qualifies since rpc.encode gained default=json_default
+        # (needed so a dump's datetime objects cross the wire) -- json_default's
+        # own fallback stringifies anything it does not otherwise recognise, so a
+        # bare object() now encodes fine. Something whose __str__ itself raises is
+        # still genuinely unencodable: json_default's fallback can't rescue it
+        # either, and it is not a str/bytes/dict/list/tuple, so rpc.scrub (which
+        # only recurses into those) passes it through untouched on the way there.
+        class Unstringable:
+            def __str__(self):
+                raise ValueError("cannot stringify")
+
         fh = self.client()
         self.send(fh, 1, "login", CREDS)
         original = self.service.do_status
-        self.service.do_status = lambda params, peer: {"bad": object()}
+        self.service.do_status = lambda params, peer: {"bad": Unstringable()}
         try:
             frame = self.send(fh, 2, "status")
         finally:

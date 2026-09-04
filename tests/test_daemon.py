@@ -104,6 +104,17 @@ class LifecycleTests(unittest.TestCase):
         self.service.call("logout", {}, ALICE)
         self.assertIsNone(self.service.owner)
 
+    def test_an_owner_without_a_backend_does_not_lock_everyone_out(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        with service._lock:
+            service._backend = None          # the torn-down-session interleave
+        with self.assertRaises(Talk2MError):
+            service.call("fleet", {}, ALICE)
+        self.assertIsNone(service.owner, "the stale owner was not cleared")
+        self.assertTrue(service.call("login", CREDS, BOB)["fleet"],
+                        "another user could not take the session afterwards")
+
     def test_logout_forgets_the_previous_owners_event_log(self):
         service = make_service()
         service.call("login", CREDS, ALICE)

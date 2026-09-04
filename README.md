@@ -70,8 +70,11 @@ sudo systemctl enable --now catchfreed
 ```
 
 After that `catchfree connect <device>` works as an ordinary user, and the tunnel outlives the
-command that started it — closing the terminal does not drop it. `catchfree disconnect` or
-`systemctl stop catchfreed` tears it down.
+command that started it — closing the terminal does not drop it, and neither does running another
+`catchfree` command in a second terminal: every command releases its own use of the service on exit,
+but only `catchfree logout` (or `systemctl stop catchfreed`) ends the Talk2M session itself.
+`catchfree disconnect` drops the tunnel and leaves the session (and the daemon) running; `catchfree
+logout` ends the session, dropping any tunnel it was holding along with it.
 
 `--backend` picks explicitly: `auto` (prefer the service, fall back to running the tunnel in-process),
 `service`, `direct`, or `fake` for canned data. `CATCHFREE_BACKEND` sets it for scripts.

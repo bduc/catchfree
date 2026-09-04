@@ -104,6 +104,18 @@ class Backend(abc.ABC):
     def logout(self):
         """Disconnect if connected, then end the Talk2M session."""
 
+    @abc.abstractmethod
+    def release(self):
+        """Release this client's use of the backend, without necessarily ending the session.
+
+        For a backend that lives only in this process, that is the same thing as
+        logout() -- there is nobody else who could keep using the session once this
+        process lets go of it. For a backend fronting a shared daemon, it is not:
+        the session, and any tunnel it holds, belongs to the daemon and outlives
+        this call. Every command must call this on its way out; only the explicit
+        `logout` subcommand should call logout() through here.
+        """
+
 
 class DirectBackend(Backend):
     """Everything in this process. Needs root to connect."""
@@ -145,6 +157,12 @@ class DirectBackend(Backend):
                 "a tunnel is already up as %s" % self._user,
                 fault=Fault(None, "SessionBusy", "a tunnel is already up as %s" % self._user,
                             "disconnect it before logging in as someone else", ""))
+        if self._api.token:
+            # Reachable when the tunnel went idle on its own -- openvpn exited, or a
+            # plain disconnect() -- while the Talk2M session token was still live.
+            # Logging in again would just overwrite self._api.token, leaking the old
+            # one against the account's session quota instead of closing it first.
+            self._api.logout()
         info = self._api.login(user, password, account, sms_code=sms_code, send_sms=send_sms)
         two_step = info.get("twoStepAuthenticationInfo")
         if two_step:
@@ -180,6 +198,12 @@ class DirectBackend(Backend):
         self.disconnect()
         self._api.logout()
         self._session = None
+
+    def release(self):
+        # This session belongs to this process; nobody else could use it once we
+        # let go, so abandoning the token instead of logging out would just leak
+        # it against the account's session quota.
+        self.logout()
 
 
 FAKE_DEVICES = [
@@ -369,3 +393,8 @@ class FakeBackend(Backend):
     def logout(self):
         self.disconnect()
         self._logged_in = False
+
+    def release(self):
+        # Mirrors DirectBackend: this fake stands in for a session that lives
+        # only in this process, so releasing it and ending it are the same thing.
+        self.logout()
