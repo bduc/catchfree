@@ -543,21 +543,28 @@ from .errors import Talk2MError, describe_fault
             info = describe_fault(fault.faultCode, fault.faultString)
             raise Talk2MError(info.message, fault=info) from None
 
-# 5. logout stops swallowing the token but propagating the fault.
+# 5. logout must not propagate a faulted Session.stop.
 #    The original's try/finally cleared the token and re-raised, and main()
 #    calls logout() from a finally: -- so an expired token turned a command
-#    that had already succeeded into an uncaught traceback. Session.stop
-#    faulting on a stale token is the documented expected case (CLAUDE.md),
-#    so it is nothing to report.
+#    that had already succeeded into an uncaught traceback. But swallowing
+#    *every* fault would hide a client-version rejection, which is exactly the
+#    breakage CLAUDE.md says to expect and watch for. So: silent for a dead
+#    token, one warning line for anything else, never raises.
+EXPECTED_LOGOUT_FAULTS = ("InvalidToken", "SessionExpired")
+
     def logout(self):
         if self.token:
             try:
                 self._call(self._session().stop, self.token)
-            except Talk2MError:
-                pass
+            except Talk2MError as exc:
+                if not (exc.fault and exc.fault.name in EXPECTED_LOGOUT_FAULTS):
+                    print("warning: logout failed: %s" % exc, file=sys.stderr)
             finally:
                 self.token = None
 ```
+
+(`EXPECTED_LOGOUT_FAULTS` goes with the module constants, not inside the class; `sys` joins the
+imports.)
 
 with the default factory defined above the class:
 
