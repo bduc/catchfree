@@ -35,7 +35,7 @@ FAULTS = {
     ),
     "InvalidClientInterfaceVersion": (
         "Talk2M rejected this client's version.",
-        "HMS has tightened the eCatcher revision header. Set TALK2M_REVISION to "
+        "HMS has tightened the eCatcher revision header. Set CATCHFREE_REVISION to "
         "a current eCatcher version.",
     ),
     "InvalidCredentials": (

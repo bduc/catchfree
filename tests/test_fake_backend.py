@@ -1,7 +1,7 @@
 import unittest
 
-from talk2m.backend import FakeBackend
-from talk2m.errors import Talk2MError
+from catchfree.backend import FakeBackend
+from catchfree.errors import Talk2MError
 
 
 class FakeBackendTests(unittest.TestCase):
@@ -19,7 +19,7 @@ class FakeBackendTests(unittest.TestCase):
             self.backend.connect(1)
 
     def test_connect_emits_the_same_five_steps_as_the_real_session(self):
-        from talk2m.session import STEPS
+        from catchfree.session import STEPS
         seen = []
         self.backend.subscribe(seen.append)
         self.backend.login("Acme", "bob", "hunter2")
@@ -79,7 +79,7 @@ class FakeBackendTests(unittest.TestCase):
         # The GUI is built against this fake. If its status shape drifts from
         # ConnectSession's, the GUI works in development and KeyErrors in the
         # field -- which is the one thing this fake exists to prevent.
-        from talk2m.session import ConnectSession
+        from catchfree.session import ConnectSession
         real_keys = set(ConnectSession(api=None).status())
         self.assertEqual(set(self.backend.status()), real_keys)
         self.backend.login("Acme", "bob", "hunter2")

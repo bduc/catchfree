@@ -130,7 +130,7 @@ def write_session_files(workdir, cert, endpoint, binary):
         allow_compression=openvpn_supports_allow_compression(binary),
         windows_tap=ECATCHER_TAP if IS_WINDOWS else None,
     )
-    config_path = os.path.join(workdir, "talk2m.ovpn")
+    config_path = os.path.join(workdir, "catchfree.ovpn")
     with open(config_path, "w") as fh:
         fh.write(config)
     return config_path
@@ -191,7 +191,7 @@ def start_openvpn(binary, workdir, on_line=None, timeout=60):
     without this function deciding where output belongs.
     """
     proc = subprocess.Popen(
-        [binary, "--config", "talk2m.ovpn"], cwd=workdir,
+        [binary, "--config", "catchfree.ovpn"], cwd=workdir,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
     tunnel = Tunnel(proc)

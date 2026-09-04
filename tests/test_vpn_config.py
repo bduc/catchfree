@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from talk2m.errors import Talk2MError
-from talk2m.vpn import IS_WINDOWS, build_ovpn_config, pick_endpoint, write_session_files
+from catchfree.errors import Talk2MError
+from catchfree.vpn import IS_WINDOWS, build_ovpn_config, pick_endpoint, write_session_files
 
 UDP = {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 1194, "protocol": 0}
 TCP = {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 443, "protocol": 1}
@@ -94,13 +94,13 @@ class WriteSessionFilesTests(unittest.TestCase):
     }
 
     def setUp(self):
-        self.workdir = tempfile.mkdtemp(prefix="talk2m-test-")
+        self.workdir = tempfile.mkdtemp(prefix="catchfree-test-")
         self.addCleanup(shutil.rmtree, self.workdir, True)
 
     def _write(self, cert=None):
         # The real helper shells out to `openvpn --version`; the version probe is
         # not what these tests are about.
-        with mock.patch("talk2m.vpn.openvpn_supports_allow_compression", return_value=False):
+        with mock.patch("catchfree.vpn.openvpn_supports_allow_compression", return_value=False):
             return write_session_files(self.workdir, cert or self.CERT, UDP, "/usr/sbin/openvpn")
 
     def test_writes_the_three_pem_files(self):
@@ -123,7 +123,7 @@ class WriteSessionFilesTests(unittest.TestCase):
 
     def test_returns_a_config_path_and_never_inlines_the_key(self):
         path = self._write()
-        self.assertEqual(path, os.path.join(self.workdir, "talk2m.ovpn"))
+        self.assertEqual(path, os.path.join(self.workdir, "catchfree.ovpn"))
         with open(path) as fh:
             config = fh.read()
         # The config must reference the key by relative filename, never embed it.

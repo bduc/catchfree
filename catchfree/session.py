@@ -37,13 +37,13 @@ class Event(NamedTuple):
 
 
 def _default_workdir():
-    workdir = tempfile.mkdtemp(prefix="talk2m-", dir="/run" if os.path.isdir("/run") else None)
+    workdir = tempfile.mkdtemp(prefix="catchfree-", dir="/run" if os.path.isdir("/run") else None)
     os.chmod(workdir, 0o700)
     return workdir
 
 
 def _default_cleanup(workdir):
-    for name in ("ca.crt", "client.crt", "client.key", "talk2m.ovpn"):
+    for name in ("ca.crt", "client.crt", "client.key", "catchfree.ovpn"):
         try:
             os.unlink(os.path.join(workdir, name))
         except OSError:
@@ -218,7 +218,7 @@ class ConnectSession:
                 self._emit("log", "ok", line.rstrip())
             self._on_tunnel_exit(tunnel)
 
-        self._pump = threading.Thread(target=pump, name="talk2m-openvpn", daemon=True)
+        self._pump = threading.Thread(target=pump, name="catchfree-openvpn", daemon=True)
         self._pump.start()
 
     def _on_tunnel_exit(self, tunnel):

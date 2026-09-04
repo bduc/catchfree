@@ -1,7 +1,7 @@
 import ipaddress
 import unittest
 
-from talk2m.vpn import parse_ip_route, parse_openvpn_line, plan_routes
+from catchfree.vpn import parse_ip_route, parse_openvpn_line, plan_routes
 
 
 def net(text):

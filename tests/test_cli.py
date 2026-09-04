@@ -6,9 +6,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from talk2m import cli
-from talk2m.backend import FakeBackend
-from talk2m.errors import Talk2MError, describe_fault
+from catchfree import cli
+from catchfree.backend import FakeBackend
+from catchfree.errors import Talk2MError, describe_fault
 
 
 class DroppingBackend(FakeBackend):
@@ -100,7 +100,7 @@ class CredentialTests(unittest.TestCase):
             os.unlink(path)
 
     def test_a_missing_file_is_not_an_error(self):
-        self.assertEqual(cli.load_credentials("/nonexistent/talk2m.json"), {})
+        self.assertEqual(cli.load_credentials("/nonexistent/catchfree.json"), {})
 
     def test_explicit_arguments_beat_the_file(self):
         args = cli.build_parser().parse_args(["--account", "Other", "list"])
@@ -134,7 +134,7 @@ class ListOutputTests(unittest.TestCase):
         json.loads(out)  # must parse: nothing but JSON on stdout
 
     def test_missing_credentials_exit_two(self):
-        # The parser's defaults read TALK2M_* at parse time, and the developer
+        # The parser's defaults read CATCHFREE_* at parse time, and the developer
         # running this very likely has them exported -- clear the environment
         # or this passes only on a clean box.
         out, err = io.StringIO(), io.StringIO()

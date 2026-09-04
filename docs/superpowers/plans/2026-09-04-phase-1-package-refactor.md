@@ -1,8 +1,12 @@
 # Phase 1: package refactor + Backend interface — Implementation Plan
 
+> **Note:** the project was renamed to `catchfree` after this plan was executed. Names here have
+> been updated to match; at execution time the package was `talk2m/` and the entry point was
+> `talk2m_connect.py`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Turn `talk2m_connect.py` into the `talk2m` package with a testable core, a `Backend`
+**Goal:** Turn `catchfree.py` into the `catchfree` package with a testable core, a `Backend`
 interface with `DirectBackend` and `FakeBackend`, and the project's first unit tests — with the CLI's
 commands, flags, stdout formats and exit codes unchanged.
 
@@ -27,7 +31,7 @@ pytest, so the suite runs on any box with no install, matching how the tool itse
   events and logs must too. There is a test for this in Task 6.
 - **`dev tap` and `comp-lzo` stay in the ovpn config.** Both are load-bearing traps documented in
   `CLAUDE.md`; Task 3 adds regression tests that pin them.
-- **`talk2m_connect.py` keeps working, untouched, until Task 9.** The package is built alongside it,
+- **`catchfree.py` keeps working, untouched, until Task 9.** The package is built alongside it,
   so every commit up to that point leaves a working tool. Task 9 flips it to a shim in one step.
 - **Commit style matches the repo:** imperative sentence case, no `feat:` prefixes, and every commit
   ends with `Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>`.
@@ -39,28 +43,28 @@ Created in this phase:
 
 | path | responsibility |
 |---|---|
-| `talk2m/__init__.py` | version constant, nothing else |
-| `talk2m/__main__.py` | `python3 -m talk2m` entry point |
-| `talk2m/errors.py` | `Talk2MError`, `Fault`, fault-code → human message |
-| `talk2m/protocol.py` | SSL context, transport, `Talk2M` XML-RPC client, `REMOTE_CLASSES` |
-| `talk2m/vpn.py` | ovpn config, endpoint choice, openvpn process, route planning |
-| `talk2m/session.py` | `ConnectSession` — the connect/teardown state machine, emits events |
-| `talk2m/dump.py` | `collect()` — everything `cmd_dump` gathers |
-| `talk2m/backend.py` | `Backend` ABC, `DirectBackend`, `FakeBackend` |
-| `talk2m/cli.py` | argparse, commands, credential loading, `main()` |
+| `catchfree/__init__.py` | version constant, nothing else |
+| `catchfree/__main__.py` | `python3 -m catchfree` entry point |
+| `catchfree/errors.py` | `Talk2MError`, `Fault`, fault-code → human message |
+| `catchfree/protocol.py` | SSL context, transport, `Talk2M` XML-RPC client, `REMOTE_CLASSES` |
+| `catchfree/vpn.py` | ovpn config, endpoint choice, openvpn process, route planning |
+| `catchfree/session.py` | `ConnectSession` — the connect/teardown state machine, emits events |
+| `catchfree/dump.py` | `collect()` — everything `cmd_dump` gathers |
+| `catchfree/backend.py` | `Backend` ABC, `DirectBackend`, `FakeBackend` |
+| `catchfree/cli.py` | argparse, commands, credential loading, `main()` |
 | `tests/` | one module per unit under test |
 
-Modified at Task 9 only: `talk2m_connect.py` becomes a shim. `CLAUDE.md` and `README.md` at Task 10.
+Modified at Task 9 only: `catchfree.py` becomes a shim. `CLAUDE.md` and `README.md` at Task 10.
 
-Not in this phase (they are phase 2+): `talk2m/daemon.py`, the socket protocol, the GUI.
+Not in this phase (they are phase 2+): `catchfree/daemon.py`, the socket protocol, the GUI.
 
 ---
 
 ### Task 1: Package skeleton and fault translation
 
 **Files:**
-- Create: `talk2m/__init__.py`
-- Create: `talk2m/errors.py`
+- Create: `catchfree/__init__.py`
+- Create: `catchfree/errors.py`
 - Create: `tests/__init__.py` (empty — Python 3.11+ dropped namespace-package discovery, so
   `unittest discover -s tests -t .` fails to import `tests/` without it)
 - Test: `tests/test_errors.py`
@@ -74,7 +78,7 @@ Not in this phase (they are phase 2+): `talk2m/daemon.py`, the socket protocol, 
 
 - [ ] **Step 1: Create the package marker**
 
-`talk2m/__init__.py`:
+`catchfree/__init__.py`:
 
 ```python
 """Talk2M client: protocol, tunnel and front-ends.
@@ -93,7 +97,7 @@ __version__ = "0.2.0"
 ```python
 import unittest
 
-from talk2m.errors import Fault, Talk2MError, describe_fault
+from catchfree.errors import Fault, Talk2MError, describe_fault
 
 
 class DescribeFaultTests(unittest.TestCase):
@@ -149,12 +153,12 @@ if __name__ == "__main__":
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cd /home/bdu/Develop/talk2m-linux && python3 -m unittest discover -s tests -t . -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.errors'`
+Run: `cd /home/bdu/Develop/catchfree && python3 -m unittest discover -s tests -t . -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.errors'`
 
 - [ ] **Step 4: Write the implementation**
 
-`talk2m/errors.py`:
+`catchfree/errors.py`:
 
 ```python
 """Faults, and how to say them in English.
@@ -194,7 +198,7 @@ FAULTS = {
     ),
     "InvalidClientInterfaceVersion": (
         "Talk2M rejected this client's version.",
-        "HMS has tightened the eCatcher revision header. Set TALK2M_REVISION to "
+        "HMS has tightened the eCatcher revision header. Set CATCHFREE_REVISION to "
         "a current eCatcher version.",
     ),
     "InvalidCredentials": (
@@ -285,8 +289,8 @@ Expected: PASS, 8 tests.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add talk2m/__init__.py talk2m/errors.py tests/test_errors.py
-git commit -m "Add the talk2m package and fault translation
+git add catchfree/__init__.py catchfree/errors.py tests/test_errors.py
+git commit -m "Add the catchfree package and fault translation
 
 Maps the fault codes and Java exception names from PROTOCOL.md to sentences
 worth showing a person, with a hint for the ones that have an action.
@@ -299,12 +303,12 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 2: The XML-RPC client
 
 **Files:**
-- Create: `talk2m/protocol.py`
+- Create: `catchfree/protocol.py`
 - Test: `tests/test_protocol.py`
-- Reference: `talk2m_connect.py:31-59` (constants), `:69-213` (the code being moved)
+- Reference: `catchfree.py:31-59` (constants), `:69-213` (the code being moved)
 
 **Interfaces:**
-- Consumes: `talk2m.errors.Talk2MError`, `describe_fault`.
+- Consumes: `catchfree.errors.Talk2MError`, `describe_fault`.
 - Produces: `Talk2M(server=ACCOUNT_SERVER, proxy_factory=None)` with `.token`, `.user_id`,
   `.startup`, and methods `login(user, password, account, sms_code=None, send_sms=False) -> dict`,
   `logout()`, `api(remote_class)`, `certificate()`, `vpn_endpoints(device_id)`, `user_connection()`,
@@ -325,8 +329,8 @@ so callers decide what to do. The CLI reproduces the old message in Task 9.
 import unittest
 import xmlrpc.client
 
-from talk2m.errors import Talk2MError
-from talk2m.protocol import ECATCHER_CLIENT_ID, Talk2M
+from catchfree.errors import Talk2MError
+from catchfree.protocol import ECATCHER_CLIENT_ID, Talk2M
 
 
 class FakeMethod:
@@ -443,7 +447,7 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(calls[0][1][0]["smsCode"], "123456")
         self.assertTrue(calls[0][1][2]["sendSmsToPrimaryPhone"])
 
-    def test_faults_become_translated_talk2m_errors(self):
+    def test_faults_become_translated_catchfree_errors(self):
         fault = xmlrpc.client.Fault(1050, "Incorrect Login")
         api, _calls, _urls = make_api({"Session.startAndGetInfoWithSecondStep": fault})
         with self.assertRaises(Talk2MError) as caught:
@@ -491,16 +495,16 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `python3 -m unittest tests.test_protocol -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.protocol'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.protocol'`
 
-- [ ] **Step 3: Create `talk2m/protocol.py` by moving code**
+- [ ] **Step 3: Create `catchfree/protocol.py` by moving code**
 
-Move verbatim from `talk2m_connect.py` (do not retype — copy, so the comments that record the traps
+Move verbatim from `catchfree.py` (do not retype — copy, so the comments that record the traps
 survive intact):
 
 - `:36-59` — `ACCOUNT_SERVER`, `CLIENT_REVISION`, `ECATCHER_CLIENT_ID`, `REMOTE_CLASSES`,
   `PROTO_UDP`, `PROTO_TCP`, `PROTO_NAP`, `PROTO_NAMES`, `STATUS_ONLINE`. Do **not** move
-  `IS_WINDOWS` (`:31`) — nothing in `protocol.py` uses it, and Task 3 defines it in `talk2m/vpn.py`,
+  `IS_WINDOWS` (`:31`) — nothing in `protocol.py` uses it, and Task 3 defines it in `catchfree/vpn.py`,
   which is where the platform-dependent code lives.
 - `:69-79` — `make_ssl_context`
 - `:82-92` — `_Transport`
@@ -577,7 +581,7 @@ def _default_proxy(url):
 
 - [ ] **Step 4: Make `login` return the two-step challenge instead of raising**
 
-Replace the body of `login` (originally `talk2m_connect.py:140-160`) and delete
+Replace the body of `login` (originally `catchfree.py:140-160`) and delete
 `_describe_two_step` (`:162-175`) — the CLI grows its own copy of that message in Task 9:
 
 ```python
@@ -616,8 +620,8 @@ Expected: PASS, 13 tests.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add talk2m/protocol.py tests/test_protocol.py
-git commit -m "Extract the XML-RPC client into talk2m.protocol
+git add catchfree/protocol.py tests/test_protocol.py
+git commit -m "Extract the XML-RPC client into catchfree.protocol
 
 Same calls and same headers, with an injectable proxy factory so the module
 can be tested without touching production Talk2M. login() now returns the
@@ -632,12 +636,12 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 3: OpenVPN config and endpoint choice
 
 **Files:**
-- Create: `talk2m/vpn.py`
+- Create: `catchfree/vpn.py`
 - Test: `tests/test_vpn_config.py`
-- Reference: `talk2m_connect.py:219-313`
+- Reference: `catchfree.py:219-313`
 
 **Interfaces:**
-- Consumes: `talk2m.errors.Talk2MError`, `talk2m.protocol.PROTO_UDP/PROTO_TCP/PROTO_NAP/PROTO_NAMES`.
+- Consumes: `catchfree.errors.Talk2MError`, `catchfree.protocol.PROTO_UDP/PROTO_TCP/PROTO_NAP/PROTO_NAMES`.
 - Produces: `IS_WINDOWS`, `ECATCHER_OPENVPN`, `ECATCHER_TAP`, `is_admin()`, `find_openvpn()`,
   `openvpn_supports_allow_compression(binary)`, `pick_endpoint(endpoint_info, prefer=None)`,
   `build_ovpn_config(endpoint, allow_compression=False, windows_tap=None) -> str`,
@@ -650,8 +654,8 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ```python
 import unittest
 
-from talk2m.errors import Talk2MError
-from talk2m.vpn import build_ovpn_config, pick_endpoint
+from catchfree.errors import Talk2MError
+from catchfree.vpn import build_ovpn_config, pick_endpoint
 
 UDP = {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 1194, "protocol": 0}
 TCP = {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 443, "protocol": 1}
@@ -740,13 +744,13 @@ class WriteSessionFilesTests(unittest.TestCase):
     }
 
     def setUp(self):
-        self.workdir = tempfile.mkdtemp(prefix="talk2m-test-")
+        self.workdir = tempfile.mkdtemp(prefix="catchfree-test-")
         self.addCleanup(shutil.rmtree, self.workdir, True)
 
     def _write(self, cert=None):
         # The real helper shells out to `openvpn --version`; the version probe is
         # not what these tests are about.
-        with mock.patch("talk2m.vpn.openvpn_supports_allow_compression", return_value=False):
+        with mock.patch("catchfree.vpn.openvpn_supports_allow_compression", return_value=False):
             return write_session_files(self.workdir, cert or self.CERT, UDP, "/usr/sbin/openvpn")
 
     def test_writes_the_three_pem_files(self):
@@ -769,7 +773,7 @@ class WriteSessionFilesTests(unittest.TestCase):
 
     def test_returns_a_config_path_and_never_inlines_the_key(self):
         path = self._write()
-        self.assertEqual(path, os.path.join(self.workdir, "talk2m.ovpn"))
+        self.assertEqual(path, os.path.join(self.workdir, "catchfree.ovpn"))
         with open(path) as fh:
             config = fh.read()
         # The config must reference the key by relative filename, never embed it.
@@ -783,16 +787,16 @@ if __name__ == "__main__":
 ```
 
 The imports this file needs: `os`, `shutil`, `tempfile`, `unittest`, `from unittest import mock`, and
-from `talk2m.vpn`: `IS_WINDOWS`, `build_ovpn_config`, `pick_endpoint`, `write_session_files`.
+from `catchfree.vpn`: `IS_WINDOWS`, `build_ovpn_config`, `pick_endpoint`, `write_session_files`.
 
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `python3 -m unittest tests.test_vpn_config -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.vpn'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.vpn'`
 
-- [ ] **Step 3: Write `talk2m/vpn.py`**
+- [ ] **Step 3: Write `catchfree/vpn.py`**
 
-Move `talk2m_connect.py:219-313` and restructure so config generation is a pure function:
+Move `catchfree.py:219-313` and restructure so config generation is a pure function:
 
 ```python
 """The tunnel: config generation, the openvpn process, and routes.
@@ -924,7 +928,7 @@ def write_session_files(workdir, cert, endpoint, binary):
         allow_compression=openvpn_supports_allow_compression(binary),
         windows_tap=ECATCHER_TAP if IS_WINDOWS else None,
     )
-    config_path = os.path.join(workdir, "talk2m.ovpn")
+    config_path = os.path.join(workdir, "catchfree.ovpn")
     with open(config_path, "w") as fh:
         fh.write(config)
     return config_path
@@ -938,7 +942,7 @@ Expected: PASS, 19 tests.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add talk2m/vpn.py tests/test_vpn_config.py
+git add catchfree/vpn.py tests/test_vpn_config.py
 git commit -m "Extract ovpn config generation and endpoint choice
 
 build_ovpn_config is now a pure function, so the two directives that cost
@@ -953,9 +957,9 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 4: OpenVPN process and route planning
 
 **Files:**
-- Modify: `talk2m/vpn.py` (append)
+- Modify: `catchfree/vpn.py` (append)
 - Test: `tests/test_vpn_runtime.py`
-- Reference: `talk2m_connect.py:316-355`
+- Reference: `catchfree.py:316-355`
 
 **Interfaces:**
 - Consumes: everything from Task 3.
@@ -975,7 +979,7 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 import ipaddress
 import unittest
 
-from talk2m.vpn import parse_ip_route, parse_openvpn_line, plan_routes
+from catchfree.vpn import parse_ip_route, parse_openvpn_line, plan_routes
 
 
 def net(text):
@@ -1074,7 +1078,7 @@ if __name__ == "__main__":
 Run: `python3 -m unittest tests.test_vpn_runtime -v`
 Expected: FAIL — `ImportError: cannot import name 'parse_openvpn_line'`
 
-- [ ] **Step 3: Append the implementation to `talk2m/vpn.py`**
+- [ ] **Step 3: Append the implementation to `catchfree/vpn.py`**
 
 Add `import ipaddress` and `from typing import List, NamedTuple, Optional` at the top, then:
 
@@ -1134,7 +1138,7 @@ def start_openvpn(binary, workdir, on_line=None, timeout=60):
     without this function deciding where output belongs.
     """
     proc = subprocess.Popen(
-        [binary, "--config", "talk2m.ovpn"], cwd=workdir,
+        [binary, "--config", "catchfree.ovpn"], cwd=workdir,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
     tunnel = Tunnel(proc)
@@ -1247,7 +1251,7 @@ higher count than the plan predicted as a failure -- review fixes add tests.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add talk2m/vpn.py tests/test_vpn_runtime.py
+git add catchfree/vpn.py tests/test_vpn_runtime.py
 git commit -m "Add openvpn log parsing and route conflict planning
 
 plan_routes implements the host-route fallback eCatcher uses when the Ewon's
@@ -1262,12 +1266,12 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 5: The connect state machine
 
 **Files:**
-- Create: `talk2m/session.py`
+- Create: `catchfree/session.py`
 - Test: `tests/test_session.py`
-- Reference: `talk2m_connect.py:505-581` (`cmd_connect`, the sequence being turned into a class)
+- Reference: `catchfree.py:505-581` (`cmd_connect`, the sequence being turned into a class)
 
 **Interfaces:**
-- Consumes: `talk2m.protocol.Talk2M`, `talk2m.vpn` (all of Task 3 and 4), `talk2m.errors`.
+- Consumes: `catchfree.protocol.Talk2M`, `catchfree.vpn` (all of Task 3 and 4), `catchfree.errors`.
 - Produces: `State` (str constants `IDLE`, `CONNECTING`, `CONNECTED`, `DISCONNECTING` — the
   `AUTHENTICATING`/`AUTHENTICATED` states in the design doc's §2 machine belong to the daemon,
   which owns login; `ConnectSession` never authenticates, so those constants would be dead here);
@@ -1291,8 +1295,8 @@ import threading
 import time
 import unittest
 
-from talk2m.errors import Talk2MError
-from talk2m.session import ConnectSession, State
+from catchfree.errors import Talk2MError
+from catchfree.session import ConnectSession, State
 
 DEVICE = {"id": 1, "name": "MACHINE-042", "sn": "1904-0031",
           "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"}
@@ -1393,7 +1397,7 @@ def make_session(api, local_nets=None, tunnel=None, **kwargs):
         tunnel_starter=tunnel_starter,
         route_applier=route_applier,
         local_nets=local_nets if local_nets is not None else [],
-        workdir_factory=lambda: "/tmp/talk2m-test",
+        workdir_factory=lambda: "/tmp/catchfree-test",
         openvpn_binary="/usr/sbin/openvpn",
         cert_writer=lambda workdir, cert, endpoint, binary: None,
         cleanup=lambda workdir: None,
@@ -1424,13 +1428,13 @@ class ConnectTests(unittest.TestCase):
         session.connect("MACHINE-042")
         self.assertIn(("connect_device", 1), api.calls)
 
-    def test_waits_until_talk2m_sees_the_tunnel(self):
+    def test_waits_until_catchfree_sees_the_tunnel(self):
         api = FakeApi(online_after=3)
         session, _events, _tunnels, _routes = make_session(api)
         session.connect(1)
         self.assertEqual(session.state, State.CONNECTED)
 
-    def test_gives_up_if_talk2m_never_sees_the_tunnel(self):
+    def test_gives_up_if_catchfree_never_sees_the_tunnel(self):
         api = FakeApi(online_after=10 ** 6)
         session, events, tunnels, _routes = make_session(api, poll_timeout=0.01)
         with self.assertRaises(Talk2MError):
@@ -1564,9 +1568,9 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `python3 -m unittest tests.test_session -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.session'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.session'`
 
-- [ ] **Step 3: Write `talk2m/session.py`**
+- [ ] **Step 3: Write `catchfree/session.py`**
 
 ```python
 """The connect sequence, as a state machine that narrates itself.
@@ -1607,13 +1611,13 @@ class Event(NamedTuple):
 
 
 def _default_workdir():
-    workdir = tempfile.mkdtemp(prefix="talk2m-", dir="/run" if os.path.isdir("/run") else None)
+    workdir = tempfile.mkdtemp(prefix="catchfree-", dir="/run" if os.path.isdir("/run") else None)
     os.chmod(workdir, 0o700)
     return workdir
 
 
 def _default_cleanup(workdir):
-    for name in ("ca.crt", "client.crt", "client.key", "talk2m.ovpn"):
+    for name in ("ca.crt", "client.crt", "client.key", "catchfree.ovpn"):
         try:
             os.unlink(os.path.join(workdir, name))
         except OSError:
@@ -1761,7 +1765,7 @@ class ConnectSession:
                 self._emit("log", "ok", line.rstrip())
             self._on_tunnel_exit(tunnel)
 
-        self._pump = threading.Thread(target=pump, name="talk2m-openvpn", daemon=True)
+        self._pump = threading.Thread(target=pump, name="catchfree-openvpn", daemon=True)
         self._pump.start()
 
     def _on_tunnel_exit(self, tunnel):
@@ -1865,7 +1869,7 @@ than fails, the pump is holding `_lock` while the main thread waits on it, which
 grew a `join`.
 
 **Amendments from review.** The code above is the starting point; review found five defects in it,
-all fixed in `fef7e0d` and `c4281e1`. The shipped `talk2m/session.py` is authoritative. What changed
+all fixed in `fef7e0d` and `c4281e1`. The shipped `catchfree/session.py` is authoritative. What changed
 and why, so none of it gets undone later:
 
 1. **`_teardown` catches `Exception`, not `Talk2MError`.** `protocol.py` wraps only
@@ -1912,7 +1916,7 @@ A second review round found three more, fixed in `aaceeec`:
 - [ ] **Step 5: Commit**
 
 ```bash
-git add talk2m/session.py tests/test_session.py
+git add catchfree/session.py tests/test_session.py
 git commit -m "Add ConnectSession, the connect sequence as a state machine
 
 Emits an event per step so front-ends can show progress without knowing the
@@ -1927,12 +1931,12 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 6: The dump collector
 
 **Files:**
-- Create: `talk2m/dump.py`
+- Create: `catchfree/dump.py`
 - Test: `tests/test_dump.py`
-- Reference: `talk2m_connect.py:372-490`
+- Reference: `catchfree.py:372-490`
 
 **Interfaces:**
-- Consumes: `talk2m.protocol.Talk2M`.
+- Consumes: `catchfree.protocol.Talk2M`.
 - Produces: `json_default(obj)`; `collect(api, account, user, full=False, include_config=False,
   language="en") -> dict`.
 
@@ -1943,7 +1947,7 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ```python
 import unittest
 
-from talk2m.dump import collect
+from catchfree.dump import collect
 
 CERT = {"ca": "CA-PEM", "cert": "CERT-PEM", "pvk": "-----BEGIN PRIVATE KEY-----"}
 
@@ -2039,11 +2043,11 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `python3 -m unittest tests.test_dump -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.dump'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.dump'`
 
-- [ ] **Step 3: Write `talk2m/dump.py`**
+- [ ] **Step 3: Write `catchfree/dump.py`**
 
-Move `talk2m_connect.py:372-483` (`_json_default`, `_collect`, and the body of `cmd_dump` up to but
+Move `catchfree.py:372-483` (`_json_default`, `_collect`, and the body of `cmd_dump` up to but
 not including the JSON serialisation, which stays in the CLI). Signature and the two changes:
 
 ```python
@@ -2083,7 +2087,7 @@ def collect(api, account, user, full=False, include_config=False, language="en")
         startup["userCertificate"] = {"_redacted": "contains the VPN private key (pvk)"}
 ```
 
-From here the body is `talk2m_connect.py:400-483` moved verbatim — the `devices`/`device_ids`/
+From here the body is `catchfree.py:400-483` moved verbatim — the `devices`/`device_ids`/
 `connections` setup, the `out` dict, and every `_collect(...)` call in `accountDetail`,
 `organisation`, `fleet`, `network` and the `if full:` block — with exactly these substitutions and
 nothing else changed:
@@ -2118,7 +2122,7 @@ Expected: PASS, 7 tests.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add talk2m/dump.py tests/test_dump.py
+git add catchfree/dump.py tests/test_dump.py
 git commit -m "Extract the dump collector, with redaction under test
 
 Deep-copies StartupInfo before redacting so the private key cannot leak
@@ -2133,11 +2137,11 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 7: The Backend interface and DirectBackend
 
 **Files:**
-- Create: `talk2m/backend.py`
+- Create: `catchfree/backend.py`
 - Test: `tests/test_direct_backend.py`
 
 **Interfaces:**
-- Consumes: `talk2m.protocol.Talk2M`, `talk2m.session.ConnectSession`, `talk2m.dump.collect`.
+- Consumes: `catchfree.protocol.Talk2M`, `catchfree.session.ConnectSession`, `catchfree.dump.collect`.
 - Produces: `LoginResult(status: str, fleet: list, two_step: Optional[dict])` where `status` is
   `"ok"` or `"two_step_required"`; `Backend` ABC with `login(account, user, password,
   sms_code=None, send_sms=False) -> LoginResult`, `fleet() -> list`, `connect(device_id) -> dict`,
@@ -2162,7 +2166,7 @@ both backends agree on it.
 import copy
 import unittest
 
-from talk2m.backend import DirectBackend, LoginResult
+from catchfree.backend import DirectBackend, LoginResult
 
 STARTUP = {
     "token": "tok",
@@ -2229,7 +2233,7 @@ class FakeSession:
 
 
 def _event(step, status, message):
-    from talk2m.session import Event
+    from catchfree.session import Event
     return Event(step, status, message)
 
 
@@ -2328,7 +2332,7 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(len(backend.logs()), 1)
 
     def test_connect_without_logging_in_is_refused(self):
-        from talk2m.errors import Talk2MError
+        from catchfree.errors import Talk2MError
         backend, _api, _sessions = make_backend()
         with self.assertRaises(Talk2MError):
             backend.connect(1)
@@ -2351,9 +2355,9 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `python3 -m unittest tests.test_direct_backend -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.backend'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.backend'`
 
-- [ ] **Step 3: Write `talk2m/backend.py`**
+- [ ] **Step 3: Write `catchfree/backend.py`**
 
 ```python
 """The seam every front-end programs against.
@@ -2517,7 +2521,7 @@ Expected: PASS, 12 tests.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add talk2m/backend.py tests/test_direct_backend.py
+git add catchfree/backend.py tests/test_direct_backend.py
 git commit -m "Add the Backend interface and DirectBackend
 
 The seam the CLI, and later the GUI and the service client, all program
@@ -2532,13 +2536,13 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 8: FakeBackend
 
 **Files:**
-- Modify: `talk2m/backend.py` (append)
+- Modify: `catchfree/backend.py` (append)
 - Test: `tests/test_fake_backend.py`
 
 **Interfaces:**
-- Consumes: `Backend`, `LoginResult`, `talk2m.session.Event`, `State`.
+- Consumes: `Backend`, `LoginResult`, `catchfree.session.Event`, `State`.
 - Produces: `FakeBackend(delay=0.0, fail_at=None, devices=None)`; module constant `FAKE_DEVICES`.
-  `fail_at` is a step name from `talk2m.session.STEPS` or `"login"`; when set, that step emits a
+  `fail_at` is a step name from `catchfree.session.STEPS` or `"login"`; when set, that step emits a
   `fail` event and raises `Talk2MError` with a realistic message.
 
 This is what phase 3 builds the GUI against, so it must produce the same event sequence as the real
@@ -2551,8 +2555,8 @@ session, including the route-conflict variant.
 ```python
 import unittest
 
-from talk2m.backend import FakeBackend
-from talk2m.errors import Talk2MError
+from catchfree.backend import FakeBackend
+from catchfree.errors import Talk2MError
 
 
 class FakeBackendTests(unittest.TestCase):
@@ -2570,7 +2574,7 @@ class FakeBackendTests(unittest.TestCase):
             self.backend.connect(1)
 
     def test_connect_emits_the_same_five_steps_as_the_real_session(self):
-        from talk2m.session import STEPS
+        from catchfree.session import STEPS
         seen = []
         self.backend.subscribe(seen.append)
         self.backend.login("Acme", "bob", "hunter2")
@@ -2640,7 +2644,7 @@ if __name__ == "__main__":
 Run: `python3 -m unittest tests.test_fake_backend -v`
 Expected: FAIL — `ImportError: cannot import name 'FakeBackend'`
 
-- [ ] **Step 3: Append `FakeBackend` to `talk2m/backend.py`**
+- [ ] **Step 3: Append `FakeBackend` to `catchfree/backend.py`**
 
 ```python
 FAKE_DEVICES = [
@@ -2819,7 +2823,7 @@ Run: `python3 -m unittest discover -s tests -t . -v`
 Expected: every test passes, output pristine.
 
 **Amendments from review.** The code above is the starting point; review found three ways the fake
-diverged from the backend it stands in for, all fixed in `7f161e9`. The shipped `talk2m/backend.py`
+diverged from the backend it stands in for, all fixed in `7f161e9`. The shipped `catchfree/backend.py`
 is authoritative. Every one of these is a way a GUI built against the fake would work in development
 and break in the field, which is the one thing this fake exists to prevent:
 
@@ -2853,7 +2857,7 @@ the route fields after the route step, instead of jumping from empty to complete
 - [ ] **Step 6: Commit**
 
 ```bash
-git add talk2m/backend.py tests/test_fake_backend.py
+git add catchfree/backend.py tests/test_fake_backend.py
 git commit -m "Add FakeBackend
 
 Canned fleet and a simulated tunnel that emits the same event sequence as
@@ -2868,14 +2872,14 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ### Task 9: The CLI, and retiring the old file
 
 **Files:**
-- Create: `talk2m/cli.py`, `talk2m/__main__.py`
-- Modify: `talk2m_connect.py` (replace entirely with a shim)
+- Create: `catchfree/cli.py`, `catchfree/__main__.py`
+- Modify: `catchfree.py` (replace entirely with a shim)
 - Test: `tests/test_cli.py`
-- Reference: `talk2m_connect.py:361-369` (`cmd_list`), `:484-490` (dump output), `:493-502`
+- Reference: `catchfree.py:361-369` (`cmd_list`), `:484-490` (dump output), `:493-502`
   (`warn_if_adapter_busy`), `:584-654` (credentials, `main`)
 
 **Interfaces:**
-- Consumes: `talk2m.backend.DirectBackend`, `FakeBackend`, `talk2m.dump.json_default`.
+- Consumes: `catchfree.backend.DirectBackend`, `FakeBackend`, `catchfree.dump.json_default`.
 - Produces: `DEFAULT_CREDENTIALS`, `load_credentials(path) -> dict`,
   `resolve_credentials(args, stored) -> tuple`, `build_parser() -> ArgumentParser`,
   `make_backend(name, server) -> Backend`, `main(argv=None) -> int`.
@@ -2898,7 +2902,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from talk2m import cli
+from catchfree import cli
 
 
 class ParserTests(unittest.TestCase):
@@ -2937,7 +2941,7 @@ class CredentialTests(unittest.TestCase):
             os.unlink(path)
 
     def test_a_missing_file_is_not_an_error(self):
-        self.assertEqual(cli.load_credentials("/nonexistent/talk2m.json"), {})
+        self.assertEqual(cli.load_credentials("/nonexistent/catchfree.json"), {})
 
     def test_explicit_arguments_beat_the_file(self):
         args = cli.build_parser().parse_args(["--account", "Other", "list"])
@@ -2970,7 +2974,7 @@ class ListOutputTests(unittest.TestCase):
         json.loads(out)  # must parse: nothing but JSON on stdout
 
     def test_missing_credentials_exit_two(self):
-        # The parser's defaults read TALK2M_* at parse time, and the developer
+        # The parser's defaults read CATCHFREE_* at parse time, and the developer
         # running this very likely has them exported -- clear the environment
         # or this passes only on a clean box.
         out, err = io.StringIO(), io.StringIO()
@@ -3005,11 +3009,11 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `python3 -m unittest tests.test_cli -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'talk2m.cli'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.cli'`
 
-- [ ] **Step 3: Write `talk2m/cli.py`**
+- [ ] **Step 3: Write `catchfree/cli.py`**
 
-Move `talk2m_connect.py:361-369`, `:484-490`, `:493-502` and `:584-654`, restructured onto the
+Move `catchfree.py:361-369`, `:484-490`, `:493-502` and `:584-654`, restructured onto the
 backend. The connect command now renders events instead of printing inline:
 
 ```python
@@ -3031,7 +3035,7 @@ from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
 from .vpn import ECATCHER_TAP, IS_WINDOWS, is_admin
 
-DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".talk2m.json")
+DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".catchfree.json")
 
 STEP_GLYPH = {"start": "\u25cc", "ok": "\u2713", "fail": "\u2717"}
 
@@ -3041,7 +3045,7 @@ def load_credentials(path):
 
     Keeps the password out of shell history, argv (visible to other processes
     via ps or Task Manager) and any terminal transcript. Restrict the file:
-    chmod 600, or on Windows `icacls %USERPROFILE%\\.talk2m.json /inheritance:r
+    chmod 600, or on Windows `icacls %USERPROFILE%\\.catchfree.json /inheritance:r
     /grant:r %USERNAME%:R`.
     """
     if not os.path.exists(path):
@@ -3061,20 +3065,20 @@ def resolve_credentials(args, stored):
 def build_parser():
     parser = argparse.ArgumentParser(description="Talk2M VPN client (unofficial)")
     parser.add_argument("--credentials",
-                        default=os.environ.get("TALK2M_CREDENTIALS", DEFAULT_CREDENTIALS),
+                        default=os.environ.get("CATCHFREE_CREDENTIALS", DEFAULT_CREDENTIALS),
                         help='JSON file with {"account","user","password"} (default %s)'
                              % DEFAULT_CREDENTIALS)
-    parser.add_argument("--account", default=os.environ.get("TALK2M_ACCOUNT"))
-    parser.add_argument("--user", default=os.environ.get("TALK2M_USER"))
-    parser.add_argument("--password", default=os.environ.get("TALK2M_PASSWORD"))
+    parser.add_argument("--account", default=os.environ.get("CATCHFREE_ACCOUNT"))
+    parser.add_argument("--user", default=os.environ.get("CATCHFREE_USER"))
+    parser.add_argument("--password", default=os.environ.get("CATCHFREE_PASSWORD"))
     parser.add_argument("--sms-code", help="2FA code, if the account enforces two-step login")
     parser.add_argument("--send-sms", action="store_true",
                         help="ask Talk2M to text a 2FA code to the primary phone")
     parser.add_argument("-v", "--verbose", action="store_true")
-    parser.add_argument("--server", default=os.environ.get("TALK2M_SERVER"),
+    parser.add_argument("--server", default=os.environ.get("CATCHFREE_SERVER"),
                         help="account server (default %s)" % ACCOUNT_SERVER)
     parser.add_argument("--backend", choices=("auto", "direct", "fake"),
-                        default=os.environ.get("TALK2M_BACKEND", "auto"),
+                        default=os.environ.get("CATCHFREE_BACKEND", "auto"),
                         help="auto is direct until the service lands (phase 2)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
@@ -3177,7 +3181,7 @@ def main(argv=None):
     stored = load_credentials(args.credentials)
     account, user, password = resolve_credentials(args, stored)
     if not (account and user and password):
-        parser.error("no credentials: set TALK2M_ACCOUNT/_USER/_PASSWORD, or write %s\n"
+        parser.error("no credentials: set CATCHFREE_ACCOUNT/_USER/_PASSWORD, or write %s\n"
                      '       {"account": "...", "user": "...", "password": "..."}'
                      % args.credentials)
     if args.cmd == "connect" and args.backend != "fake" and not is_admin():
@@ -3215,7 +3219,7 @@ def describe_two_step(two_step, send_sms):
             % (" (%s)" % ", ".join(detail) if detail else ""))
 ```
 
-- [ ] **Step 4: Add `talk2m/__main__.py`**
+- [ ] **Step 4: Add `catchfree/__main__.py`**
 
 ```python
 import sys
@@ -3231,21 +3235,21 @@ if __name__ == "__main__":
 Run: `python3 -m unittest tests.test_cli -v`
 Expected: PASS, 12 tests.
 
-- [ ] **Step 6: Replace `talk2m_connect.py` with the shim**
+- [ ] **Step 6: Replace `catchfree.py` with the shim**
 
 Overwrite the whole file:
 
 ```python
 #!/usr/bin/env python3
-"""Compatibility entry point. The client lives in the talk2m package now.
+"""Compatibility entry point. The client lives in the catchfree package now.
 
-Kept because scripts and docs refer to ./talk2m_connect.py; `python3 -m talk2m`
-and the talk2m.pyz zipapp are the same program.
+Kept because scripts and docs refer to ./catchfree.py; `python3 -m catchfree`
+and the catchfree.pyz zipapp are the same program.
 """
 
 import sys
 
-from talk2m.cli import main
+from catchfree.cli import main
 
 if __name__ == "__main__":
     sys.exit(main())
@@ -3255,9 +3259,9 @@ if __name__ == "__main__":
 
 ```bash
 python3 -m unittest discover -s tests -t . -v
-python3 -m py_compile talk2m_connect.py
-TALK2M_BACKEND=fake TALK2M_ACCOUNT=A TALK2M_USER=u TALK2M_PASSWORD=p ./talk2m_connect.py list
-TALK2M_BACKEND=fake TALK2M_ACCOUNT=A TALK2M_USER=u TALK2M_PASSWORD=p python3 -m talk2m list
+python3 -m py_compile catchfree.py
+CATCHFREE_BACKEND=fake CATCHFREE_ACCOUNT=A CATCHFREE_USER=u CATCHFREE_PASSWORD=p ./catchfree.py list
+CATCHFREE_BACKEND=fake CATCHFREE_ACCOUNT=A CATCHFREE_USER=u CATCHFREE_PASSWORD=p python3 -m catchfree list
 ```
 
 Expected: every test passes; both `list` invocations print the same five-row fleet table.
@@ -3265,7 +3269,7 @@ Expected: every test passes; both `list` invocations print the same five-row fle
 - [ ] **Step 8: Live canary — run this yourself, with real credentials**
 
 ```bash
-./talk2m_connect.py list
+./catchfree.py list
 ```
 
 Expected: the real fleet, in the same column layout as before the refactor. This is the check
@@ -3274,7 +3278,7 @@ run `connect` against production as part of this task** — it disconnects whoev
 currently has connected. Phase 2 tests `connect` deliberately, once.
 
 **Amendments from review.** Review found five regressions against the retired client, fixed in
-`107bffc`. The shipped `talk2m/cli.py` is authoritative:
+`107bffc`. The shipped `catchfree/cli.py` is authoritative:
 
 1. **A dropped tunnel exits 1 again.** The wait loop returned cleanly when the session tore itself
    down, so `main` returned 0. A `systemd Restart=on-failure`, an `until ... do` retry loop, or a
@@ -3298,10 +3302,10 @@ The header assertion was also tightened to compare the whole line, since splitti
 - [ ] **Step 9: Commit**
 
 ```bash
-git add talk2m/cli.py talk2m/__main__.py talk2m_connect.py tests/test_cli.py
+git add catchfree/cli.py catchfree/__main__.py catchfree.py tests/test_cli.py
 git commit -m "Move the CLI onto the Backend interface and retire the old file
 
-Same subcommands, flags, column layout and exit codes; talk2m_connect.py is
+Same subcommands, flags, column layout and exit codes; catchfree.py is
 now a shim so existing scripts and docs keep working. Adds --backend fake for
 development and a status subcommand.
 
@@ -3325,17 +3329,17 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 Replace the bullet `- Keep it one file. It is a tool, not a package.` with:
 
 ```markdown
-- One package, not one file. `talk2m/` holds the client; `talk2m_connect.py` is a shim kept for
+- One package, not one file. `catchfree/` holds the client; `catchfree.py` is a shim kept for
   existing scripts. The privileged process stays standard-library only and ships as readable
   source — no third-party code runs as root. Third-party dependencies are allowed only in the
-  unprivileged GUI (`talk2m/gui/`). The CLI stays stdlib-only so it can ship as a single zipapp.
+  unprivileged GUI (`catchfree/gui/`). The CLI stays stdlib-only so it can ship as a single zipapp.
 ```
 
 - [ ] **Step 2: Update the Layout table in `CLAUDE.md`**
 
-Replace the `talk2m_connect.py` row with rows for `talk2m/errors.py`, `protocol.py`, `vpn.py`,
-`session.py`, `dump.py`, `backend.py`, `cli.py`, and a `talk2m_connect.py` row reading
-"compatibility shim; the CLI lives in `talk2m/cli.py`". Add a `docs/superpowers/specs/` row pointing
+Replace the `catchfree.py` row with rows for `catchfree/errors.py`, `protocol.py`, `vpn.py`,
+`session.py`, `dump.py`, `backend.py`, `cli.py`, and a `catchfree.py` row reading
+"compatibility shim; the CLI lives in `catchfree/cli.py`". Add a `docs/superpowers/specs/` row pointing
 at the GUI design.
 
 - [ ] **Step 3: Replace the Checks section of `CLAUDE.md`**
@@ -3345,8 +3349,8 @@ at the GUI design.
 
 ```bash
 python3 -m unittest discover -s tests -t . -v   # the suite: stdlib only, no network, no root
-python3 -m py_compile talk2m_connect.py
-./talk2m_connect.py list                        # cheapest live end-to-end check; the canary
+python3 -m py_compile catchfree.py
+./catchfree.py list                        # cheapest live end-to-end check; the canary
                                                 # after HMS updates
 ```
 
@@ -3354,16 +3358,16 @@ The suite covers the pure logic — ovpn config, endpoint choice, openvpn log pa
 planning, fault translation, the connect state machine, dump redaction. It never calls Talk2M. Live
 calls are still the only proof the protocol matches, so run `list` after touching transport or login.
 
-`TALK2M_BACKEND=fake` runs any command against canned data, with no account and no network.
+`CATCHFREE_BACKEND=fake` runs any command against canned data, with no account and no network.
 ```
 
 - [ ] **Step 4: Update `README.md`**
 
-In "How it works", change `talk2m_connect.py` to `talk2m/` and note the shim. In "Usage", add:
+In "How it works", change `catchfree.py` to `catchfree/` and note the shim. In "Usage", add:
 
 ```markdown
-`python3 -m talk2m <command>` and `./talk2m_connect.py <command>` are the same program.
-Set `TALK2M_BACKEND=fake` to run against canned data — useful for trying the commands out
+`python3 -m catchfree <command>` and `./catchfree.py <command>` are the same program.
+Set `CATCHFREE_BACKEND=fake` to run against canned data — useful for trying the commands out
 without an account.
 ```
 
@@ -3378,10 +3382,10 @@ python3 -m unittest discover -s tests -t . -v
 
 Standard library only, no network, no root, no Talk2M account. Every test that would otherwise reach
 the API, openvpn or the route table uses an injected fake — see `ConnectSession`'s `tunnel_starter`
-and `route_applier` arguments, and `talk2m.backend.FakeBackend`.
+and `route_applier` arguments, and `catchfree.backend.FakeBackend`.
 
 What is deliberately not covered here, because only production can answer it: that the XML-RPC
-transport, the login call and the fault codes still match what HMS serves. `./talk2m_connect.py list`
+transport, the login call and the fault codes still match what HMS serves. `./catchfree.py list`
 is that check.
 ```
 
@@ -3412,10 +3416,10 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ## Done when
 
 - `python3 -m unittest discover -s tests -t . -v` passes in full on a box with no Talk2M account.
-- `./talk2m_connect.py list` prints the real fleet, unchanged in layout from before the refactor.
-- `TALK2M_BACKEND=fake ./talk2m_connect.py list` works with no network.
+- `./catchfree.py list` prints the real fleet, unchanged in layout from before the refactor.
+- `CATCHFREE_BACKEND=fake ./catchfree.py list` works with no network.
 - `CLAUDE.md` describes the package, not the single file.
-- Nothing in `talk2m/` outside `gui/` imports anything that is not standard library.
+- Nothing in `catchfree/` outside `gui/` imports anything that is not standard library.
 
-Phase 2 (`talk2m/daemon.py`, the socket protocol, `ServiceBackend`, service-aware `--backend auto`)
+Phase 2 (`catchfree/daemon.py`, the socket protocol, `ServiceBackend`, service-aware `--backend auto`)
 starts from here.

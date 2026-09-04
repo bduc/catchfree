@@ -8,14 +8,14 @@ from .errors import Talk2MError, describe_fault
 # The API host is hardcoded in eCatcher (Model.getServerName / Defaults.AS_HOSTNAME).
 # NOT the <server_name> in ecatcherConfig.xml -- that is a legacy settings default, and
 # as.pro.talk2m.com now serves a static stub that faults 1100 "no longer supported".
-ACCOUNT_SERVER = os.environ.get("TALK2M_SERVER", "client.api.talk2m.com")
-CLIENT_REVISION = os.environ.get("TALK2M_REVISION", "7.0.3")
+ACCOUNT_SERVER = os.environ.get("CATCHFREE_SERVER", "client.api.talk2m.com")
+CLIENT_REVISION = os.environ.get("CATCHFREE_REVISION", "7.0.3")
 # ClientInfo.uniqueID identifies the eCatcher *application* to Talk2M and is hardcoded
 # in Model.login() -- it is not a per-installation value. Anything else earns fault 1001
 # InvalidClient ("Client not found"). The <ClientUniqueId> in ecatcherConfig.xml is a
 # different thing: it feeds clientIdentification, the remember-this-computer fingerprint
 # (V1//savedClientId//MAC//user//volumeId, see Model.computeClientIdentification).
-ECATCHER_CLIENT_ID = os.environ.get("TALK2M_CLIENT_ID", "4A356906-CE21-11DE-9CEA-618356D89593")
+ECATCHER_CLIENT_ID = os.environ.get("CATCHFREE_CLIENT_ID", "4A356906-CE21-11DE-9CEA-618356D89593")
 
 # URL module -> remote classes it serves. The two differ (Connections/index.php serves
 # "Connection"), and Commons' three classes all live behind Session/index.php.
@@ -42,14 +42,14 @@ EXPECTED_LOGOUT_FAULTS = ("InvalidToken", "SessionExpired")
 
 def make_ssl_context():
     """client.api.talk2m.com has an ordinary public certificate (DigiCert Global G2),
-    so the system trust store is all we need. TALK2M_CA_BUNDLE covers sites behind a
+    so the system trust store is all we need. CATCHFREE_CA_BUNDLE covers sites behind a
     TLS-intercepting corporate proxy.
 
     (The legacy as.pro.talk2m.com host is on a private SHA-1 hierarchy ending at a 1998
     X.509 v1 VeriSign root, which OpenSSL 3.x rejects outright -- but that host is a
     decommissioned stub and nothing should talk to it.)
     """
-    bundle = os.environ.get("TALK2M_CA_BUNDLE")
+    bundle = os.environ.get("CATCHFREE_CA_BUNDLE")
     return ssl.create_default_context(cafile=bundle) if bundle else ssl.create_default_context()
 
 

@@ -1,4 +1,4 @@
-"""The command line. Same commands and same output as the original single file."""
+"""The command line: argv in, backend calls, text out. No protocol, no openvpn."""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
 from .vpn import ECATCHER_TAP, IS_WINDOWS, is_admin
 
-DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".talk2m.json")
+DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".catchfree.json")
 
 STEP_GLYPH = {"start": "◌", "ok": "✓", "fail": "✗"}
 
@@ -26,7 +26,7 @@ def load_credentials(path):
 
     Keeps the password out of shell history, argv (visible to other processes
     via ps or Task Manager) and any terminal transcript. Restrict the file:
-    chmod 600, or on Windows `icacls %USERPROFILE%\\.talk2m.json /inheritance:r
+    chmod 600, or on Windows `icacls %USERPROFILE%\\.catchfree.json /inheritance:r
     /grant:r %USERNAME%:R`.
     """
     if not os.path.exists(path):
@@ -46,20 +46,20 @@ def resolve_credentials(args, stored):
 def build_parser():
     parser = argparse.ArgumentParser(description="Talk2M VPN client (unofficial)")
     parser.add_argument("--credentials",
-                        default=os.environ.get("TALK2M_CREDENTIALS", DEFAULT_CREDENTIALS),
+                        default=os.environ.get("CATCHFREE_CREDENTIALS", DEFAULT_CREDENTIALS),
                         help='JSON file with {"account","user","password"} (default %s)'
                              % DEFAULT_CREDENTIALS)
-    parser.add_argument("--account", default=os.environ.get("TALK2M_ACCOUNT"))
-    parser.add_argument("--user", default=os.environ.get("TALK2M_USER"))
-    parser.add_argument("--password", default=os.environ.get("TALK2M_PASSWORD"))
+    parser.add_argument("--account", default=os.environ.get("CATCHFREE_ACCOUNT"))
+    parser.add_argument("--user", default=os.environ.get("CATCHFREE_USER"))
+    parser.add_argument("--password", default=os.environ.get("CATCHFREE_PASSWORD"))
     parser.add_argument("--sms-code", help="2FA code, if the account enforces two-step login")
     parser.add_argument("--send-sms", action="store_true",
                         help="ask Talk2M to text a 2FA code to the primary phone")
     parser.add_argument("-v", "--verbose", action="store_true")
-    parser.add_argument("--server", default=os.environ.get("TALK2M_SERVER"),
+    parser.add_argument("--server", default=os.environ.get("CATCHFREE_SERVER"),
                         help="account server (default %s)" % ACCOUNT_SERVER)
     parser.add_argument("--backend", choices=("auto", "direct", "fake"),
-                        default=os.environ.get("TALK2M_BACKEND", "auto"),
+                        default=os.environ.get("CATCHFREE_BACKEND", "auto"),
                         help="auto is direct until the service lands (phase 2)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
@@ -176,7 +176,7 @@ def main(argv=None):
     stored = load_credentials(args.credentials)
     account, user, password = resolve_credentials(args, stored)
     if not (account and user and password):
-        parser.error("no credentials: set TALK2M_ACCOUNT/_USER/_PASSWORD, or write %s\n"
+        parser.error("no credentials: set CATCHFREE_ACCOUNT/_USER/_PASSWORD, or write %s\n"
                      '       {"account": "...", "user": "...", "password": "..."}'
                      % args.credentials)
     if args.cmd == "connect" and args.backend != "fake" and not is_admin():

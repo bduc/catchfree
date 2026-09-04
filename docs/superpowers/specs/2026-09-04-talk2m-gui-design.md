@@ -1,12 +1,12 @@
-# talk2m GUI + service — design
+# catchfree GUI + service — design
 
 Date: 2026-09-04
 Status: approved, not yet implemented
 
 ## Problem
 
-`talk2m_connect.py` works end to end but is a single-file CLI that needs `sudo` for every tunnel and
-gives no way to see what a tunnel is doing. HMS ships no eCatcher for Linux, so on Linux there is no
+The CLI works end to end, but it needs `sudo` for every tunnel and gives no way to see what a
+tunnel is doing while it runs. HMS ships no eCatcher for Linux, so on Linux there is no
 GUI at all; on Windows eCatcher exists and is the incumbent.
 
 We want a desktop application that opens Talk2M tunnels, plus a CLI that keeps working from scripts.
@@ -30,8 +30,8 @@ Linux is the primary target. Windows is a later phase, because eCatcher already 
 
 ```
 ┌─ user session ────────────────┐      ┌─ root ──────────────────────┐
-│  talk2m gui   (frozen binary) │      │  talk2md  (stdlib python)   │
-│  talk2m cli   (zipapp / .py)  │◄────►│    Talk2M XML-RPC session   │
+│  catchfree gui   (frozen binary) │      │  catchfreed  (stdlib python)   │
+│  catchfree cli   (zipapp / .py)  │◄────►│    Talk2M XML-RPC session   │
 │        │                      │ unix │    openvpn (dev tap)        │
 │        └─ Backend interface ──┘ sock │    ip route                 │
 └───────────────────────────────┘      └─────────────────────────────┘
@@ -41,7 +41,7 @@ A privileged long-lived service owns tunnels; unprivileged front-ends drive it o
 
 Both front-ends program against one `Backend` interface with three implementations:
 
-- **`ServiceBackend`** — RPC over `/run/talk2m/sock`. The normal path.
+- **`ServiceBackend`** — RPC over `/run/catchfree/sock`. The normal path.
 - **`DirectBackend`** — everything in-process, as `connect` behaves today. Used where no service is
   installed; requires root. This preserves the "scp one file to a server and run it" workflow.
 - **`FakeBackend`** — canned fleet and a simulated tunnel, so the GUI can be built, demoed and tested
@@ -55,39 +55,39 @@ front-end call including `list` and `dump` proxies through it rather than loggin
 reason the service holds the whole session rather than just the tunnel: a second concurrent login on
 the same account is an untested risk against a production quota.
 
-**The privileged process stays stdlib-only.** `talk2md` imports nothing outside the standard library,
+**The privileged process stays stdlib-only.** `catchfreed` imports nothing outside the standard library,
 is shipped as readable source rather than frozen, and is auditable in place. pywebview and PyInstaller
 exist only in the unprivileged GUI. Nothing from PyPI ever executes as root.
 
 ### Layout
 
-The single file becomes a small package. Modules stay narrow enough to hold in context whole.
+The client is a small package. Modules stay narrow enough to hold in context whole.
 
 | path | responsibility | deps |
 |---|---|---|
-| `talk2m/protocol.py` | XML-RPC client, `REMOTE_CLASSES`, fault mapping | stdlib |
-| `talk2m/vpn.py` | ovpn config generation, openvpn process, tap, routes | stdlib |
-| `talk2m/session.py` | connect state machine and teardown | stdlib |
-| `talk2m/daemon.py` | socket server, connection state, event stream | stdlib |
-| `talk2m/backend.py` | `Backend` interface + Service/Direct/Fake | stdlib |
-| `talk2m/cli.py` | `list`, `dump`, `connect`, `status`, `gui` | stdlib |
-| `talk2m/errors.py` | fault code → human message | stdlib |
-| `talk2m/gui/app.py` | pywebview window, JS bridge | pywebview |
-| `talk2m/gui/web/` | `index.html`, `app.js`, `style.css` — no npm, no build step | — |
-| `talk2m_connect.py` | shim that execs the CLI so existing scripts keep working | stdlib |
+| `catchfree/protocol.py` | XML-RPC client, `REMOTE_CLASSES`, fault mapping | stdlib |
+| `catchfree/vpn.py` | ovpn config generation, openvpn process, tap, routes | stdlib |
+| `catchfree/session.py` | connect state machine and teardown | stdlib |
+| `catchfree/daemon.py` | socket server, connection state, event stream | stdlib |
+| `catchfree/backend.py` | `Backend` interface + Service/Direct/Fake | stdlib |
+| `catchfree/cli.py` | `list`, `dump`, `connect`, `status`, `gui` | stdlib |
+| `catchfree/errors.py` | fault code → human message | stdlib |
+| `catchfree/gui/app.py` | pywebview window, JS bridge | pywebview |
+| `catchfree/gui/web/` | `index.html`, `app.js`, `style.css` — no npm, no build step | — |
+| `catchfree.py` | executable entry point that execs the CLI | stdlib |
 
-`talk2m.pyz`, a zipapp build of the CLI, preserves the one-stdlib-file property used on servers today.
+`catchfree.pyz`, a zipapp build of the CLI, preserves the one-stdlib-file property used on servers today.
 
 ## The service
 
 ### Transport and authorization
 
-`AF_UNIX` stream socket at `/run/talk2m/sock`, mode `0660`, owned by group `talk2m`. Group membership
+`AF_UNIX` stream socket at `/run/catchfree/sock`, mode `0660`, owned by group `catchfree`. Group membership
 is the authorization boundary and the kernel enforces it before a byte is read. The service also reads
 `SO_PEERCRED` to record which uid owns a connection, so `status` can report who holds the tunnel and a
 second user gets an explicit refusal rather than a confusing failure.
 
-systemd unit `talk2md.service`, `Type=notify`, `After=network-online.target`, `RuntimeDirectory=talk2m`
+systemd unit `catchfreed.service`, `Type=notify`, `After=network-online.target`, `RuntimeDirectory=catchfree`
 with `RuntimeDirectoryMode=0750` so systemd owns the directory's lifecycle and the certificate
 subdirectories vanish on stop or crash. No socket activation — the service must persist across client
 restarts regardless.
@@ -122,7 +122,7 @@ login(creds) ─┬─► {"status":"ok", fleet}
                        └─ login(creds + smsCode) ──► ok
 connect(deviceId)
    getVpnServerEndPointInfo → prefer UDP, else TCP
-   write ca/cert/key 0600 into /run/talk2m/<id>/
+   write ca/cert/key 0600 into /run/catchfree/<id>/
    spawn openvpn, read until "Initialization Sequence Completed"
    poll getUserConnectionInfo every 250ms until connectionStatus == 3 (240 tries, per eCatcher)
    connectDevice → vpnIp
@@ -176,7 +176,7 @@ process running as root. On launch it calls `status`:
 - **Session alive, no tunnel** — go straight to the fleet, still no login.
 - **Idle service** — show the login screen.
 - **No socket, or permission denied** — a blocking screen naming the cause and the fix: the service
-  is not running (`systemctl start talk2md`), or this user is not in the `talk2m` group. Never a
+  is not running (`systemctl start catchfreed`), or this user is not in the `catchfree` group. Never a
   generic connection error, and never a silent fallback to something privileged.
 
 ### Main window
@@ -213,9 +213,9 @@ buys nothing.
 
 ### Credentials at rest
 
-Account and username in `~/.config/talk2m/config.json`. The password, when remembered, goes to the
-desktop keyring via `secret-tool` where present, otherwise to `~/.talk2m.json` at `0600` with the
-warning the CLI already prints. Existing `~/.talk2m.json` and `TALK2M_*` env vars keep working
+Account and username in `~/.config/catchfree/config.json`. The password, when remembered, goes to the
+desktop keyring via `secret-tool` where present, otherwise to `~/.catchfree.json` at `0600` with the
+warning the CLI already prints. Existing `~/.catchfree.json` and `CATCHFREE_*` env vars keep working
 unchanged and are read as defaults, so a box already set up for the CLI needs no migration.
 
 ### Log pane
@@ -226,7 +226,7 @@ for those three sources and a copy button producing a paste-ready report.
 ### Settings
 
 openvpn binary path, protocol preference (UDP / TCP / auto), API host and client revision overrides
-(the `TALK2M_SERVER` and `TALK2M_REVISION` escape hatches, exposed because HMS moves things), and log
+(the `CATCHFREE_SERVER` and `CATCHFREE_REVISION` escape hatches, exposed because HMS moves things), and log
 verbosity.
 
 ### Visual direction
@@ -254,16 +254,16 @@ There is no suite today; this work brings one.
 - **Unit tests** over the logic that is currently untestable because it is welded to I/O: ovpn config
   generation, endpoint preference, fault → message mapping, route-overlap detection, RPC framing.
 - **`FakeBackend`** for GUI development, so phase 3 touches no production account.
-- **Live smoke** stays the final word, with `talk2m list` as the canary after any change to transport
+- **Live smoke** stays the final word, with `catchfree list` as the canary after any change to transport
   or login, exactly as `CLAUDE.md` requires.
 
 ## Packaging
 
 | artifact | contents |
 |---|---|
-| `talk2m.pyz` | zipapp CLI, stdlib only, single file |
-| `talk2m-gui` | PyInstaller binary: pywebview + web assets |
-| `.deb` + `install.sh` | `/usr/lib/talk2m/` sources, `talk2md.service`, `talk2m` group, desktop entry |
+| `catchfree.pyz` | zipapp CLI, stdlib only, single file |
+| `catchfree-gui` | PyInstaller binary: pywebview + web assets |
+| `.deb` + `install.sh` | `/usr/lib/catchfree/` sources, `catchfreed.service`, `catchfree` group, desktop entry |
 
 The `.deb` ships the service as plain Python source rather than frozen. It is stdlib-only by design so
 it needs no bundling, and shipping it readable is the point: what runs as root stays auditable.
@@ -274,8 +274,8 @@ Each phase is independently verifiable and leaves the tool working, and each get
 implementation plan rather than one plan spanning all five.
 
 1. **Refactor.** One file becomes the package; CLI behaviour unchanged; `FakeBackend`; first unit
-   tests; `CLAUDE.md` updated. Verified by `talk2m list` against production still working.
-2. **Service.** `talk2md`, socket protocol, state machine, service-aware CLI with direct fallback.
+   tests; `CLAUDE.md` updated. Verified by `catchfree list` against production still working.
+2. **Service.** `catchfreed`, socket protocol, state machine, service-aware CLI with direct fallback.
    Verified by connecting to a real Ewon through the service and confirming clean teardown.
 3. **GUI.** pywebview shell and the screens above, built against `FakeBackend`; live-verified once at
    the end.
@@ -288,7 +288,7 @@ implementation plan rather than one plan spanning all five.
 `CLAUDE.md` currently says "Keep it one file. It is a tool, not a package." That rule is superseded in
 phase 1 and becomes:
 
-> One package, not one file. The privileged process (`talk2md`) stays standard-library only and is
+> One package, not one file. The privileged process (`catchfreed`) stays standard-library only and is
 > shipped as readable source — no third-party code runs as root. Third-party dependencies are
 > permitted only in the unprivileged GUI. The CLI stays stdlib-only so it can ship as a single zipapp.
 

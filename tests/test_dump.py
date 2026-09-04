@@ -1,6 +1,6 @@
 import unittest
 
-from talk2m.dump import collect
+from catchfree.dump import collect
 
 CERT = {"ca": "CA-PEM", "cert": "CERT-PEM", "pvk": "-----BEGIN PRIVATE KEY-----"}
 TOKEN = "tok-live-session-secret"

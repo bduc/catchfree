@@ -1,6 +1,6 @@
 import unittest
 
-from talk2m.errors import Fault, Talk2MError, describe_fault
+from catchfree.errors import Fault, Talk2MError, describe_fault
 
 
 class DescribeFaultTests(unittest.TestCase):

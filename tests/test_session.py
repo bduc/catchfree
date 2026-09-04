@@ -5,8 +5,8 @@ import time
 import unittest
 from contextlib import redirect_stderr
 
-from talk2m.errors import Talk2MError
-from talk2m.session import ConnectSession, State
+from catchfree.errors import Talk2MError
+from catchfree.session import ConnectSession, State
 
 DEVICE = {"id": 1, "name": "MACHINE-042", "sn": "1904-0031",
           "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"}
@@ -108,7 +108,7 @@ class SessionTestCase(unittest.TestCase):
             tunnel_starter=tunnel_starter,
             route_applier=route_applier,
             local_nets=local_nets if local_nets is not None else [],
-            workdir_factory=lambda: "/tmp/talk2m-test",
+            workdir_factory=lambda: "/tmp/catchfree-test",
             openvpn_binary="/usr/sbin/openvpn",
             cert_writer=lambda workdir, cert, endpoint, binary: None,
             cleanup=lambda workdir: None,
@@ -140,13 +140,13 @@ class ConnectTests(SessionTestCase):
         session.connect("MACHINE-042")
         self.assertIn(("connect_device", 1), api.calls)
 
-    def test_waits_until_talk2m_sees_the_tunnel(self):
+    def test_waits_until_catchfree_sees_the_tunnel(self):
         api = FakeApi(online_after=3)
         session, _events, _tunnels, _routes = self.make_session(api)
         session.connect(1)
         self.assertEqual(session.state, State.CONNECTED)
 
-    def test_gives_up_if_talk2m_never_sees_the_tunnel(self):
+    def test_gives_up_if_catchfree_never_sees_the_tunnel(self):
         api = FakeApi(online_after=10 ** 6)
         session, events, tunnels, _routes = self.make_session(api, poll_timeout=0.01)
         with self.assertRaises(Talk2MError):

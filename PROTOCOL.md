@@ -166,7 +166,7 @@ each is a plain Java interface, so it reads as documentation. URL module → rem
 | `DeviceManagement` | `Firmwares` |
 
 Read-only calls worth knowing, beyond what login already returns — these are what the eCatcher UI
-shows on its Fleet/Users/Pools/Account pages, and what `talk2m_connect.py dump` collects:
+shows on its Fleet/Users/Pools/Account pages, and what `catchfree.py dump` collects:
 
 - `Device.getServiceInfos` / `getLanDeviceInfos` / `getInventoryInfos` (batch, take a device-id list)
 - `Device.getApplicationSupportedByTunnel` / `getTunnelMesureResult` / `retrieveEwonConfiguration` (per device)
@@ -278,9 +278,9 @@ and parallel access to several Ewons (needs one Talk2M user per concurrent devic
 ## 7. Running the prototype
 
 ```
-set TALK2M_ACCOUNT / TALK2M_USER / TALK2M_PASSWORD
-python talk2m_connect.py list                 # API only, no tunnel, any OS, no privileges
-sudo -E ./talk2m_connect.py connect <name>    # Linux: needs root
+set CATCHFREE_ACCOUNT / CATCHFREE_USER / CATCHFREE_PASSWORD
+python catchfree.py list                 # API only, no tunnel, any OS, no privileges
+sudo -E ./catchfree.py connect <name>    # Linux: needs root
 ```
 
 `list` exercises the entire API leg (login, token, certificate, fleet) without touching the network
@@ -295,5 +295,5 @@ elevated shell. Linux has no such contention — openvpn creates its own tap dev
 
 - `src/xmlrpc-client/` — decompiled Talk2M API client (the SDK, incl. `client/Example.java`)
 - `src/ecatcher/` — decompiled eCatcher application (`business/`, `gui/workers/StartConnectionWorker.java`)
-- `talk2m_connect.py` — Linux prototype implementing section 3
+- `catchfree.py` — Linux prototype implementing section 3
 - `tools/cfr.jar` — decompiler used

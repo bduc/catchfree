@@ -1,4 +1,4 @@
-# talk2m-connect
+# catchfree
 
 A command-line Talk2M VPN client for Linux, reimplementing what HMS's **eCatcher** does on Windows.
 
@@ -21,16 +21,16 @@ LAN routing all verified against production Talk2M from Linux and from Windows (
 ## Usage
 
 ```bash
-export TALK2M_ACCOUNT=YourAccount TALK2M_USER=automation TALK2M_PASSWORD=...
-# or write ~/.talk2m.json: {"account": "...", "user": "...", "password": "..."}
-# then: chmod 600 ~/.talk2m.json
+export CATCHFREE_ACCOUNT=YourAccount CATCHFREE_USER=automation CATCHFREE_PASSWORD=...
+# or write ~/.catchfree.json: {"account": "...", "user": "...", "password": "..."}
+# then: chmod 600 ~/.catchfree.json
 
-./talk2m_connect.py list                        # fleet: id, name, vpn ip, lan, status
-./talk2m_connect.py status                      # show the current connection, if any
-./talk2m_connect.py dump -o talk2m.json         # everything the API exposes, as JSON
-./talk2m_connect.py dump --full                 # + per-device endpoint/application/measure calls
-sudo -E ./talk2m_connect.py connect "MACHINE-042"   # tunnel; Ctrl-C tears it down cleanly
-./talk2m_connect.py --backend fake list         # canned data, no account needed
+./catchfree.py list                        # fleet: id, name, vpn ip, lan, status
+./catchfree.py status                      # show the current connection, if any
+./catchfree.py dump -o catchfree.json         # everything the API exposes, as JSON
+./catchfree.py dump --full                 # + per-device endpoint/application/measure calls
+sudo -E ./catchfree.py connect "MACHINE-042"   # tunnel; Ctrl-C tears it down cleanly
+./catchfree.py --backend fake list         # canned data, no account needed
 ```
 
 `connect` accepts a device name or id. It opens the tunnel, waits until Talk2M reports the user
@@ -47,14 +47,14 @@ narration.
 Two-factor accounts: `--send-sms` requests a code, then pass it with `--sms-code`. Unattended use
 needs a user without 2FA.
 
-`python3 -m talk2m <command>` and `./talk2m_connect.py <command>` are the same program.
-Set `TALK2M_BACKEND=fake` (or pass `--backend fake`) to run against canned data — useful for trying
+`python3 -m catchfree <command>` and `./catchfree.py <command>` are the same program.
+Set `CATCHFREE_BACKEND=fake` (or pass `--backend fake`) to run against canned data — useful for trying
 the commands out without an account.
 
 ## How it works
 
 ```
-talk2m/  (talk2m_connect.py is a thin shim over this)
+catchfree/  (catchfree.py is the entry point)
   |  XML-RPC/HTTPS -> https://client.api.talk2m.com/clientServices/<Module>/index.php
   |     login returns the session token AND the OpenVPN client certificate
   |     getVpnServerEndPointInfo(deviceId) -> which client.vpnNN.talk2m.com to dial
@@ -78,8 +78,8 @@ is in **[PROTOCOL.md](PROTOCOL.md)**. Read it before changing the client.
   arrangement) is still an open item before this carries production weight.
 - **Expect breakage.** The protocol is undocumented and HMS moves things — the previous API host was
   decommissioned mid-2025. `list` is a cheap canary to run after any Talk2M or eCatcher release.
-- **Never commit credentials.** `~/.talk2m.json` lives outside the repo; `.gitignore` also covers a
-  local `.talk2m.json`. `dump` redacts `userCertificate` because it contains the VPN private key.
+- **Never commit credentials.** `~/.catchfree.json` lives outside the repo; `.gitignore` also covers a
+  local `.catchfree.json`. `dump` redacts `userCertificate` because it contains the VPN private key.
 - **Do not redistribute `src/`.** It is decompiled HMS code, kept locally as the reference for
   interoperability work. It is gitignored deliberately; keep it that way.
 

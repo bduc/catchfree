@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from talk2m.backend import DirectBackend, LoginResult, fleet_rows
+from catchfree.backend import DirectBackend, LoginResult, fleet_rows
 
 STARTUP = {
     "token": "tok",
@@ -68,7 +68,7 @@ class FakeSession:
 
 
 def _event(step, status, message):
-    from talk2m.session import Event
+    from catchfree.session import Event
     return Event(step, status, message)
 
 
@@ -121,7 +121,7 @@ class LoginTests(unittest.TestCase):
         self.assertTrue(api.login_args["send_sms"])
 
     def test_idle_status_has_the_same_keys_as_a_real_session(self):
-        from talk2m.session import ConnectSession
+        from catchfree.session import ConnectSession
         backend, _api, _sessions = make_backend()
         self.assertEqual(set(backend.status()), set(ConnectSession(api=None).status()))
 
@@ -184,7 +184,7 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(len(backend.logs()), 1)
 
     def test_connect_without_logging_in_is_refused(self):
-        from talk2m.errors import Talk2MError
+        from catchfree.errors import Talk2MError
         backend, _api, _sessions = make_backend()
         with self.assertRaises(Talk2MError):
             backend.connect(1)

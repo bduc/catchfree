@@ -1,5 +1,5 @@
 # Credentials -- never commit
-.talk2m.json
+.catchfree.json
 *.env
 
 # Decompiled HMS code: local interoperability reference, not ours to redistribute.
@@ -15,7 +15,7 @@ tools/
 
 __pycache__/
 *.pyc
-talk2m.json
+catchfree.json
 
 # Brainstorming mockups
 .superpowers/

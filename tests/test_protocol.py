@@ -3,8 +3,8 @@ import io
 import unittest
 import xmlrpc.client
 
-from talk2m.errors import Talk2MError
-from talk2m.protocol import ECATCHER_CLIENT_ID, Talk2M
+from catchfree.errors import Talk2MError
+from catchfree.protocol import ECATCHER_CLIENT_ID, Talk2M
 
 
 class FakeMethod:
@@ -121,7 +121,7 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(calls[0][1][0]["smsCode"], "123456")
         self.assertTrue(calls[0][1][2]["sendSmsToPrimaryPhone"])
 
-    def test_faults_become_translated_talk2m_errors(self):
+    def test_faults_become_translated_catchfree_errors(self):
         fault = xmlrpc.client.Fault(1050, "Incorrect Login")
         api, _calls, _urls = make_api({"Session.startAndGetInfoWithSecondStep": fault})
         with self.assertRaises(Talk2MError) as caught:
