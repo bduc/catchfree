@@ -1853,6 +1853,7 @@ stops the two implementations drifting.
 ```python
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import unittest
@@ -1967,6 +1968,89 @@ class AvailabilityTests(ServiceBackendTestCase):
         self.assertFalse(service_available(os.path.join(self.dir, "nope")))
 
 
+class ReconnectionTests(ServiceBackendTestCase):
+    def _sever(self):
+        """Simulate the daemon dying out from under an established connection.
+
+        self.server.shutdown() + self.server.server_close() alone do *not* do
+        this: DaemonServer sets daemon_threads = True, and
+        ThreadingMixIn.server_close() only joins (and never otherwise touches)
+        threads whose `daemon` flag is False -- confirmed against the stdlib
+        source and empirically. So an already-accepted connection's handler
+        thread keeps right on serving requests after the server object is
+        "closed". Shutting down the socket the client is actually holding is
+        what reproduces "the daemon is gone" the way ServiceBackend would
+        really observe it: the next write raises a raw BrokenPipeError, same
+        as review found against a real daemon killed with SIGKILL.
+        """
+        self.server.shutdown()
+        self.server.server_close()
+        self.backend._sock.shutdown(socket.SHUT_RDWR)
+
+    def test_a_restarted_daemon_gives_a_talk2m_error_not_a_socket_error(self):
+        # The whole seam depends on failures arriving as Talk2MError with a hint.
+        self.backend.login("Acme", "bob", "hunter2")
+        self._sever()
+        with self.assertRaises(Talk2MError) as caught:
+            self.backend.status()
+        self.assertTrue(caught.exception.fault, "the failure should carry a hint")
+
+    def test_it_reconnects_to_a_daemon_that_came_back(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self._sever()
+        try:
+            self.backend.status()
+        except Talk2MError:
+            pass
+        # A fresh daemon on the same socket path, as a restart would be.
+        self.service = daemon.Service(backend_factory=lambda: FakeBackend())
+        self.server = daemon.serve(self.path, self.service)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.assertEqual(self.backend.status()["state"], "idle")
+
+    def test_a_failed_write_does_not_leak_a_pending_slot(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self._sever()
+        for _ in range(3):
+            try:
+                self.backend.status()
+            except Talk2MError:
+                pass
+        self.assertEqual(self.backend._pending, {},
+                         "a failed call left its slot behind")
+
+    def test_a_reconnection_re_attaches_the_event_stream(self):
+        from catchfree.session import STEPS
+        seen = []
+        self.backend.subscribe(seen.append)
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect("MACHINE-042")
+        # Each step emits both a "start" and an "ok"/"fail" event, so a
+        # successful connect is len(STEPS) * 2 events, matching
+        # EventTests.test_subscribers_receive_the_five_steps. Draining all of
+        # them (not just len(STEPS)) matters here: wait_for_events counts
+        # semaphore releases, and leftover releases from this first batch
+        # would let the second wait below return before any new event from
+        # the reconnected stream has actually arrived.
+        self.backend.wait_for_events(len(STEPS) * 2, timeout=5)
+        self.assertTrue(seen, "no events before the reconnection")
+        before = len(seen)
+        self.backend._drop_connection()
+        self.backend.login("Acme", "bob", "hunter2")
+        # _drop_connection only tears down the client's socket -- the daemon
+        # (and the FakeBackend behind it) is not actually restarted here, so
+        # it still thinks MACHINE-042 is connected from above. A real daemon
+        # restart would reset that state for free; here disconnect() stands
+        # in for it so the second connect() below is exercising the
+        # reconnect-and-resubscribe path, not tripping over stale state.
+        self.backend.disconnect()
+        self.backend.connect("MACHINE-042")
+        self.backend.wait_for_events(len(STEPS) * 2, timeout=5)
+        self.assertGreater(len(seen), before,
+                           "the stream went silent after reconnecting")
+
+
 class TunnelSurvivalTests(ServiceBackendTestCase):
     def test_the_tunnel_outlives_the_client(self):
         self.backend.login("Acme", "bob", "hunter2")
@@ -1997,14 +2081,13 @@ reader thread demultiplexes: frames with an id belong to a waiting caller, frame
 with an event belong to the subscribers.
 """
 
-import collections
 import itertools
 import socket
 import sys
 import threading
 
 from . import rpc
-from .backend import LOG_LIMIT, Backend, LoginResult
+from .backend import Backend, LoginResult
 from .daemon import DEFAULT_SOCKET
 from .errors import Fault, Talk2MError
 from .session import Event
@@ -2017,10 +2100,11 @@ def _service_error(message, hint):
 def service_available(socket_path=DEFAULT_SOCKET):
     """True when something is listening and willing to talk to us."""
     try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(2.0)
-        sock.connect(socket_path)
-        sock.close()
+        # A context manager, so a failed connect() still closes the socket
+        # instead of leaking the fd.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(socket_path)
         return True
     except OSError:
         return False
@@ -2052,41 +2136,81 @@ class ServiceBackend(Backend):
         self._ids = itertools.count(1)
         self._pending = {}
         self._subscribers = []
-        self._events = collections.deque(maxlen=LOG_LIMIT)
         self._arrived = threading.Semaphore(0)
-        self._closed = False
+        self._resubscribe = False
+        self._reader_error = None
 
     # -- connection
 
     def _ensure(self):
         if self._sock is not None:
             return
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(self._path)
         except FileNotFoundError:
+            sock.close()
             raise _service_error(
                 "the catchfree service is not running",
                 "start it with `sudo systemctl start catchfreed`, or use "
                 "`--backend direct` (which needs root)") from None
         except PermissionError:
+            sock.close()
             raise _service_error(
                 "not allowed to talk to the catchfree service",
                 "add yourself to the catchfree group: `sudo usermod -aG catchfree $USER`, "
                 "then log out and back in") from None
         except OSError as exc:
+            sock.close()
             raise _service_error("cannot reach the catchfree service: %s" % exc,
                                  "check that catchfreed is running") from None
         self._sock = sock
         self._rfile = sock.makefile("r", encoding="utf-8", newline="\n")
         self._wfile = sock.makefile("w", encoding="utf-8", newline="\n")
+        self._reader_error = None
+        # A reconnection has no subscription on the daemon even though this
+        # object still holds the callbacks, so the next _call must re-attach
+        # the stream -- otherwise a front-end that subscribed keeps its
+        # callbacks and silently stops receiving anything.
+        if self._subscribers:
+            self._resubscribe = True
         threading.Thread(target=self._read_forever, name="catchfree-rpc", daemon=True).start()
+
+    def _drop_connection(self):
+        """Tear down a dead connection so the next _ensure() rebuilds one.
+
+        Shutdown before close: the reader thread is almost always blocked in a
+        read on _rfile, and closing that buffered object out from under it
+        would block this call until the read unblocks on its own -- which
+        without traffic is never. Shutdown operates on the socket itself, so
+        it reliably makes that blocked read return end-of-file instead. Every
+        step here tolerates the connection already being half (or fully) dead.
+        """
+        try:
+            self._sock and self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        for handle in (self._rfile, self._wfile):
+            try:
+                handle and handle.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            self._sock and self._sock.close()
+        except OSError:
+            pass
+        self._sock = None
+        self._rfile = None
+        self._wfile = None
 
     def _read_forever(self):
         try:
             while True:
                 line = self._rfile.readline(rpc.MAX_LINE + 1)
                 if not line:
+                    break
+                if len(line) > rpc.MAX_LINE:
+                    self._reader_error = "the service sent a frame larger than the protocol allows"
                     break
                 try:
                     frame = rpc.decode(line)
@@ -2107,26 +2231,40 @@ class ServiceBackend(Backend):
     def _dispatch_event(self, payload):
         event = Event(payload.get("step", ""), payload.get("status", ""),
                       payload.get("message", ""), payload.get("detail", ""))
-        self._events.append(event)
-        self._arrived.release()
         for callback in list(self._subscribers):
             try:
                 callback(event)
             except Exception:
                 pass          # a front-end that raises must not kill the reader
+        self._arrived.release()
 
     def _call(self, method, params=None):
         self._ensure()
+        if self._resubscribe and method != "subscribe":
+            self._resubscribe = False
+            try:
+                self._call("subscribe")
+            except Talk2MError as exc:
+                # Not the owner yet is routine; connect() subscribes again.
+                if not (exc.fault and exc.fault.name == "NotLoggedIn"):
+                    raise
         request_id = next(self._ids)
         slot = _Slot()
         self._pending[request_id] = slot
-        with self._write_lock:
-            self._wfile.write(rpc.encode(rpc.request(request_id, method, params)))
-            self._wfile.flush()
+        try:
+            with self._write_lock:
+                self._wfile.write(rpc.encode(rpc.request(request_id, method, params)))
+                self._wfile.flush()
+        except (OSError, ValueError) as exc:
+            self._pending.pop(request_id, None)
+            self._drop_connection()
+            raise _service_error("lost the connection to the catchfree service: %s" % exc,
+                                 "it may have restarted -- try again") from None
         frame = slot.wait(self._timeout)
         if frame is None:
             self._pending.pop(request_id, None)
-            raise _service_error("the catchfree service did not answer",
+            message = self._reader_error or "the catchfree service did not answer"
+            raise _service_error(message,
                                  "check `systemctl status catchfreed` and its journal")
         if not frame.get("ok"):
             error = frame.get("error") or {}
@@ -2136,17 +2274,11 @@ class ServiceBackend(Backend):
         return frame.get("result")
 
     def close(self):
-        self._closed = True
-        for handle in (self._rfile, self._wfile):
-            try:
-                handle and handle.close()
-            except OSError:
-                pass
-        try:
-            self._sock and self._sock.close()
-        except OSError:
-            pass
-        self._sock = None
+        # _drop_connection is the teardown; the lock is what close() adds to it,
+        # so a concurrent in-flight _call cannot have _wfile pulled out from
+        # under its write and turn that into a raw "I/O operation on closed file".
+        with self._write_lock:
+            self._drop_connection()
 
     def wait_for_events(self, count, timeout=5.0):
         """Block until count events have arrived, or timeout. For tests and the CLI."""
@@ -2182,9 +2314,20 @@ class ServiceBackend(Backend):
                 for e in self._call("logs", {"limit": limit})]
 
     def subscribe(self, callback):
+        # The callback is registered locally no matter what. A front-end is
+        # entitled to call this before login -- the daemon's subscribe is
+        # owner-only, so that attempt fails with NotLoggedIn, and that failure
+        # is routine here: connect() issues its own subscribe once a session
+        # exists, which is what actually turns the stream on. Any other
+        # refusal (a session someone else holds, say) is not routine and
+        # surfaces.
         self._subscribers.append(callback)
         self._ensure()
-        self._call("subscribe")
+        try:
+            self._call("subscribe")
+        except Talk2MError as exc:
+            if not (exc.fault and exc.fault.name == "NotLoggedIn"):
+                raise
 
     def dump(self, **kwargs):
         return self._call("dump", {"full": bool(kwargs.get("full")),
