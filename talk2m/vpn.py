@@ -4,10 +4,13 @@ Everything above the process boundary is a pure function so it can be tested
 without root, a tap device or a network.
 """
 
+import ipaddress
 import os
 import re
 import shutil
 import subprocess
+import time
+from typing import List, NamedTuple, Optional
 
 from .errors import Talk2MError
 from .protocol import PROTO_NAMES, PROTO_TCP, PROTO_UDP
@@ -131,3 +134,155 @@ def write_session_files(workdir, cert, endpoint, binary):
     with open(config_path, "w") as fh:
         fh.write(config)
     return config_path
+
+
+# Linux: "TUN/TAP device tap0 opened" -- Windows: "tap-windows6 device [Talk2m-eCatcher] opened"
+_IFNAME_BRACKET = re.compile(r"device \[([^\]]+)\] opened")
+_IFNAME_PLAIN = re.compile(r"TUN/TAP device (\S+) opened")
+# The address arrives inside the server's PUSH_REPLY: "...,ifconfig 10.219.12.44 255.255.0.0"
+_VPN_IP = re.compile(r"ifconfig (\d+\.\d+\.\d+\.\d+) (\d+\.\d+\.\d+\.\d+)")
+
+
+def parse_openvpn_line(line):
+    """One openvpn log line -> (what it told us, the value), or None.
+
+    Kinds: "ifname", "vpn_ip", "ready".
+    """
+    if not line:
+        return None
+    match = _IFNAME_BRACKET.search(line) or _IFNAME_PLAIN.search(line)
+    if match:
+        return ("ifname", match.group(1))
+    match = _VPN_IP.search(line)
+    if match:
+        return ("vpn_ip", match.group(1))
+    if "Initialization Sequence Completed" in line:
+        return ("ready", "")
+    return None
+
+
+class Tunnel:
+    """A running openvpn process and what it told us about itself."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.ifname = None
+        self.vpn_ip = None
+
+    def read_line(self):
+        return self.proc.stdout.readline()
+
+    def poll(self):
+        return self.proc.poll()
+
+    def stop(self, timeout=10):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+def start_openvpn(binary, workdir, on_line=None, timeout=60):
+    """Start openvpn and wait for Initialization Sequence Completed.
+
+    on_line receives every log line as it arrives, so callers can stream it
+    without this function deciding where output belongs.
+    """
+    proc = subprocess.Popen(
+        [binary, "--config", "talk2m.ovpn"], cwd=workdir,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+    tunnel = Tunnel(proc)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        line = tunnel.read_line()
+        if not line:
+            raise Talk2MError("openvpn exited during startup (rc=%s)" % proc.poll())
+        line = line.rstrip()
+        if on_line:
+            on_line(line)
+        parsed = parse_openvpn_line(line)
+        if not parsed:
+            continue
+        kind, value = parsed
+        if kind == "ifname":
+            tunnel.ifname = value
+        elif kind == "vpn_ip":
+            tunnel.vpn_ip = value
+        elif kind == "ready":
+            return tunnel
+    tunnel.stop()
+    raise Talk2MError("openvpn did not come up within %ss" % timeout)
+
+
+_IGNORED_LOCAL = (ipaddress.IPv4Network("0.0.0.0/0"),
+                  ipaddress.IPv4Network("169.254.0.0/16"))
+
+
+def parse_ip_route(output):
+    """Networks from `ip route show`, minus the ones that overlap everything."""
+    nets = []
+    for line in output.splitlines():
+        token = line.split()[0] if line.split() else ""
+        if token == "default":
+            continue
+        try:
+            candidate = ipaddress.IPv4Network(token, strict=False)
+        except ValueError:
+            continue
+        if candidate in _IGNORED_LOCAL or candidate in nets:
+            continue
+        nets.append(candidate)
+    return nets
+
+
+def local_networks():
+    """What this host is already on. Empty on Windows -- see phase 5."""
+    if IS_WINDOWS:
+        return []
+    result = subprocess.run(["ip", "route", "show"], capture_output=True, text=True)
+    return parse_ip_route(result.stdout) if result.returncode == 0 else []
+
+
+class RoutePlan(NamedTuple):
+    mode: str                     # "subnet" or "hosts"
+    nets: List[ipaddress.IPv4Network]
+    conflict: Optional[ipaddress.IPv4Network]
+
+
+def plan_routes(lan_net, ewon_lan_ip, local_nets, lan_device_ips=()):
+    """Decide what to add to the route table.
+
+    If the Ewon's LAN overlaps a network this host is already on, routing the
+    whole subnet would steal traffic from the user's own network. eCatcher
+    falls back to host routes for the Ewon plus each known LAN device, and so
+    do we (PROTOCOL.md section 3, step 7).
+    """
+    for local in local_nets:
+        if lan_net.overlaps(local):
+            hosts = []
+            for address in [ewon_lan_ip] + list(lan_device_ips):
+                if not address:
+                    continue
+                host = ipaddress.IPv4Network("%s/32" % address)
+                if host not in hosts:
+                    hosts.append(host)
+            return RoutePlan("hosts", hosts, local)
+    return RoutePlan("subnet", [lan_net], None)
+
+
+def route(action, net, via, dev):
+    """action is "add" or "del". net is an IPv4Network, via the Ewon's VPN ip."""
+    if IS_WINDOWS:
+        # route.exe resolves the interface from the gateway, which is on the TAP subnet.
+        cmd = ["route", "add" if action == "add" else "delete",
+               str(net.network_address), "mask", str(net.netmask), via]
+        if action == "add":
+            cmd += ["metric", "30"]
+    else:
+        cmd = ["ip", "route", action, str(net), "via", via, "dev", dev]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if action == "add" and result.returncode != 0:
+        raise Talk2MError("route add failed: %s" % (result.stderr or result.stdout).strip())
