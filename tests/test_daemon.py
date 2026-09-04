@@ -262,6 +262,27 @@ class ReadAccessTests(unittest.TestCase):
         self.assertIsInstance(self.service.call("logs", {}, ALICE), list)
         self.assertIn("meta", self.service.call("dump", {}, ALICE))
 
+    def test_a_non_owner_sees_the_state_but_not_which_site(self):
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        seen = self.service.call("status", {}, BOB)
+        self.assertEqual(seen["state"], "connected")
+        self.assertIsNone(seen["device"], "a non-owner must not learn the site")
+        self.assertIsNone(seen["gateway"])
+        self.assertEqual(seen["routes"], [])
+
+    def test_a_non_owner_gets_the_same_keys_as_the_owner(self):
+        # Front-ends are built against one status shape; withholding values must
+        # not become withholding keys.
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        self.assertEqual(set(self.service.call("status", {}, BOB)),
+                         set(self.service.call("status", {}, ALICE)))
+
+    def test_the_owner_still_sees_everything(self):
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        seen = self.service.call("status", {}, ALICE)
+        self.assertEqual(seen["device"]["name"], "MACHINE-042")
+        self.assertTrue(seen["routes"])
+
 
 if __name__ == "__main__":
     unittest.main()

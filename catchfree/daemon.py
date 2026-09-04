@@ -83,9 +83,10 @@ class Service:
     already correctly locked internally and its status() is lock-free, and holding a
     lock here across a 60-second connect would block every status poll.
 
-    Access policy: `hello` and `status` answer anyone in the group; every method that
-    returns account data (`fleet`, `logs`, `dump`) or touches the session
-    (`connect`, `disconnect`, `logout`) requires being the owner.
+    Access policy: `hello` answers anyone in the group and reveals the owner; `status`
+    answers anyone but is redacted for non-owners; every method that returns account
+    data (`fleet`, `logs`, `dump`) or touches the session (`connect`, `disconnect`,
+    `logout`) requires being the owner.
     """
 
     def __init__(self, backend_factory=None, idle_timeout=IDLE_TIMEOUT, clock=time.time):
@@ -243,8 +244,14 @@ class Service:
 
     def do_status(self, params, peer):
         with self._lock:
-            backend = self._backend
-        return backend.status() if backend else idle_status()
+            backend, owner = self._backend, self._owner
+        status = backend.status() if backend else idle_status()
+        if owner is not None and peer.uid != owner.uid:
+            # A non-owner learns that a tunnel exists, not which customer site it
+            # reaches; hello() tells them whose it is. Same nine keys either way --
+            # every backend reports one status shape and front-ends rely on it.
+            return dict(idle_status(), state=status["state"])
+        return status
 
     def do_logs(self, params, peer):
         backend = self._require_owner(peer)
