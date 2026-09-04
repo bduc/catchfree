@@ -210,8 +210,10 @@ class ConnectSession:
     def _wait_until_registered(self):
         deadline = time.time() + self._poll_timeout
         while time.time() < deadline:
-            if self.api.user_connection().get("connectionStatus") == STATUS_ONLINE:
-                return
+            # Check for a dead tunnel first. Talk2M's status lags reality, so it can
+            # still report online for a few seconds after openvpn exits. If we checked
+            # the online status first, we could succeed and proceed to connectDevice
+            # (which acts on real hardware) with no tunnel running.
             tunnel = self._tunnel
             if tunnel is not None and tunnel.poll() is not None:
                 self._emit("registered", "fail",
@@ -219,6 +221,8 @@ class ConnectSession:
                            % tunnel.poll())
                 raise Talk2MError(
                     "openvpn exited (rc=%s) before Talk2M saw the tunnel" % tunnel.poll())
+            if self.api.user_connection().get("connectionStatus") == STATUS_ONLINE:
+                return
             time.sleep(self._poll_interval)
         self._emit("registered", "fail", "Talk2M never reported our tunnel as online")
         raise Talk2MError(

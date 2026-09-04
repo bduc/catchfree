@@ -276,9 +276,9 @@ class TunnelDeathTests(SessionTestCase):
         # Nothing reads openvpn's stdout after startup unless the session pumps
         # it, and a full pipe buffer would hang openvpn on a long tunnel.
         api = FakeApi()
-        session, events, _tunnels, routes = self.make_session(
-            api, tunnel=FakeTunnel(die_immediately=True))
+        session, events, _tunnels, routes = self.make_session(api, tunnel=FakeTunnel())
         session.connect(1)
+        session._tunnel.stop()          # openvpn goes away under us
         deadline = time.time() + 2
         while session.state != State.IDLE and time.time() < deadline:
             time.sleep(0.01)
