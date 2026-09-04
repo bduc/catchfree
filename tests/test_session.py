@@ -1,0 +1,273 @@
+import ipaddress
+import threading
+import time
+import unittest
+
+from talk2m.errors import Talk2MError
+from talk2m.session import ConnectSession, State
+
+DEVICE = {"id": 1, "name": "MACHINE-042", "sn": "1904-0031",
+          "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"}
+ENDPOINTS = {"name": "vpn12", "EndPoints": [
+    {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 1194, "protocol": 0}]}
+
+
+class FakeTunnel:
+    """A tunnel that keeps its log pipe open until it is stopped.
+
+    read_line has to block rather than return "" immediately, or the session's
+    log pump would see EOF and treat a healthy tunnel as dead.
+    """
+
+    def __init__(self, lines=(), die_immediately=False):
+        self.ifname = "tap0"
+        self.vpn_ip = "10.219.12.44"
+        self.stopped = False
+        self.alive = not die_immediately
+        self._lines = list(lines)
+        self._closed = threading.Event()
+        if die_immediately:
+            self._closed.set()
+
+    def stop(self, timeout=10):
+        self.stopped = True
+        self.alive = False
+        self._closed.set()
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def read_line(self):
+        if self._lines:
+            return self._lines.pop(0)
+        self._closed.wait(2)
+        return ""
+
+
+class FakeApi:
+    """Just enough Talk2M for the session, recording the order of calls."""
+
+    def __init__(self, online_after=0, connect_error=None):
+        self.calls = []
+        self.online_after = online_after
+        self.connect_error = connect_error
+        self.startup = {"accountPublicInfo": {"name": "Acme"}, "deviceInfos": [DEVICE]}
+        self._polls = 0
+
+    def find_device(self, name_or_id):
+        self.calls.append(("find_device", name_or_id))
+        for device in self.startup["deviceInfos"]:
+            if str(device["id"]) == str(name_or_id) or device["name"] == name_or_id:
+                return device
+        raise Talk2MError("no device named %r" % (name_or_id,))
+
+    def vpn_endpoints(self, device_id):
+        self.calls.append(("vpn_endpoints", device_id))
+        return ENDPOINTS
+
+    def certificate(self):
+        self.calls.append(("certificate", None))
+        return {"ca": "CA", "cert": "CERT", "pvk": "KEY"}
+
+    def user_connection(self):
+        self._polls += 1
+        return {"connectionStatus": 3 if self._polls > self.online_after else 2}
+
+    def connect_device(self, device_id):
+        self.calls.append(("connect_device", device_id))
+        if self.connect_error:
+            raise self.connect_error
+        return {"vpnIp": "10.219.12.30"}
+
+    def disconnect_device(self, device_id):
+        self.calls.append(("disconnect_device", device_id))
+
+    def close_user_tunnel(self):
+        self.calls.append(("close_user_tunnel", None))
+
+
+def make_session(api, local_nets=None, tunnel=None, **kwargs):
+    tunnels = []
+    routes = []
+
+    def tunnel_starter(binary, workdir, on_line):
+        started = tunnel or FakeTunnel()
+        tunnels.append(started)
+        return started
+
+    def route_applier(action, net, via, dev):
+        routes.append((action, str(net), via, dev))
+
+    events = []
+    session = ConnectSession(
+        api,
+        on_event=events.append,
+        tunnel_starter=tunnel_starter,
+        route_applier=route_applier,
+        local_nets=local_nets if local_nets is not None else [],
+        workdir_factory=lambda: "/tmp/talk2m-test",
+        openvpn_binary="/usr/sbin/openvpn",
+        cert_writer=lambda workdir, cert, endpoint, binary: None,
+        cleanup=lambda workdir: None,
+        poll_interval=0,
+        **kwargs
+    )
+    return session, events, tunnels, routes
+
+
+class ConnectTests(unittest.TestCase):
+    def test_happy_path_walks_the_five_steps_in_order(self):
+        api = FakeApi()
+        session, events, _tunnels, routes = make_session(api)
+        status = session.connect(1)
+        self.assertEqual(session.state, State.CONNECTED)
+        self.assertEqual(
+            [e.step for e in events if e.status == "ok"],
+            ["endpoint", "tunnel", "registered", "device", "route"],
+        )
+        self.assertEqual(status["device"]["name"], "MACHINE-042")
+        self.assertEqual(status["gateway"], "10.219.12.30")
+        self.assertEqual(status["ifname"], "tap0")
+        self.assertEqual(routes, [("add", "192.168.77.0/24", "10.219.12.30", "tap0")])
+
+    def test_accepts_a_device_name(self):
+        api = FakeApi()
+        session, _events, _tunnels, _routes = make_session(api)
+        session.connect("MACHINE-042")
+        self.assertIn(("connect_device", 1), api.calls)
+
+    def test_waits_until_talk2m_sees_the_tunnel(self):
+        api = FakeApi(online_after=3)
+        session, _events, _tunnels, _routes = make_session(api)
+        session.connect(1)
+        self.assertEqual(session.state, State.CONNECTED)
+
+    def test_gives_up_if_talk2m_never_sees_the_tunnel(self):
+        api = FakeApi(online_after=10 ** 6)
+        session, events, tunnels, _routes = make_session(api, poll_timeout=0.01)
+        with self.assertRaises(Talk2MError):
+            session.connect(1)
+        self.assertEqual(session.state, State.IDLE)
+        self.assertTrue(tunnels[0].stopped, "the tunnel must not be left running")
+        self.assertIn(("registered", "fail"), [(e.step, e.status) for e in events])
+
+    def test_a_failing_connect_device_still_closes_the_tunnel(self):
+        api = FakeApi(connect_error=Talk2MError("The Ewon is offline."))
+        session, _events, tunnels, _routes = make_session(api)
+        with self.assertRaises(Talk2MError):
+            session.connect(1)
+        # connectDevice never succeeded, so there is nothing to disconnect --
+        # but the tunnel we opened is ours to clean up.
+        self.assertNotIn(("disconnect_device", 1), api.calls)
+        self.assertTrue(tunnels[0].stopped)
+        self.assertEqual(session.state, State.IDLE)
+
+    def test_a_failing_route_disconnects_the_device_it_already_connected(self):
+        api = FakeApi()
+        session, _events, tunnels, _routes = make_session(api)
+
+        def exploding_route(action, net, via, dev):
+            if action == "add":
+                raise Talk2MError("route add failed: RTNETLINK answers: File exists")
+
+        session._route = exploding_route
+        with self.assertRaises(Talk2MError):
+            session.connect(1)
+        self.assertIn(("disconnect_device", 1), api.calls)
+        self.assertIn(("close_user_tunnel", None), api.calls)
+        self.assertTrue(tunnels[0].stopped)
+
+    def test_overlapping_lan_falls_back_to_host_routes(self):
+        api = FakeApi()
+        session, events, _tunnels, routes = make_session(
+            api, local_nets=[ipaddress.IPv4Network("192.168.77.0/24")]
+        )
+        status = session.connect(1)
+        self.assertEqual(routes, [("add", "192.168.77.1/32", "10.219.12.30", "tap0")])
+        self.assertEqual(status["routeMode"], "hosts")
+        route_event = [e for e in events if e.step == "route" and e.status == "ok"][0]
+        self.assertIn("overlaps", route_event.message)
+
+    def test_device_without_a_lan_still_connects(self):
+        api = FakeApi()
+        api.startup["deviceInfos"] = [dict(DEVICE, lanIp=None, subnetMask=None)]
+        session, _events, _tunnels, routes = make_session(api)
+        status = session.connect(1)
+        self.assertEqual(routes, [])
+        self.assertEqual(status["routeMode"], "none")
+
+
+class DisconnectTests(unittest.TestCase):
+    def test_tears_down_in_the_documented_order(self):
+        api = FakeApi()
+        session, _events, tunnels, routes = make_session(api)
+        session.connect(1)
+        api.calls.clear()
+        session.disconnect()
+        self.assertEqual(
+            [name for name, _arg in api.calls],
+            ["disconnect_device", "close_user_tunnel"],
+        )
+        self.assertEqual(routes[-1][0], "del")
+        self.assertTrue(tunnels[0].stopped)
+        self.assertEqual(session.state, State.IDLE)
+
+    def test_is_idempotent(self):
+        api = FakeApi()
+        session, _events, _tunnels, _routes = make_session(api)
+        session.connect(1)
+        session.disconnect()
+        session.disconnect()
+        self.assertEqual(session.state, State.IDLE)
+
+    def test_disconnecting_when_never_connected_does_nothing(self):
+        api = FakeApi()
+        session, _events, _tunnels, _routes = make_session(api)
+        session.disconnect()
+        self.assertEqual(api.calls, [])
+
+
+class TunnelDeathTests(unittest.TestCase):
+    def test_openvpn_exiting_tears_the_connection_down(self):
+        # Nothing reads openvpn's stdout after startup unless the session pumps
+        # it, and a full pipe buffer would hang openvpn on a long tunnel.
+        api = FakeApi()
+        session, events, _tunnels, routes = make_session(
+            api, tunnel=FakeTunnel(die_immediately=True))
+        session.connect(1)
+        deadline = time.time() + 2
+        while session.state != State.IDLE and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(session.state, State.IDLE)
+        self.assertIn(("tunnel", "fail"), [(e.step, e.status) for e in events])
+        self.assertIn(("disconnect_device", 1), api.calls)
+        self.assertEqual(routes[-1][0], "del")
+
+    def test_log_lines_become_events(self):
+        api = FakeApi()
+        session, events, _tunnels, _routes = make_session(
+            api, tunnel=FakeTunnel(lines=["Wed Sep  3 peer info: IV_VER=2.6.9\n"]))
+        session.connect(1)
+        deadline = time.time() + 2
+        while not any(e.step == "log" for e in events) and time.time() < deadline:
+            time.sleep(0.01)
+        session.disconnect()
+        self.assertTrue(any("IV_VER" in e.message for e in events if e.step == "log"))
+
+
+class StatusTests(unittest.TestCase):
+    def test_idle_status_has_no_device(self):
+        api = FakeApi()
+        session, _events, _tunnels, _routes = make_session(api)
+        self.assertEqual(session.status()["state"], State.IDLE)
+        self.assertIsNone(session.status()["device"])
+
+    def test_connected_status_reports_the_routes_as_strings(self):
+        api = FakeApi()
+        session, _events, _tunnels, _routes = make_session(api)
+        session.connect(1)
+        self.assertEqual(session.status()["routes"], ["192.168.77.0/24"])
+
+
+if __name__ == "__main__":
+    unittest.main()

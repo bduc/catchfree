@@ -1,0 +1,286 @@
+"""The connect sequence, as a state machine that narrates itself.
+
+PROTOCOL.md section 3 is the specification. Everything that touches the
+network or the route table is injectable, so the sequence can be tested
+without root, openvpn or Talk2M.
+"""
+
+import ipaddress
+import os
+import shutil
+import tempfile
+import threading
+import time
+from typing import NamedTuple
+
+from . import vpn
+from .errors import Talk2MError
+from .protocol import STATUS_ONLINE
+
+
+class State:
+    IDLE = "idle"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    DISCONNECTING = "disconnecting"
+
+
+STEPS = ("endpoint", "tunnel", "registered", "device", "route")
+
+
+class Event(NamedTuple):
+    step: str        # one of STEPS, or "log"
+    status: str      # "start", "ok", "fail"
+    message: str
+    detail: str = ""
+
+
+def _default_workdir():
+    workdir = tempfile.mkdtemp(prefix="talk2m-", dir="/run" if os.path.isdir("/run") else None)
+    os.chmod(workdir, 0o700)
+    return workdir
+
+
+def _default_cleanup(workdir):
+    for name in ("ca.crt", "client.crt", "client.key", "talk2m.ovpn"):
+        try:
+            os.unlink(os.path.join(workdir, name))
+        except OSError:
+            pass
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
+class ConnectSession:
+    """One user tunnel and at most one connected device.
+
+    Talk2M allows a user one device at a time, so this holds a single
+    connection. Several sessions need several Talk2M users.
+    """
+
+    def __init__(self, api, on_event=None, tunnel_starter=None, route_applier=None,
+                 local_nets=None, workdir_factory=None, openvpn_binary=None,
+                 cert_writer=None, cleanup=None, poll_interval=0.25, poll_timeout=60,
+                 tunnel_timeout=60):
+        self.api = api
+        self.state = State.IDLE
+        self._on_event = on_event or (lambda event: None)
+        self._start_tunnel = tunnel_starter or vpn.start_openvpn
+        self._route = route_applier or vpn.route
+        self._local_nets = local_nets
+        self._workdir_factory = workdir_factory or _default_workdir
+        self._openvpn_binary = openvpn_binary
+        self._write_certs = cert_writer or vpn.write_session_files
+        self._cleanup = cleanup or _default_cleanup
+        self._poll_interval = poll_interval
+        self._poll_timeout = poll_timeout
+        self._tunnel_timeout = tunnel_timeout
+
+        self._device = None
+        self._tunnel = None
+        self._workdir = None
+        self._gateway = None
+        self._routes = []
+        self._route_mode = "none"
+        self._conflict = None
+        self._connected_device_id = None
+        self._since = None
+        # Teardown can be entered from the caller's thread (disconnect) or from
+        # the log pump (openvpn died). Reentrant, because _connect's failure
+        # path tears down while already holding it.
+        self._lock = threading.RLock()
+        self._pump = None
+
+    # -- events
+
+    def _emit(self, step, status, message, detail=""):
+        self._on_event(Event(step, status, message, detail))
+
+    # -- public
+
+    def status(self):
+        return {
+            "state": self.state,
+            "device": self._device,
+            "gateway": self._gateway,
+            "ifname": self._tunnel.ifname if self._tunnel else None,
+            "vpnIp": self._tunnel.vpn_ip if self._tunnel else None,
+            "routes": [str(net) for net in self._routes],
+            "routeMode": self._route_mode,
+            "conflict": str(self._conflict) if self._conflict else None,
+            "since": self._since,
+        }
+
+    def connect(self, device_id):
+        with self._lock:
+            if self.state != State.IDLE:
+                raise Talk2MError("already connected to %s"
+                                  % (self._device or {}).get("name"))
+            self.state = State.CONNECTING
+            try:
+                return self._connect(device_id)
+            except Exception:
+                self._teardown()
+                self.state = State.IDLE
+                raise
+
+    def disconnect(self):
+        with self._lock:
+            if self.state == State.IDLE:
+                return
+            self.state = State.DISCONNECTING
+            self._teardown()
+            self.state = State.IDLE
+
+    # -- the sequence
+
+    def _connect(self, device_id):
+        device = self.api.find_device(device_id)
+        self._device = device
+
+        self._emit("endpoint", "start", "Choosing a VPN endpoint")
+        endpoint_info = self.api.vpn_endpoints(device["id"])
+        endpoint = vpn.pick_endpoint(endpoint_info)
+        proto = "udp" if endpoint["protocol"] == 0 else "tcp"
+        self._emit("endpoint", "ok", "%s:%s/%s" % (
+            endpoint["hostname"] or endpoint["ip"], endpoint["port"], proto),
+            endpoint_info.get("name") or "")
+
+        self._emit("tunnel", "start", "Bringing the tunnel up")
+        binary = self._openvpn_binary or vpn.find_openvpn()
+        cert = (self.api.startup or {}).get("userCertificate") or self.api.certificate()
+        self._workdir = self._workdir_factory()
+        self._write_certs(self._workdir, cert, endpoint, binary)
+        self._tunnel = self._start_tunnel(
+            binary, self._workdir,
+            lambda line: self._emit("log", "ok", line),
+        )
+        self._emit("tunnel", "ok", "%s = %s" % (self._tunnel.ifname, self._tunnel.vpn_ip))
+
+        self._emit("registered", "start", "Waiting for Talk2M to see the tunnel")
+        self._wait_until_registered()
+        self._emit("registered", "ok", "Talk2M sees the tunnel")
+
+        self._emit("device", "start", "Connecting %s" % device["name"])
+        info = self.api.connect_device(device["id"])
+        self._connected_device_id = device["id"]
+        self._gateway = info["vpnIp"]
+        self._emit("device", "ok", "%s is at %s" % (device["name"], self._gateway))
+
+        self._apply_routes(device)
+
+        self._since = time.time()
+        self.state = State.CONNECTED
+        self._start_pump()
+        return self.status()
+
+    def _start_pump(self):
+        """Drain openvpn's output for the life of the tunnel.
+
+        Two jobs: turn log lines into events, and notice when openvpn exits.
+        Without this nothing reads the pipe after startup, and openvpn blocks
+        once the buffer fills -- which on a long tunnel looks like a freeze.
+        """
+        tunnel = self._tunnel
+
+        def pump():
+            while True:
+                line = tunnel.read_line()
+                if not line:
+                    break
+                self._emit("log", "ok", line.rstrip())
+            self._on_tunnel_exit(tunnel)
+
+        self._pump = threading.Thread(target=pump, name="talk2m-openvpn", daemon=True)
+        self._pump.start()
+
+    def _on_tunnel_exit(self, tunnel):
+        with self._lock:
+            if self._tunnel is not tunnel or self.state != State.CONNECTED:
+                return  # we are already tearing this down on purpose
+            self._emit("tunnel", "fail", "openvpn exited (rc=%s)" % tunnel.poll())
+            self.state = State.DISCONNECTING
+            self._teardown()
+            self.state = State.IDLE
+
+    def _wait_until_registered(self):
+        deadline = time.time() + self._poll_timeout
+        while time.time() < deadline:
+            if self.api.user_connection().get("connectionStatus") == STATUS_ONLINE:
+                return
+            time.sleep(self._poll_interval)
+        self._emit("registered", "fail", "Talk2M never reported our tunnel as online")
+        raise Talk2MError(
+            "Talk2M never reported our user tunnel as online. The tunnel is up "
+            "locally but Talk2M has not registered it."
+        )
+
+    def _apply_routes(self, device):
+        lan_ip, mask = device.get("lanIp"), device.get("subnetMask")
+        if not (lan_ip and mask):
+            self._route_mode = "none"
+            self._emit("route", "ok",
+                       "No LAN configured on the device; only %s is reachable" % self._gateway)
+            return
+
+        self._emit("route", "start", "Routing the machine LAN")
+        lan_net = ipaddress.IPv4Network("%s/%s" % (lan_ip, mask), strict=False)
+        local_nets = self._local_nets if self._local_nets is not None else vpn.local_networks()
+        plan = vpn.plan_routes(lan_net, lan_ip, local_nets, self._lan_device_ips(device))
+        for net in plan.nets:
+            self._route("add", net, self._gateway, self._tunnel.ifname)
+            self._routes.append(net)
+        self._route_mode = plan.mode
+        self._conflict = plan.conflict
+        if plan.mode == "hosts":
+            self._emit("route", "ok",
+                       "%s overlaps a network you are already on; routed %d host(s) instead"
+                       % (lan_net, len(plan.nets)),
+                       ", ".join(str(net) for net in plan.nets))
+        else:
+            self._emit("route", "ok", "%s via %s" % (lan_net, self._gateway))
+
+    @staticmethod
+    def _lan_device_ips(device):
+        """Known hosts behind the Ewon, when the caller has attached them.
+
+        Filled from Device.getLanDeviceInfos by whoever built the device dict;
+        absent is fine, it just means the host-route fallback reaches the Ewon
+        only.
+        """
+        return [d.get("ip") for d in (device.get("lanDevices") or []) if d.get("ip")]
+
+    # -- teardown, in the order PROTOCOL.md section 3 step 8 gives
+
+    def _teardown(self):
+        for net in self._routes:
+            try:
+                self._route("del", net, self._gateway, self._tunnel.ifname if self._tunnel else None)
+            except Exception as exc:
+                self._emit("route", "fail", "could not remove route %s: %s" % (net, exc))
+        self._routes = []
+
+        if self._connected_device_id is not None:
+            try:
+                self.api.disconnect_device(self._connected_device_id)
+                self.api.close_user_tunnel()
+            except Talk2MError as exc:
+                self._emit("device", "fail", "teardown warning: %s" % exc)
+            self._connected_device_id = None
+
+        if self._tunnel is not None:
+            self._tunnel.stop()
+            self._tunnel = None
+        # Deliberately not joined: the pump may be blocked in read_line and is
+        # about to see EOF, and joining while holding the lock it needs would
+        # deadlock. It exits on its own, and finds _tunnel already None.
+        self._pump = None
+
+        if self._workdir is not None:
+            self._cleanup(self._workdir)
+            self._workdir = None
+
+        self._device = None
+        self._gateway = None
+        self._route_mode = "none"
+        self._conflict = None
+        self._since = None
