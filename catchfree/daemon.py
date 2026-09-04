@@ -300,6 +300,11 @@ class Service:
         with self._lock:
             self._owner = None
             self._secrets = []
+            # A subscription is authorized against one session (subscribe()
+            # checks ownership once, at attach time), so it must not survive
+            # this session ending -- otherwise a former owner who keeps the
+            # connection open would go on receiving the next owner's stream.
+            self._subscribers = []
         return {"state": State.IDLE}
 
     # -- idle reaper
@@ -323,6 +328,10 @@ class Service:
         with self._lock:
             self._owner = None
             self._secrets = []
+            # Same reasoning as do_logout: a subscription is authorized
+            # against this session, so reaping the session must reap the
+            # subscription too, or a stale watcher outlives what it watched.
+            self._subscribers = []
         return True
 
 
@@ -342,10 +351,11 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         self._write_lock = threading.Lock()
+        self._subscriber = None
+        self._closing = False
         peer = peer_credentials(self.connection)
         service = self.server.service
-        subscriber = None
-        writer = None
+        pump = None
         try:
             while True:
                 # Bounded read: rpc.decode checks the cap, but only once the line
@@ -369,11 +379,7 @@ class Handler(socketserver.StreamRequestHandler):
                     continue
                 if method == "subscribe":
                     try:
-                        if subscriber is None:
-                            subscriber = service.subscribe(peer)
-                            writer = threading.Thread(target=self._pump, args=(subscriber,),
-                                                      name="catchfree-events", daemon=True)
-                            writer.start()
+                        fresh = service.subscribe(peer)
                     except Talk2MError as exc:
                         fault = exc.fault
                         self._send(rpc.fail(request_id,
@@ -381,6 +387,17 @@ class Handler(socketserver.StreamRequestHandler):
                                             str(exc),
                                             fault.hint if fault else ""))
                     else:
+                        # A subscription is authorized against one session; a
+                        # client that was detached (its session ended) must be
+                        # able to attach a fresh one rather than being stuck
+                        # with a permanently empty subscriber slot.
+                        stale, self._subscriber = self._subscriber, fresh
+                        if stale is not None:
+                            service.remove_subscriber(stale)
+                        if pump is None:
+                            pump = threading.Thread(target=self._pump,
+                                                    name="catchfree-events", daemon=True)
+                            pump.start()
                         self._send(rpc.ok(request_id, {"subscribed": True}))
                     continue
                 try:
@@ -399,19 +416,27 @@ class Handler(socketserver.StreamRequestHandler):
             pass
         finally:
             self._closing = True
-            if subscriber is not None:
-                service.remove_subscriber(subscriber)
+            if self._subscriber is not None:
+                service.remove_subscriber(self._subscriber)
 
     def _send(self, frame):
         with self._write_lock:
             try:
                 self.wfile.write(rpc.encode(frame).encode("utf-8"))
                 self.wfile.flush()
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 pass
 
-    def _pump(self, subscriber):
-        while not getattr(self, "_closing", False):
+    def _pump(self):
+        # Reads self._subscriber fresh each iteration rather than closing over
+        # one instance, so it follows whatever the connection is currently
+        # subscribed to (including "nothing", after a logout detaches it) and
+        # picks up a replacement transparently if the client re-subscribes.
+        while not self._closing:
+            subscriber = self._subscriber
+            if subscriber is None:
+                time.sleep(0.2)
+                continue
             payload = subscriber.get(timeout=0.2)
             if payload is not None:
                 self._send(rpc.event(payload))

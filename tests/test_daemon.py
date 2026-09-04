@@ -323,7 +323,40 @@ class ReadAccessTests(unittest.TestCase):
         service.call("login", CREDS, ALICE)
         with self.assertRaises(Talk2MError):
             service.subscribe(BOB)
-        self.assertTrue(service.subscribe(ALICE))
+        self.assertIsInstance(service.subscribe(ALICE), daemon.Subscriber)
+
+    def test_a_subscription_does_not_survive_the_session(self):
+        # A former owner keeping the connection open must not receive the next
+        # owner's stream -- it names the customer site and its network.
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        stale = service.subscribe(ALICE)
+        service.call("logout", {}, ALICE)
+        service.call("login", dict(CREDS, password="bobs-password"), BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        self.assertIsNone(stale.get(0), "a stale subscriber received the new session's events")
+
+    def test_a_stale_subscriber_does_not_pin_the_reaper(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        service.subscribe(ALICE)
+        service.call("logout", {}, ALICE)
+        service.call("login", CREDS, ALICE)
+        now[0] += 10 ** 6
+        self.assertTrue(service.reap_if_idle(), "a detached subscriber still pinned the reaper")
+
+    def test_the_reaper_also_detaches_subscribers(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        stale = service.subscribe(ALICE)
+        service.remove_subscriber(stale)          # so the reaper is not pinned
+        now[0] += 61
+        self.assertTrue(service.reap_if_idle())
+        service.call("login", CREDS, BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        self.assertIsNone(stale.get(0))
 
 
 if __name__ == "__main__":

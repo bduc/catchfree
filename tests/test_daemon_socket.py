@@ -72,6 +72,14 @@ class ProtocolTests(SocketTestCase):
         self.assertTrue(self.send(first, 1, "login", CREDS)["ok"])
         self.assertTrue(self.send(second, 1, "fleet")["ok"])
 
+    def test_an_oversized_frame_is_refused_without_buffering_it(self):
+        fh = self.client()
+        fh.write("x" * (rpc.MAX_LINE + 1000))
+        fh.flush()
+        frame = rpc.decode(fh.readline())
+        self.assertFalse(frame["ok"])
+        self.assertEqual(frame["error"]["code"], "BadFrame")
+
 
 class LifecycleOverSocketTests(SocketTestCase):
     def test_connect_and_disconnect(self):
@@ -135,14 +143,6 @@ class SubscribeTests(SocketTestCase):
                 seen.add(frame["event"]["step"])
         self.assertTrue(set(STEPS).issubset(seen), "missing steps: %s" % (set(STEPS) - seen))
 
-    def test_an_oversized_frame_is_refused_without_buffering_it(self):
-        fh = self.client()
-        fh.write("x" * (rpc.MAX_LINE + 1000))
-        fh.flush()
-        frame = rpc.decode(fh.readline())
-        self.assertFalse(frame["ok"])
-        self.assertEqual(frame["error"]["code"], "BadFrame")
-
     def test_a_non_owner_cannot_subscribe(self):
         fh = self.client()
         self.send(fh, 1, "login", CREDS)
@@ -151,6 +151,28 @@ class SubscribeTests(SocketTestCase):
         frame = self.send(fh, 2, "subscribe")
         self.assertFalse(frame["ok"], "a non-owner must not get the event stream")
         self.assertTrue(self.send(fh, 3, "hello")["ok"], "connection should survive")
+
+    def test_a_client_can_subscribe_again_after_the_session_ends(self):
+        # Logging out detaches the subscription server-side; the same connection
+        # must be able to attach a new one rather than silently receiving nothing.
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        self.assertTrue(self.send(fh, 2, "subscribe")["ok"])
+        self.assertTrue(self.send(fh, 3, "logout")["ok"])
+        self.send(fh, 4, "login", CREDS)
+        self.assertTrue(self.send(fh, 5, "subscribe")["ok"], "could not re-attach")
+        fh.write(rpc.encode(rpc.request(6, "connect", {"device": "MACHINE-042"})))
+        fh.flush()
+        from catchfree.session import STEPS
+        seen, response = set(), None
+        deadline = time.time() + 5
+        while (response is None or not set(STEPS).issubset(seen)) and time.time() < deadline:
+            frame = rpc.decode(fh.readline())
+            if "event" in frame:
+                seen.add(frame["event"]["step"])
+            else:
+                response = frame
+        self.assertTrue(set(STEPS).issubset(seen), "the new subscription received nothing")
 
 
 class PermissionTests(SocketTestCase):
