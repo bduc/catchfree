@@ -38,10 +38,14 @@ it removes the route, disconnects the device, closes the user tunnel and ends th
 Two-factor accounts: `--send-sms` requests a code, then pass it with `--sms-code`. Unattended use
 needs a user without 2FA.
 
+`python3 -m talk2m <command>` and `./talk2m_connect.py <command>` are the same program.
+Set `TALK2M_BACKEND=fake` to run against canned data — useful for trying the commands out
+without an account.
+
 ## How it works
 
 ```
-talk2m_connect.py
+talk2m/  (talk2m_connect.py is a thin shim over this)
   |  XML-RPC/HTTPS -> https://client.api.talk2m.com/clientServices/<Module>/index.php
   |     login returns the session token AND the OpenVPN client certificate
   |     getVpnServerEndPointInfo(deviceId) -> which client.vpnNN.talk2m.com to dial
