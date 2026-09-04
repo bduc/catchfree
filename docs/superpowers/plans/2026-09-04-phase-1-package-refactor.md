@@ -506,7 +506,7 @@ survive intact):
 - `:82-92` — `_Transport`
 - `:95-213` — the `Talk2M` class
 
-Then apply exactly these four changes:
+Then apply exactly these five changes:
 
 ```python
 # 1. at the top of the file
@@ -542,6 +542,21 @@ from .errors import Talk2MError, describe_fault
         except xmlrpc.client.Fault as fault:
             info = describe_fault(fault.faultCode, fault.faultString)
             raise Talk2MError(info.message, fault=info) from None
+
+# 5. logout stops swallowing the token but propagating the fault.
+#    The original's try/finally cleared the token and re-raised, and main()
+#    calls logout() from a finally: -- so an expired token turned a command
+#    that had already succeeded into an uncaught traceback. Session.stop
+#    faulting on a stale token is the documented expected case (CLAUDE.md),
+#    so it is nothing to report.
+    def logout(self):
+        if self.token:
+            try:
+                self._call(self._session().stop, self.token)
+            except Talk2MError:
+                pass
+            finally:
+                self.token = None
 ```
 
 with the default factory defined above the class:
