@@ -7,6 +7,23 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from talk2m import cli
+from talk2m.backend import FakeBackend
+
+
+class DroppingBackend(FakeBackend):
+    """A tunnel that goes down the moment it is polled."""
+
+    def status(self):
+        if super().status()["state"] == "connected":
+            self.disconnect()
+        return super().status()
+
+
+class InterruptingBackend(FakeBackend):
+    """Ctrl-C arrives while the connect sequence is still running."""
+
+    def connect(self, device_id):
+        raise KeyboardInterrupt()
 
 
 class ParserTests(unittest.TestCase):
@@ -68,7 +85,8 @@ class ListOutputTests(unittest.TestCase):
             ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        self.assertEqual(lines[0].split(), ["id", "name", "vpn", "ip", "lan", "status"])
+        self.assertEqual(lines[0],
+                         "id     name                         vpn ip           lan                status")
         self.assertTrue(any("MACHINE-042" in line for line in lines))
 
     def test_login_notice_goes_to_stderr_so_dump_stays_pipeable(self):
@@ -94,6 +112,28 @@ class ListOutputTests(unittest.TestCase):
              "connect", "NO-SUCH-DEVICE"])
         self.assertEqual(code, 1)
         self.assertIn("error:", err)
+
+    def test_a_dropped_tunnel_exits_one(self):
+        # systemd Restart=on-failure and `until ... do` retry loops key on this.
+        with mock.patch.object(cli, "make_backend", lambda name, server: DroppingBackend()):
+            code, _out, err = self._run(
+                ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
+                 "connect", "MACHINE-042"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+
+    def test_ctrl_c_during_the_connect_sequence_is_not_a_traceback(self):
+        with mock.patch.object(cli, "make_backend", lambda name, server: InterruptingBackend()):
+            code, _out, err = self._run(
+                ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
+                 "connect", "MACHINE-042"])
+        self.assertEqual(code, 0)
+        self.assertIn("disconnecting", err)
+
+    def test_the_login_notice_names_the_user(self):
+        _code, _out, err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertIn("logged in as user", err)
 
 
 class StatusTests(unittest.TestCase):

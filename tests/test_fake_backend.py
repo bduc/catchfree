@@ -126,6 +126,17 @@ class FakeBackendTests(unittest.TestCase):
         self.assertEqual(refused, [True],
                          "a connect during CONNECTING must be refused")
 
+    def test_connect_accepts_a_name_or_an_id_like_the_real_client(self):
+        # Talk2M.find_device matches either; the CLI passes whatever the user
+        # typed straight through, so the fake has to accept both or the CLI
+        # cannot be exercised against it at all.
+        self.backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(self.backend.connect("MACHINE-042")["device"]["id"], 1)
+        self.backend.disconnect()
+        self.assertEqual(self.backend.connect("1")["device"]["id"], 1)
+        self.backend.disconnect()
+        self.assertEqual(self.backend.connect(1)["device"]["id"], 1)
+
     def test_status_fills_in_progressively_like_the_real_session(self):
         self.backend.login("Acme", "bob", "hunter2")
         seen = {}

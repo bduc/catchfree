@@ -24,6 +24,7 @@ class LoginResult(NamedTuple):
     status: str                    # "ok" or "two_step_required"
     fleet: List[dict]
     two_step: Optional[dict] = None
+    user_id: Optional[int] = None
 
 
 def fleet_rows(startup):
@@ -139,7 +140,7 @@ class DirectBackend(Backend):
             return LoginResult("two_step_required", [], two_step)
         self._account, self._user = account, user
         self._session = self._session_factory(self._api, on_event=self._emit)
-        return LoginResult("ok", fleet_rows(info))
+        return LoginResult("ok", fleet_rows(info), user_id=self._api.user_id)
 
     def _require_session(self):
         if self._session is None:
@@ -245,7 +246,7 @@ class FakeBackend(Backend):
                 "isWrongTwoStepAuthenticationCode": False,
             })
         self._logged_in = True
-        return LoginResult("ok", self.fleet())
+        return LoginResult("ok", self.fleet(), user_id=77)
 
     def _require_login(self):
         if not self._logged_in:
@@ -267,14 +268,18 @@ class FakeBackend(Backend):
             })
         return sorted(rows, key=lambda row: row["name"].lower())
 
+    def _find_device(self, name_or_id):
+        for device in self._devices:
+            if str(device["id"]) == str(name_or_id) or device["name"] == name_or_id:
+                return device
+        raise Talk2MError("no device named %r in account Acme" % (name_or_id,))
+
     def connect(self, device_id):
         self._require_login()
         if self._status["state"] != State.IDLE:
             raise Talk2MError("already connected to %s"
                               % (self._status["device"] or {}).get("name"))
-        device = next((d for d in self._devices if d["id"] == device_id), None)
-        if device is None:
-            raise Talk2MError("no device with id %r" % (device_id,))
+        device = self._find_device(device_id)
 
         self._status = dict(idle_status(), state=State.CONNECTING, device=dict(device))
 

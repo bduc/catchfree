@@ -90,8 +90,9 @@ def cmd_list(backend, _args):
     print("%-6s %-28s %-16s %-18s %s" % ("id", "name", "vpn ip", "lan", "status"))
     for row in backend.fleet():
         lan = "%s/%s" % (row.get("lanIp") or "-", row.get("subnetMask") or "-")
+        status = "?" if row["status"] == "unknown" else row["status"]
         print("%-6s %-28s %-16s %-18s %s"
-              % (row["id"], row["name"], row.get("vpnIp") or "-", lan, row["status"]))
+              % (row["id"], row["name"], row.get("vpnIp") or "-", lan, status))
 
 
 def cmd_status(backend, _args):
@@ -143,12 +144,15 @@ def cmd_connect(backend, args):
         print("%s %s" % (STEP_GLYPH.get(event.status, " "), event.message), file=sys.stderr)
 
     backend.subscribe(render)
-    backend.connect(args.device)
-    print("\nconnected. Ctrl-C to disconnect.", file=sys.stderr)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
+        backend.connect(args.device)
+        print("\nconnected. Ctrl-C to disconnect.", file=sys.stderr)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         while backend.status().get("state") == "connected":
             time.sleep(1)
+        # The session tore itself down -- openvpn died, or Talk2M dropped us.
+        # Exit non-zero so a supervisor or a retry loop sees a failure.
+        raise Talk2MError("the tunnel went down")
     except KeyboardInterrupt:
         print("\ndisconnecting...", file=sys.stderr)
     finally:
@@ -176,7 +180,7 @@ def main(argv=None):
         if result.status == "two_step_required":
             raise Talk2MError(describe_two_step(result.two_step, args.send_sms))
         # stderr, so `dump` can be piped as clean JSON
-        print("logged in on account %s" % account, file=sys.stderr)
+        print("logged in as user %s on account %s" % (result.user_id, account), file=sys.stderr)
         args.func(backend, args)
     except (Talk2MError, ssl.SSLError, xmlrpc.client.ProtocolError, OSError) as exc:
         print("error: %s" % exc, file=sys.stderr)
