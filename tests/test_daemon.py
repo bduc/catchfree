@@ -168,6 +168,17 @@ class IdleTests(unittest.TestCase):
         now[0] += 10 ** 6
         self.assertFalse(service.reap_if_idle())
 
+    def test_a_strangers_poll_does_not_keep_a_session_alive(self):
+        # The reaper asks whether the owner is still around; a stranger polling
+        # hello is not evidence that they are.
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        for _ in range(5):
+            now[0] += 20
+            service.call("hello", {}, BOB)
+        self.assertTrue(service.reap_if_idle())
+
 
 class ConcurrentLoginTests(unittest.TestCase):
     def test_a_second_login_in_flight_is_refused_rather_than_clobbering_secrets(self):
@@ -241,6 +252,25 @@ class ConcurrentLoginTests(unittest.TestCase):
         # it here would leave that retry's scrub list empty for no reason.
         self.assertEqual(service._secrets, [CREDS["password"]])
 
+    def test_a_pending_two_step_password_survives_another_users_login(self):
+        # A is mid-challenge, so their password must stay scrubbed. B logging in
+        # must not wipe it out of the list.
+        service = daemon.Service(backend_factory=lambda: FakeBackend(fail_at="login"))
+        result = service.call("login", CREDS, ALICE)
+        self.assertEqual(result["status"], "two_step_required")
+        self.assertIn(CREDS["password"], service._secrets)
+        service.call("login", dict(CREDS, password="bobs-password"), BOB)
+        self.assertIn(CREDS["password"], service._secrets,
+                      "a pending two-step password must stay scrubbed")
+        self.assertIn("bobs-password", service._secrets)
+
+    def test_logout_clears_every_secret(self):
+        service = daemon.Service(backend_factory=lambda: FakeBackend(fail_at="login"))
+        service.call("login", CREDS, ALICE)                    # two-step, password kept
+        service.call("login", dict(CREDS, password="second"), ALICE)
+        service.call("logout", {}, ALICE)
+        self.assertEqual(service._secrets, [])
+
 
 class ReadAccessTests(unittest.TestCase):
     def setUp(self):
@@ -282,6 +312,11 @@ class ReadAccessTests(unittest.TestCase):
         seen = self.service.call("status", {}, ALICE)
         self.assertEqual(seen["device"]["name"], "MACHINE-042")
         self.assertTrue(seen["routes"])
+
+    def test_a_non_owner_cannot_disconnect_or_log_out_the_session(self):
+        for method in ("disconnect", "logout"):
+            with self.assertRaises(Talk2MError, msg="%s was allowed" % method):
+                self.service.call(method, {}, BOB)
 
 
 if __name__ == "__main__":
