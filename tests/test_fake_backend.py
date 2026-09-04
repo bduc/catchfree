@@ -1,0 +1,84 @@
+import unittest
+
+from talk2m.backend import FakeBackend
+from talk2m.errors import Talk2MError
+
+
+class FakeBackendTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = FakeBackend()
+
+    def test_login_returns_a_fleet(self):
+        result = self.backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(result.status, "ok")
+        self.assertTrue(result.fleet)
+        self.assertTrue(all("status" in row for row in result.fleet))
+
+    def test_any_password_works_but_login_is_still_required(self):
+        with self.assertRaises(Talk2MError):
+            self.backend.connect(1)
+
+    def test_connect_emits_the_same_five_steps_as_the_real_session(self):
+        from talk2m.session import STEPS
+        seen = []
+        self.backend.subscribe(seen.append)
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect(1)
+        self.assertEqual([e.step for e in seen if e.status == "ok"], list(STEPS))
+
+    def test_status_reflects_the_connection(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(self.backend.status()["state"], "idle")
+        self.backend.connect(1)
+        status = self.backend.status()
+        self.assertEqual(status["state"], "connected")
+        self.assertEqual(status["device"]["id"], 1)
+        self.assertTrue(status["routes"])
+
+    def test_disconnect_returns_to_idle_and_is_idempotent(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect(1)
+        self.backend.disconnect()
+        self.backend.disconnect()
+        self.assertEqual(self.backend.status()["state"], "idle")
+
+    def test_fleet_status_updates_while_connected(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect(1)
+        row = [r for r in self.backend.fleet() if r["id"] == 1][0]
+        self.assertEqual(row["status"], "online")
+        self.assertIsNotNone(row["vpnIp"])
+
+    def test_two_step_can_be_simulated(self):
+        backend = FakeBackend(fail_at="login")
+        result = backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(result.status, "two_step_required")
+        self.assertIn("primaryPhoneNumberTail", result.two_step)
+        # the code is accepted second time round
+        self.assertEqual(backend.login("Acme", "bob", "hunter2", sms_code="123456").status, "ok")
+
+    def test_failure_can_be_injected_at_any_step(self):
+        for step in ("endpoint", "tunnel", "registered", "device", "route"):
+            backend = FakeBackend(fail_at=step)
+            backend.login("Acme", "bob", "hunter2")
+            seen = []
+            backend.subscribe(seen.append)
+            with self.assertRaises(Talk2MError, msg="expected %s to fail" % step):
+                backend.connect(1)
+            self.assertEqual(seen[-1].step, step)
+            self.assertEqual(seen[-1].status, "fail")
+            self.assertEqual(backend.status()["state"], "idle")
+
+    def test_a_device_whose_lan_collides_uses_host_routes(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        status = self.backend.connect(5)  # FAKE_DEVICES[4] is the colliding one
+        self.assertEqual(status["routeMode"], "hosts")
+        self.assertIsNotNone(status["conflict"])
+
+    def test_dump_is_redacted_too(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.assertNotIn("BEGIN PRIVATE KEY", repr(self.backend.dump()))
+
+
+if __name__ == "__main__":
+    unittest.main()

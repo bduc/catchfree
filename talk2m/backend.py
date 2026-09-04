@@ -8,12 +8,13 @@ touching production Talk2M.
 
 import abc
 import collections
+import time
 from typing import List, NamedTuple, Optional
 
 from . import dump as dump_module
 from .errors import Talk2MError
 from .protocol import Talk2M
-from .session import ConnectSession
+from .session import ConnectSession, Event, STEPS
 
 STATUS_NAMES = {1: "disabled", 2: "offline", 3: "online", 4: "waking", 5: "approval"}
 LOG_LIMIT = 500
@@ -149,3 +150,166 @@ class DirectBackend(Backend):
         self.disconnect()
         self._api.logout()
         self._session = None
+
+
+FAKE_DEVICES = [
+    {"id": 1, "name": "MACHINE-042", "sn": "1904-0031", "description": "Filling line 1",
+     "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0", "online": True},
+    {"id": 2, "name": "PUMP-7", "sn": "1904-0032", "description": "Transfer pump",
+     "lanIp": "192.168.7.1", "subnetMask": "255.255.255.0", "online": False},
+    {"id": 3, "name": "LINE-3", "sn": "1811-0007", "description": "Packaging",
+     "lanIp": "192.168.3.1", "subnetMask": "255.255.255.0", "online": True},
+    {"id": 4, "name": "OVEN-12", "sn": "2001-0114", "description": "Curing oven",
+     "lanIp": "192.168.12.1", "subnetMask": "255.255.255.0", "online": True},
+    # Deliberately on a network a laptop is likely to be on, so the host-route
+    # fallback has something to trigger on in the GUI.
+    {"id": 5, "name": "DRYER-2", "sn": "2001-0115", "description": "Dryer, on a colliding LAN",
+     "lanIp": "192.168.1.1", "subnetMask": "255.255.255.0", "online": True},
+]
+
+_FAKE_STEP_MESSAGES = {
+    "endpoint": ("Choosing a VPN endpoint", "client.vpn12.talk2m.com:1194/udp"),
+    "tunnel": ("Bringing the tunnel up", "tap0 = 10.219.12.44"),
+    "registered": ("Waiting for Talk2M to see the tunnel", "Talk2M sees the tunnel"),
+    "device": ("Connecting the device", "the device is at 10.219.12.30"),
+    "route": ("Routing the machine LAN", "routed"),
+}
+
+_FAKE_FAILURES = {
+    "endpoint": "no UDP/TCP endpoint on vpn12; the 443/NAP fallback needs stunnel",
+    "tunnel": "openvpn exited during startup (rc=1)",
+    "registered": "Talk2M never reported our user tunnel as online",
+    "device": "The Ewon is offline.",
+    "route": "route add failed: RTNETLINK answers: File exists",
+}
+
+
+class FakeBackend(Backend):
+    """Canned data and a simulated tunnel.
+
+    Exists so the GUI can be built, demoed and screenshotted without a Talk2M
+    account -- and so failure states can be looked at on demand instead of
+    waiting for production to produce one.
+    """
+
+    def __init__(self, delay=0.0, fail_at=None, devices=None):
+        self._delay = delay
+        self._fail_at = fail_at
+        self._devices = [dict(device) for device in (devices or FAKE_DEVICES)]
+        self._subscribers = []
+        self._log = collections.deque(maxlen=LOG_LIMIT)
+        self._logged_in = False
+        self._sms_sent = False
+        self._connected = None
+        self._status = {"state": "idle", "device": None}
+
+    # -- events
+
+    def _emit(self, event):
+        self._log.append(event)
+        for callback in list(self._subscribers):
+            callback(event)
+
+    def subscribe(self, callback):
+        self._subscribers.append(callback)
+
+    def logs(self, limit=200):
+        return list(self._log)[-limit:]
+
+    # -- session
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        if self._fail_at == "login" and not sms_code and not self._sms_sent:
+            self._sms_sent = True
+            return LoginResult("two_step_required", [], {
+                "primaryPhoneNumberTail": "42",
+                "remainingAttemptCount": 3,
+                "isWrongTwoStepAuthenticationCode": False,
+            })
+        self._logged_in = True
+        return LoginResult("ok", self.fleet())
+
+    def _require_login(self):
+        if not self._logged_in:
+            raise Talk2MError("not logged in")
+
+    def fleet(self):
+        rows = []
+        for device in self._devices:
+            connected = self._connected == device["id"]
+            rows.append({
+                "id": device["id"],
+                "name": device["name"],
+                "sn": device["sn"],
+                "description": device["description"],
+                "lanIp": device["lanIp"],
+                "subnetMask": device["subnetMask"],
+                "vpnIp": "10.219.12.30" if connected else None,
+                "status": "online" if device["online"] else "offline",
+            })
+        return sorted(rows, key=lambda row: row["name"].lower())
+
+    def connect(self, device_id):
+        self._require_login()
+        device = next((d for d in self._devices if d["id"] == device_id), None)
+        if device is None:
+            raise Talk2MError("no device with id %r" % (device_id,))
+
+        for step in STEPS:
+            start_message, ok_message = _FAKE_STEP_MESSAGES[step]
+            self._emit(Event(step, "start", start_message))
+            time.sleep(self._delay)
+            if self._fail_at == step:
+                self._emit(Event(step, "fail", _FAKE_FAILURES[step]))
+                self._connected = None
+                self._status = {"state": "idle", "device": None}
+                raise Talk2MError(_FAKE_FAILURES[step])
+            if step == "route":
+                ok_message = self._route_message(device)
+            self._emit(Event(step, "ok", ok_message))
+
+        self._connected = device_id
+        collides = self._collides(device)
+        lan = "%s.0/24" % device["lanIp"].rsplit(".", 1)[0]
+        self._status = {
+            "state": "connected",
+            "device": dict(device),
+            "gateway": "10.219.12.30",
+            "ifname": "tap0",
+            "vpnIp": "10.219.12.44",
+            "routes": ["%s/32" % device["lanIp"]] if collides else [lan],
+            "routeMode": "hosts" if collides else "subnet",
+            "conflict": lan if collides else None,
+            "since": time.time(),
+        }
+        return self._status
+
+    @staticmethod
+    def _collides(device):
+        """The one canned device deliberately parked on a laptop-shaped subnet."""
+        return device["lanIp"].startswith("192.168.1.")
+
+    def _route_message(self, device):
+        lan = "%s.0/24" % device["lanIp"].rsplit(".", 1)[0]
+        if self._collides(device):
+            return "%s overlaps a network you are already on; routed 1 host instead" % lan
+        return "%s via 10.219.12.30" % lan
+
+    def disconnect(self):
+        self._connected = None
+        self._status = {"state": "idle", "device": None}
+
+    def status(self):
+        return dict(self._status)
+
+    def dump(self, **kwargs):
+        return {
+            "meta": {"account": "Acme", "user": "bob", "deviceCount": len(self._devices),
+                     "source": "FakeBackend"},
+            "session": {"userCertificate": {"_redacted": "contains the VPN private key (pvk)"}},
+            "devices": self._devices,
+        }
+
+    def logout(self):
+        self.disconnect()
+        self._logged_in = False
