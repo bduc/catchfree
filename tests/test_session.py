@@ -1,7 +1,9 @@
+import io
 import ipaddress
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr
 
 from talk2m.errors import Talk2MError
 from talk2m.session import ConnectSession, State
@@ -198,6 +200,31 @@ class ConnectTests(SessionTestCase):
         self.assertEqual(routes, [])
         self.assertEqual(status["routeMode"], "none")
 
+    def test_openvpn_dying_before_registration_is_named_correctly(self):
+        api = FakeApi(online_after=10 ** 6)
+        tunnel = FakeTunnel()
+        session, events, _tunnels, _routes = self.make_session(
+            api, tunnel=tunnel, poll_timeout=5)
+        tunnel.alive = False  # exited, but read_line has not returned yet
+        with self.assertRaises(Talk2MError) as caught:
+            session.connect(1)
+        self.assertIn("openvpn exited", str(caught.exception))
+        self.assertEqual(session.state, State.IDLE)
+        self.assertIn(("registered", "fail"), [(e.step, e.status) for e in events])
+
+    def test_a_dead_tunnel_stops_us_before_connect_device(self):
+        # Talk2M's view of a tunnel lags reality, so it can still say online
+        # after our openvpn has gone. connectDevice acts on real hardware, so
+        # the tunnel check has to win. Swap the two checks back and this fails.
+        api = FakeApi(online_after=0)      # Talk2M reports online immediately
+        tunnel = FakeTunnel()
+        session, _events, _tunnels, _routes = self.make_session(api, tunnel=tunnel)
+        tunnel.alive = False               # openvpn has already exited
+        with self.assertRaises(Talk2MError) as caught:
+            session.connect(1)
+        self.assertIn("openvpn exited", str(caught.exception))
+        self.assertNotIn(("connect_device", 1), api.calls)
+
 
 class DisconnectTests(SessionTestCase):
     def test_tears_down_in_the_documented_order(self):
@@ -258,17 +285,20 @@ class DisconnectTests(SessionTestCase):
         session.disconnect()
         self.assertIn(("close_user_tunnel", None), api.calls)
 
-    def test_openvpn_dying_before_registration_is_named_correctly(self):
-        api = FakeApi(online_after=10 ** 6)
-        tunnel = FakeTunnel()
-        session, events, _tunnels, _routes = self.make_session(
-            api, tunnel=tunnel, poll_timeout=5)
-        tunnel.alive = False  # exited, but read_line has not returned yet
-        with self.assertRaises(Talk2MError) as caught:
-            session.connect(1)
-        self.assertIn("openvpn exited", str(caught.exception))
+    def test_a_failing_tunnel_stop_still_removes_the_private_key(self):
+        api = FakeApi()
+        session, _events, _tunnels, _routes = self.make_session(api)
+        session.connect(1)
+
+        def boom(timeout=10):
+            raise PermissionError("operation not permitted")
+
+        session._tunnel.stop = boom
+        cleaned = []
+        session._cleanup = cleaned.append
+        session.disconnect()
         self.assertEqual(session.state, State.IDLE)
-        self.assertIn(("registered", "fail"), [(e.step, e.status) for e in events])
+        self.assertEqual(len(cleaned), 1, "the private key must still be removed")
 
 
 class TunnelDeathTests(SessionTestCase):
@@ -299,6 +329,8 @@ class TunnelDeathTests(SessionTestCase):
         self.assertTrue(any("IV_VER" in e.message for e in events if e.step == "log"))
         self.assertEqual(api.calls.count(("disconnect_device", 1)), 1,
                          "teardown must not run twice when the pump races disconnect()")
+        self.assertEqual(api.calls.count(("close_user_tunnel", None)), 1,
+                         "teardown must not run twice when the pump races disconnect()")
 
     def test_a_raising_listener_does_not_kill_the_pump(self):
         api = FakeApi()
@@ -310,13 +342,16 @@ class TunnelDeathTests(SessionTestCase):
             raise RuntimeError("listener is broken")
 
         session._on_event = explode
-        session._tunnel.stop()          # openvpn goes away
-        deadline = time.time() + 2
-        while session.state != State.IDLE and time.time() < deadline:
-            time.sleep(0.01)
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            session._tunnel.stop()          # openvpn goes away
+            deadline = time.time() + 2
+            while session.state != State.IDLE and time.time() < deadline:
+                time.sleep(0.01)
         self.assertEqual(session.state, State.IDLE,
                          "the pump must survive a listener that raises")
         self.assertEqual(routes[-1][0], "del")
+        self.assertIn("event listener failed", captured.getvalue())
 
 
 class StatusTests(SessionTestCase):

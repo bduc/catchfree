@@ -88,6 +88,8 @@ class ConnectSession:
         # path tears down while already holding it.
         self._lock = threading.RLock()
         self._pump = None
+        self._snapshot = {}
+        self._publish()
 
     # -- events
 
@@ -102,21 +104,30 @@ class ConnectSession:
 
     # -- public
 
+    def _publish(self):
+        """Refresh the snapshot status() serves. Call with the lock held."""
+        tunnel = self._tunnel
+        self._snapshot = {
+            "state": self.state,
+            "device": dict(self._device) if self._device else None,
+            "gateway": self._gateway,
+            "ifname": tunnel.ifname if tunnel else None,
+            "vpnIp": tunnel.vpn_ip if tunnel else None,
+            "routes": [str(net) for net in self._routes],
+            "routeMode": self._route_mode,
+            "conflict": str(self._conflict) if self._conflict else None,
+            "since": self._since,
+        }
+
     def status(self):
-        """A snapshot. Safe to call from another thread while the tunnel dies."""
-        with self._lock:
-            tunnel = self._tunnel
-            return {
-                "state": self.state,
-                "device": dict(self._device) if self._device else None,
-                "gateway": self._gateway,
-                "ifname": tunnel.ifname if tunnel else None,
-                "vpnIp": tunnel.vpn_ip if tunnel else None,
-                "routes": [str(net) for net in self._routes],
-                "routeMode": self._route_mode,
-                "conflict": str(self._conflict) if self._conflict else None,
-                "since": self._since,
-            }
+        """A snapshot, readable from any thread without blocking.
+
+        Deliberately does not take the lock: connect() holds it for the whole
+        sequence, which can be a minute of polling, and a front-end that blocks
+        that long on a status poll is worse than one reading a value a few
+        milliseconds stale. Rebinding self._snapshot is atomic.
+        """
+        return dict(self._snapshot)
 
     def connect(self, device_id):
         with self._lock:
@@ -124,6 +135,7 @@ class ConnectSession:
                 raise Talk2MError("already connected to %s"
                                   % (self._device or {}).get("name"))
             self.state = State.CONNECTING
+            self._publish()
             try:
                 return self._connect(device_id)
             except Exception:
@@ -135,6 +147,7 @@ class ConnectSession:
             if self.state == State.IDLE:
                 return
             self.state = State.DISCONNECTING
+            self._publish()
             self._teardown_to_idle()
 
     # -- the sequence
@@ -161,6 +174,7 @@ class ConnectSession:
             lambda line: self._emit("log", "ok", line),
         )
         self._emit("tunnel", "ok", "%s = %s" % (self._tunnel.ifname, self._tunnel.vpn_ip))
+        self._publish()
 
         self._emit("registered", "start", "Waiting for Talk2M to see the tunnel")
         self._wait_until_registered()
@@ -171,11 +185,14 @@ class ConnectSession:
         self._connected_device_id = device["id"]
         self._gateway = info["vpnIp"]
         self._emit("device", "ok", "%s is at %s" % (device["name"], self._gateway))
+        self._publish()
 
         self._apply_routes(device)
+        self._publish()
 
         self._since = time.time()
         self.state = State.CONNECTED
+        self._publish()
         self._start_pump()
         return self.status()
 
@@ -205,6 +222,7 @@ class ConnectSession:
                 return  # we are already tearing this down on purpose
             self._emit("tunnel", "fail", "openvpn exited (rc=%s)" % tunnel.poll())
             self.state = State.DISCONNECTING
+            self._publish()
             self._teardown_to_idle()
 
     def _wait_until_registered(self):
@@ -215,12 +233,12 @@ class ConnectSession:
             # the online status first, we could succeed and proceed to connectDevice
             # (which acts on real hardware) with no tunnel running.
             tunnel = self._tunnel
-            if tunnel is not None and tunnel.poll() is not None:
+            rc = tunnel.poll() if tunnel is not None else None
+            if rc is not None:
                 self._emit("registered", "fail",
-                           "openvpn exited (rc=%s) before Talk2M saw the tunnel"
-                           % tunnel.poll())
+                           "openvpn exited (rc=%s) before Talk2M saw the tunnel" % rc)
                 raise Talk2MError(
-                    "openvpn exited (rc=%s) before Talk2M saw the tunnel" % tunnel.poll())
+                    "openvpn exited (rc=%s) before Talk2M saw the tunnel" % rc)
             if self.api.user_connection().get("connectionStatus") == STATUS_ONLINE:
                 return
             time.sleep(self._poll_interval)
@@ -273,6 +291,7 @@ class ConnectSession:
             self._teardown()
         finally:
             self.state = State.IDLE
+            self._publish()
 
     def _teardown(self):
         for net in self._routes:
@@ -297,8 +316,12 @@ class ConnectSession:
                 self._emit("device", "fail", "teardown warning: %s" % exc)
 
         if self._tunnel is not None:
-            self._tunnel.stop()
-            self._tunnel = None
+            try:
+                self._tunnel.stop()
+            except Exception as exc:
+                self._emit("tunnel", "fail", "could not stop openvpn: %s" % exc)
+            finally:
+                self._tunnel = None
         # Deliberately not joined: the pump may be blocked in read_line() and is
         # about to see EOF, and joining while holding the lock it needs would
         # deadlock. It exits on its own, and finds _tunnel already None.
