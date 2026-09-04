@@ -269,8 +269,9 @@ class FakeBackend(Backend):
 
     def connect(self, device_id):
         self._require_login()
-        if self._connected is not None:
-            raise Talk2MError("already connected to %s" % self._status["device"]["name"])
+        if self._status["state"] != State.IDLE:
+            raise Talk2MError("already connected to %s"
+                              % (self._status["device"] or {}).get("name"))
         device = next((d for d in self._devices if d["id"] == device_id), None)
         if device is None:
             raise Talk2MError("no device with id %r" % (device_id,))
@@ -293,17 +294,17 @@ class FakeBackend(Backend):
         self._connected = device_id
         collides = self._collides(device)
         lan = "%s.0/24" % device["lanIp"].rsplit(".", 1)[0]
-        self._status = {
-            "state": State.CONNECTED,
-            "device": dict(device),
-            "gateway": "10.219.12.30",
-            "ifname": "tap0",
-            "vpnIp": "10.219.12.44",
-            "routes": ["%s/32" % device["lanIp"]] if collides else [lan],
-            "routeMode": "hosts" if collides else "subnet",
-            "conflict": lan if collides else None,
-            "since": time.time(),
-        }
+        self._status = dict(idle_status(),
+            state=State.CONNECTED,
+            device=dict(device),
+            gateway="10.219.12.30",
+            ifname="tap0",
+            vpnIp="10.219.12.44",
+            routes=["%s/32" % device["lanIp"]] if collides else [lan],
+            routeMode="hosts" if collides else "subnet",
+            conflict=lan if collides else None,
+            since=time.time(),
+        )
         return self._status
 
     @staticmethod

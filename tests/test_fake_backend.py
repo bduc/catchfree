@@ -106,6 +106,26 @@ class FakeBackendTests(unittest.TestCase):
         with self.assertRaises(Talk2MError):
             self.backend.connect(3)
 
+    def test_a_second_connect_during_the_sequence_is_refused(self):
+        # The realistic double-click: the first connect is still stepping, the
+        # spinner is up, the button was not disabled yet. The real session
+        # refuses on state, not on having finished.
+        self.backend.login("Acme", "bob", "hunter2")
+        refused = []
+
+        def reenter(event):
+            if event.step == "tunnel" and event.status == "ok" and not refused:
+                try:
+                    self.backend.connect(3)
+                    refused.append(False)
+                except Talk2MError:
+                    refused.append(True)
+
+        self.backend.subscribe(reenter)
+        self.backend.connect(1)
+        self.assertEqual(refused, [True],
+                         "a connect during CONNECTING must be refused")
+
 
 if __name__ == "__main__":
     unittest.main()
