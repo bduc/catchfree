@@ -46,7 +46,7 @@ def event(payload):
 def decode(line):
     """A line from the wire -> a dict. Raises FrameError on anything else."""
     if len(line) > MAX_LINE:
-        raise FrameError("frame too large (%d bytes)" % len(line))
+        raise FrameError("frame too large (%d characters)" % len(line))
     try:
         frame = json.loads(line)
     except ValueError as exc:
@@ -74,23 +74,33 @@ REDACTED = "[redacted]"
 
 
 def scrub(value, secrets):
-    """Replace every secret anywhere in a nested structure, and never mutate the input.
+    """Replace every secret anywhere in a nested structure, without mutating the input.
 
     Nothing leaves the daemon without passing through here. The daemon is the only
-    process that holds the password and the OpenVPN private key, and its clients
+    process holding both the password and the OpenVPN private key, and its clients
     are unprivileged.
     """
-    live = [s for s in secrets if s]
+    # Longest first: when one secret is a prefix of another, replacing the short one
+    # first leaves the tail of the long one in the clear.
+    live = sorted({str(s) for s in secrets if s}, key=len, reverse=True)
+
+    def clean(text):
+        if "PRIVATE KEY" in text:
+            return REDACTED
+        for secret in live:
+            text = text.replace(secret, REDACTED)
+        return text
 
     def walk(node):
         if isinstance(node, str):
-            if "PRIVATE KEY" in node:
-                return REDACTED
-            for secret in live:
-                node = node.replace(secret, REDACTED)
-            return node
+            return clean(node)
+        if isinstance(node, (bytes, bytearray)):
+            # Not JSON-serialisable anyway, and bytes is how key material arrives
+            # from a subprocess read without text=True.
+            return clean(node.decode("utf-8", "replace"))
         if isinstance(node, dict):
-            return {key: walk(item) for key, item in node.items()}
+            return {(clean(key) if isinstance(key, str) else key): walk(item)
+                    for key, item in node.items()}
         if isinstance(node, (list, tuple)):
             return [walk(item) for item in node]
         return node

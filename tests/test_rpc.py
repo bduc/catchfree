@@ -102,6 +102,28 @@ class ScrubTests(unittest.TestCase):
         rpc.scrub(payload, ["hunter2"])
         self.assertEqual(payload["a"], "hunter2")
 
+    def test_key_material_in_bytes_does_not_slip_through(self):
+        # bytes is how key material arrives from a subprocess read without text=True.
+        blob = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"
+        self.assertEqual(rpc.scrub({"pvk": blob}, [])["pvk"], rpc.REDACTED)
+
+    def test_a_secret_inside_bytes_is_removed(self):
+        self.assertEqual(rpc.scrub(b"pass=hunter2", ["hunter2"]),
+                         "pass=%s" % rpc.REDACTED)
+
+    def test_overlapping_secrets_leak_nothing_in_either_order(self):
+        # Replacing the shorter first would leave the tail of the longer one.
+        for order in (["hunter2", "hunter2x"], ["hunter2x", "hunter2"]):
+            self.assertEqual(rpc.scrub("token=hunter2x", order),
+                             "token=%s" % rpc.REDACTED, "order %r leaked" % (order,))
+
+    def test_a_secret_used_as_a_dict_key_is_removed(self):
+        self.assertEqual(list(rpc.scrub({"hunter2": "value"}, ["hunter2"])),
+                         [rpc.REDACTED])
+
+    def test_a_non_string_secret_does_not_raise(self):
+        self.assertEqual(rpc.scrub("pin=1234", [1234]), "pin=%s" % rpc.REDACTED)
+
 
 if __name__ == "__main__":
     unittest.main()
