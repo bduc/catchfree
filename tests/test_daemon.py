@@ -209,6 +209,38 @@ class ConcurrentLoginTests(unittest.TestCase):
             service.call("login", CREDS, ALICE)
         self.assertNotIn("progress", str(caught.exception).lower())
 
+    def test_a_successful_login_settles_owner_and_secrets_together(self):
+        # The race this guards would leave one settled and the other not.
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        self.assertEqual(service.owner.uid, ALICE.uid)
+        self.assertEqual(service._secrets, [CREDS["password"]])
+        self.assertFalse(service._authenticating)
+
+    def test_a_failed_login_settles_nothing_and_forgets_its_password(self):
+        class FailingFake(FakeBackend):
+            def login(self, account, user, password, sms_code=None, send_sms=False):
+                raise Talk2MError("Incorrect account, user or password.")
+
+        service = daemon.Service(backend_factory=lambda: FailingFake())
+        with self.assertRaises(Talk2MError):
+            service.call("login", CREDS, ALICE)
+        self.assertIsNone(service.owner)
+        self.assertEqual(service._secrets, [])
+        self.assertFalse(service._authenticating)
+
+    def test_a_two_step_challenge_does_not_claim_ownership(self):
+        # two_step_required is not a successful login; nobody owns the session yet,
+        # and the password must stay scrubbed for the retry.
+        service = daemon.Service(backend_factory=lambda: FakeBackend(fail_at="login"))
+        result = service.call("login", CREDS, ALICE)
+        self.assertEqual(result["status"], "two_step_required")
+        self.assertIsNone(service.owner)
+        self.assertFalse(service._authenticating)
+        # The client will resend this same password with an smsCode; forgetting
+        # it here would leave that retry's scrub list empty for no reason.
+        self.assertEqual(service._secrets, [CREDS["password"]])
+
 
 class ReadAccessTests(unittest.TestCase):
     def setUp(self):
