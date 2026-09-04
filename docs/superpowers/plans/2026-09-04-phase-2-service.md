@@ -731,7 +731,13 @@ class Service:
         handler = getattr(self, "do_" + method, None) if method in METHODS else None
         if handler is None:
             raise Talk2MError("unknown method %r" % method)
-        self._last_activity = self._clock()
+        with self._lock:
+            owner = self._owner
+        # The reaper is asking "is the owner still there"; a stranger polling
+        # the socket is not evidence that they are, so only the owner (or
+        # anyone at all, while the session is unclaimed) can postpone it.
+        if owner is None or peer.uid == owner.uid:
+            self._last_activity = self._clock()
         return handler(params, peer)
 
     def _require_owner(self, peer):
@@ -792,12 +798,12 @@ class Service:
             self._authenticating = True
             self._secrets.append(password)
         try:
-            with self._lock:
-                if self._backend is None:
-                    self._backend = self._new_backend()
-                    self._backend.subscribe(self._on_event)
-                backend = self._backend
             try:
+                with self._lock:
+                    if self._backend is None:
+                        self._backend = self._new_backend()
+                        self._backend.subscribe(self._on_event)
+                    backend = self._backend
                 result = backend.login(account, user, password,
                                        sms_code=params.get("smsCode"),
                                        send_sms=bool(params.get("sendSms")))
@@ -807,8 +813,12 @@ class Service:
                 raise
             with self._lock:
                 if result.status == "ok":
+                    # The password is already in _secrets from the start of this
+                    # attempt; leave it there for do_logout to clear later. Each
+                    # attempt only ever adds and removes its own password, so a
+                    # concurrent attempt's entry (e.g. one still mid two-step) is
+                    # never touched here.
                     self._owner = peer
-                    self._secrets = [password]
                 elif result.status != "two_step_required":
                     # Not reachable today -- LoginResult only ever returns "ok"
                     # or "two_step_required" -- kept so a future failure status
