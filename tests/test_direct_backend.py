@@ -120,6 +120,11 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(api.login_args["sms_code"], "123456")
         self.assertTrue(api.login_args["send_sms"])
 
+    def test_idle_status_has_the_same_keys_as_a_real_session(self):
+        from talk2m.session import ConnectSession
+        backend, _api, _sessions = make_backend()
+        self.assertEqual(set(backend.status()), set(ConnectSession(api=None).status()))
+
 
 class FleetTests(unittest.TestCase):
     def setUp(self):

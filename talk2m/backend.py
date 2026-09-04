@@ -14,7 +14,7 @@ from typing import List, NamedTuple, Optional
 from . import dump as dump_module
 from .errors import Talk2MError
 from .protocol import Talk2M
-from .session import ConnectSession, Event, STEPS
+from .session import ConnectSession, Event, State, STEPS
 
 STATUS_NAMES = {1: "disabled", 2: "offline", 3: "online", 4: "waking", 5: "approval"}
 LOG_LIMIT = 500
@@ -44,6 +44,26 @@ def fleet_rows(startup):
             "status": STATUS_NAMES.get(info.get("connectionStatus"), "unknown"),
         })
     return sorted(rows, key=lambda row: row["name"].lower())
+
+
+def idle_status():
+    """The status every backend reports when nothing is connected.
+
+    One schema, always the same keys, so a front-end never has to ask which
+    backend it is holding or how far through login it got. Matches
+    ConnectSession.status().
+    """
+    return {
+        "state": State.IDLE,
+        "device": None,
+        "gateway": None,
+        "ifname": None,
+        "vpnIp": None,
+        "routes": [],
+        "routeMode": "none",
+        "conflict": None,
+        "since": None,
+    }
 
 
 class Backend(abc.ABC):
@@ -138,9 +158,7 @@ class DirectBackend(Backend):
             self._session.disconnect()
 
     def status(self):
-        if self._session is None:
-            return {"state": "idle", "device": None}
-        return self._session.status()
+        return self._session.status() if self._session is not None else idle_status()
 
     def dump(self, **kwargs):
         self._require_session()
@@ -201,7 +219,7 @@ class FakeBackend(Backend):
         self._logged_in = False
         self._sms_sent = False
         self._connected = None
-        self._status = {"state": "idle", "device": None}
+        self._status = idle_status()
 
     # -- events
 
@@ -251,9 +269,13 @@ class FakeBackend(Backend):
 
     def connect(self, device_id):
         self._require_login()
+        if self._connected is not None:
+            raise Talk2MError("already connected to %s" % self._status["device"]["name"])
         device = next((d for d in self._devices if d["id"] == device_id), None)
         if device is None:
             raise Talk2MError("no device with id %r" % (device_id,))
+
+        self._status = dict(idle_status(), state=State.CONNECTING, device=dict(device))
 
         for step in STEPS:
             start_message, ok_message = _FAKE_STEP_MESSAGES[step]
@@ -262,7 +284,7 @@ class FakeBackend(Backend):
             if self._fail_at == step:
                 self._emit(Event(step, "fail", _FAKE_FAILURES[step]))
                 self._connected = None
-                self._status = {"state": "idle", "device": None}
+                self._status = idle_status()
                 raise Talk2MError(_FAKE_FAILURES[step])
             if step == "route":
                 ok_message = self._route_message(device)
@@ -272,7 +294,7 @@ class FakeBackend(Backend):
         collides = self._collides(device)
         lan = "%s.0/24" % device["lanIp"].rsplit(".", 1)[0]
         self._status = {
-            "state": "connected",
+            "state": State.CONNECTED,
             "device": dict(device),
             "gateway": "10.219.12.30",
             "ifname": "tap0",
@@ -297,7 +319,7 @@ class FakeBackend(Backend):
 
     def disconnect(self):
         self._connected = None
-        self._status = {"state": "idle", "device": None}
+        self._status = idle_status()
 
     def status(self):
         return dict(self._status)

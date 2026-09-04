@@ -79,6 +79,33 @@ class FakeBackendTests(unittest.TestCase):
         self.backend.login("Acme", "bob", "hunter2")
         self.assertNotIn("BEGIN PRIVATE KEY", repr(self.backend.dump()))
 
+    def test_status_keys_match_the_real_session_in_every_state(self):
+        # The GUI is built against this fake. If its status shape drifts from
+        # ConnectSession's, the GUI works in development and KeyErrors in the
+        # field -- which is the one thing this fake exists to prevent.
+        from talk2m.session import ConnectSession
+        real_keys = set(ConnectSession(api=None).status())
+        self.assertEqual(set(self.backend.status()), real_keys)
+        self.backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(set(self.backend.status()), real_keys)
+        self.backend.connect(1)
+        self.assertEqual(set(self.backend.status()), real_keys)
+        self.backend.disconnect()
+        self.assertEqual(set(self.backend.status()), real_keys)
+
+    def test_the_connecting_state_is_observable(self):
+        seen = []
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.subscribe(lambda event: seen.append(self.backend.status()["state"]))
+        self.backend.connect(1)
+        self.assertIn("connecting", seen)
+
+    def test_connecting_twice_is_refused(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect(1)
+        with self.assertRaises(Talk2MError):
+            self.backend.connect(3)
+
 
 if __name__ == "__main__":
     unittest.main()
