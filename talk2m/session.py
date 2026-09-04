@@ -155,6 +155,7 @@ class ConnectSession:
     def _connect(self, device_id):
         device = self.api.find_device(device_id)
         self._device = device
+        self._publish()   # name the device now: the tunnel step below can take a minute
 
         self._emit("endpoint", "start", "Choosing a VPN endpoint")
         endpoint_info = self.api.vpn_endpoints(device["id"])

@@ -287,36 +287,41 @@ class FakeBackend(Backend):
                 self._connected = None
                 self._status = idle_status()
                 raise Talk2MError(_FAKE_FAILURES[step])
+            self._advance(step, device)
             if step == "route":
                 ok_message = self._route_message(device)
             self._emit(Event(step, "ok", ok_message))
 
         self._connected = device_id
-        collides = self._collides(device)
-        lan = "%s.0/24" % device["lanIp"].rsplit(".", 1)[0]
-        self._status = dict(idle_status(),
-            state=State.CONNECTED,
-            device=dict(device),
-            gateway="10.219.12.30",
-            ifname="tap0",
-            vpnIp="10.219.12.44",
-            routes=["%s/32" % device["lanIp"]] if collides else [lan],
-            routeMode="hosts" if collides else "subnet",
-            conflict=lan if collides else None,
-            since=time.time(),
-        )
+        self._status = dict(self._status, state=State.CONNECTED, since=time.time())
         return self._status
+
+    def _advance(self, step, device):
+        """Fill in what each step produces, as the real session's _publish does."""
+        if step == "tunnel":
+            self._status = dict(self._status, ifname="tap0", vpnIp="10.219.12.44")
+        elif step == "device":
+            self._status = dict(self._status, gateway="10.219.12.30")
+        elif step == "route":
+            self._status = dict(self._status, **self._route_fields(device))
 
     @staticmethod
     def _collides(device):
         """The one canned device deliberately parked on a laptop-shaped subnet."""
         return device["lanIp"].startswith("192.168.1.")
 
-    def _route_message(self, device):
+    def _route_fields(self, device):
         lan = "%s.0/24" % device["lanIp"].rsplit(".", 1)[0]
         if self._collides(device):
-            return "%s overlaps a network you are already on; routed 1 host instead" % lan
-        return "%s via 10.219.12.30" % lan
+            return {"routes": ["%s/32" % device["lanIp"]], "routeMode": "hosts",
+                    "conflict": lan}
+        return {"routes": [lan], "routeMode": "subnet", "conflict": None}
+
+    def _route_message(self, device):
+        fields = self._route_fields(device)
+        if fields["routeMode"] == "hosts":
+            return "%s overlaps a network you are already on; routed 1 host instead" % fields["conflict"]
+        return "%s via 10.219.12.30" % fields["routes"][0]
 
     def disconnect(self):
         self._connected = None

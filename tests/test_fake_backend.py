@@ -126,6 +126,25 @@ class FakeBackendTests(unittest.TestCase):
         self.assertEqual(refused, [True],
                          "a connect during CONNECTING must be refused")
 
+    def test_status_fills_in_progressively_like_the_real_session(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        seen = {}
+
+        def record(event):
+            if event.status == "ok":
+                seen[event.step] = self.backend.status()
+
+        self.backend.subscribe(record)
+        self.backend.connect(1)
+        self.assertIsNone(seen["endpoint"]["ifname"],
+                          "there is no interface before the tunnel is up")
+        self.assertEqual(seen["tunnel"]["ifname"], "tap0")
+        self.assertIsNone(seen["tunnel"]["gateway"],
+                          "there is no gateway before the device connects")
+        self.assertEqual(seen["device"]["gateway"], "10.219.12.30")
+        self.assertEqual(seen["endpoint"]["routes"], [])
+        self.assertTrue(seen["route"]["routes"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -225,6 +225,18 @@ class ConnectTests(SessionTestCase):
         self.assertIn("openvpn exited", str(caught.exception))
         self.assertNotIn(("connect_device", 1), api.calls)
 
+    def test_the_device_is_named_from_the_first_event_onward(self):
+        # The GUI's connecting card names the device while the tunnel comes up,
+        # which is the longest step. Without a publish when the device is
+        # resolved, status() reports device=None for that whole window.
+        api = FakeApi()
+        session, _events, _tunnels, _routes = self.make_session(api)
+        names = []
+        session._on_event = lambda event: names.append(
+            (session.status()["device"] or {}).get("name"))
+        session.connect(1)
+        self.assertEqual(names[0], "MACHINE-042")
+
 
 class DisconnectTests(SessionTestCase):
     def test_tears_down_in_the_documented_order(self):
