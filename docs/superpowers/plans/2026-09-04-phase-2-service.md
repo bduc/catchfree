@@ -317,22 +317,35 @@ REDACTED = "[redacted]"
 
 
 def scrub(value, secrets):
-    """Replace every secret anywhere in a nested structure, and never mutate the input.
+    """Replace every secret anywhere in a nested structure, without mutating the input.
 
     Nothing leaves the daemon without passing through here. The daemon is the only
-    process that holds the password and the OpenVPN private key, and its clients
+    process holding both the password and the OpenVPN private key, and its clients
     are unprivileged.
+
+    Two limits worth knowing. Values that are neither text nor a container -- a bare
+    JSON number, say -- pass through untouched, so a numeric secret must be embedded
+    in a string to be caught. And two *distinct* secrets that overlap in the text
+    without one containing the other can leave a fragment of the loser behind; the
+    daemon holds one secret at a time, which is why that is acceptable here.
     """
-    # Longest first: when one secret is a prefix of another, replacing the short one
-    # first leaves the tail of the long one in the clear.
-    live = sorted({str(s) for s in secrets if s}, key=len, reverse=True)
+    live = []
+    for secret in secrets:
+        if not secret:
+            continue
+        if isinstance(secret, (bytes, bytearray)):
+            secret = secret.decode("utf-8", "replace")
+        live.append(str(secret))
+    # Longest first so the alternation prefers the longer of two overlapping secrets,
+    # and tie-broken by value so behaviour does not depend on set iteration order.
+    # One re.sub pass never rescans what it has already replaced.
+    ordered = sorted(set(live), key=lambda s: (-len(s), s))
+    pattern = re.compile("|".join(re.escape(s) for s in ordered)) if ordered else None
 
     def clean(text):
         if "PRIVATE KEY" in text:
             return REDACTED
-        for secret in live:
-            text = text.replace(secret, REDACTED)
-        return text
+        return pattern.sub(REDACTED, text) if pattern is not None else text
 
     def walk(node):
         if isinstance(node, str):
@@ -342,6 +355,9 @@ def scrub(value, secrets):
             # from a subprocess read without text=True.
             return clean(node.decode("utf-8", "replace"))
         if isinstance(node, dict):
+            # A key that is itself a secret collapses to the marker, so two such
+            # keys would collide and one entry would be lost. Hiding too much is
+            # the safe direction, and this protocol's keys are fixed field names.
             return {(clean(key) if isinstance(key, str) else key): walk(item)
                     for key, item in node.items()}
         if isinstance(node, (list, tuple)):
