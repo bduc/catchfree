@@ -31,8 +31,11 @@ class FakeApi:
         self.token = None
         self.user_id = None
         self.logged_out = False
+        self.login_args = None
 
     def login(self, user, password, account, sms_code=None, send_sms=False):
+        self.login_args = {"user": user, "password": password, "account": account,
+                           "sms_code": sms_code, "send_sms": send_sms}
         if self.response.get("twoStepAuthenticationInfo"):
             return self.response
         self.startup = self.response
@@ -98,6 +101,24 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(result.status, "two_step_required")
         self.assertEqual(result.two_step["primaryPhoneNumberTail"], "42")
         self.assertEqual(result.fleet, [])
+
+    def test_credentials_reach_the_protocol_layer_in_the_right_order(self):
+        # Backend.login takes (account, user, password); Talk2M.login takes
+        # (user, password, account). Transposing them fails only against
+        # production, where a wrong account name is a real failed login.
+        backend, api, _sessions = make_backend()
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(
+            api.login_args,
+            {"account": "Acme", "user": "bob", "password": "hunter2",
+             "sms_code": None, "send_sms": False},
+        )
+
+    def test_the_two_factor_arguments_are_forwarded(self):
+        backend, api, _sessions = make_backend()
+        backend.login("Acme", "bob", "hunter2", sms_code="123456", send_sms=True)
+        self.assertEqual(api.login_args["sms_code"], "123456")
+        self.assertTrue(api.login_args["send_sms"])
 
 
 class FleetTests(unittest.TestCase):
