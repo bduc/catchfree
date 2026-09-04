@@ -198,6 +198,52 @@ class ReconnectionTests(ServiceBackendTestCase):
                            "the stream went silent after reconnecting")
 
 
+class ConcurrencyTests(ServiceBackendTestCase):
+    def test_concurrent_first_calls_build_exactly_one_connection(self):
+        # Two threads racing through _ensure must not each build a socket and a
+        # reader thread, orphaning one.
+        import threading
+        backends = []
+        errors = []
+
+        def hammer():
+            try:
+                self.backend.status()
+            except Exception as exc:      # noqa: BLE001 - recorded, asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=hammer, daemon=True) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(errors, [])
+        readers = [t for t in threading.enumerate() if t.name == "catchfree-rpc"]
+        self.assertLessEqual(len(readers), 1, "more than one reader thread was built")
+
+    def test_a_reconnect_race_leaves_one_usable_connection(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        import threading
+        self.backend._drop_connection()
+        errors = []
+
+        def hammer():
+            try:
+                self.backend.status()
+            except Exception as exc:      # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=hammer, daemon=True) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.backend.status()["state"], "idle")
+        readers = [t for t in threading.enumerate() if t.name == "catchfree-rpc"]
+        self.assertLessEqual(len(readers), 1, "the race left extra reader threads")
+
+
 class TunnelSurvivalTests(ServiceBackendTestCase):
     def test_the_tunnel_outlives_the_client(self):
         self.backend.login("Acme", "bob", "hunter2")
