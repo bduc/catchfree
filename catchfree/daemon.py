@@ -1,0 +1,255 @@
+"""The privileged service: owns the Talk2M session and the tunnel.
+
+Runs as root because creating a tap device and writing the route table need
+CAP_NET_ADMIN. Nothing else here needs privilege, and nothing outside the standard
+library is imported -- see the dependency boundary in CLAUDE.md.
+
+The daemon is a thin skin over the Backend interface rather than a reimplementation
+of it: the methods it exposes on the socket are Backend's methods, so production
+wraps DirectBackend and tests wrap FakeBackend.
+"""
+
+import queue
+import threading
+import time
+from typing import NamedTuple
+
+from . import rpc
+from . import __version__
+from .backend import DirectBackend, idle_status
+from .errors import Fault, Talk2MError
+from .session import State
+
+DEFAULT_SOCKET = "/run/catchfree/sock"
+IDLE_TIMEOUT = 1800          # 30 minutes with no tunnel and no activity
+EVENT_QUEUE = 256            # per connection
+
+METHODS = ("hello", "login", "fleet", "connect", "disconnect",
+           "status", "logs", "dump", "logout")
+
+
+class Peer(NamedTuple):
+    pid: int
+    uid: int
+    gid: int
+
+
+class Subscriber:
+    """A bounded mailbox for one connection.
+
+    put() never blocks and never raises: it runs on ConnectSession's pump thread,
+    the one draining openvpn's stdout, so a front-end that stops reading must lose
+    old events rather than stall the tunnel.
+    """
+
+    def __init__(self, maxsize=EVENT_QUEUE):
+        self._queue = queue.Queue(maxsize)
+        self.dropped = 0
+
+    def put(self, payload):
+        try:
+            self._queue.put_nowait(payload)
+            return
+        except queue.Full:
+            pass
+        try:
+            self._queue.get_nowait()
+        except queue.Empty:
+            pass
+        self.dropped += 1
+        try:
+            self._queue.put_nowait(payload)
+        except queue.Full:
+            pass
+
+    def get(self, timeout=None):
+        """The next payload, or None if nothing arrived in time."""
+        try:
+            return self._queue.get(timeout=timeout) if timeout else self._queue.get_nowait()
+        except queue.Empty:
+            return None
+
+
+def _event_frame(event):
+    return {"step": event.step, "status": event.status,
+            "message": event.message, "detail": event.detail}
+
+
+class Service:
+    """Shared state: one Backend, one owner, one short-lived lock.
+
+    The lock guards session lifecycle (the backend object, the owner, the secrets)
+    and nothing else. It is deliberately not held across connect: ConnectSession is
+    already correctly locked internally and its status() is lock-free, and holding a
+    lock here across a 60-second connect would block every status poll.
+    """
+
+    def __init__(self, backend_factory=None, idle_timeout=IDLE_TIMEOUT, clock=time.time):
+        self._new_backend = backend_factory or (lambda: DirectBackend())
+        self._backend = None
+        self._lock = threading.RLock()
+        self._owner = None
+        self._secrets = []
+        self._subscribers = []
+        self._idle_timeout = idle_timeout
+        self._clock = clock
+        self._last_activity = clock()
+
+    # -- properties
+
+    @property
+    def owner(self):
+        with self._lock:
+            return self._owner
+
+    # -- subscribers
+
+    def add_subscriber(self, maxsize=EVENT_QUEUE):
+        sub = Subscriber(maxsize)
+        with self._lock:
+            self._subscribers.append(sub)
+        return sub
+
+    def remove_subscriber(self, sub):
+        with self._lock:
+            if sub in self._subscribers:
+                self._subscribers.remove(sub)
+
+    def _on_event(self, event):
+        with self._lock:
+            secrets, subscribers = list(self._secrets), list(self._subscribers)
+        payload = rpc.scrub(_event_frame(event), secrets)
+        for sub in subscribers:
+            sub.put(payload)
+
+    # -- dispatch
+
+    def call(self, method, params, peer):
+        handler = getattr(self, "do_" + method, None) if method in METHODS else None
+        if handler is None:
+            raise Talk2MError("unknown method %r" % method)
+        self._last_activity = self._clock()
+        return handler(params, peer)
+
+    def _require_owner(self, peer):
+        with self._lock:
+            owner = self._owner
+        if owner is None:
+            raise Talk2MError(
+                "not logged in",
+                fault=Fault(None, "NotLoggedIn", "not logged in",
+                            "run `catchfree list` first, which logs the service in", ""))
+        if peer.uid != owner.uid:
+            raise Talk2MError(
+                "uid %d holds this session (pid %d)" % (owner.uid, owner.pid),
+                fault=Fault(None, "SessionHeld",
+                            "uid %d holds this session (pid %d)" % (owner.uid, owner.pid),
+                            "Talk2M allows one device per user, so a second person cannot "
+                            "take it over. Ask them to disconnect, or use another Talk2M user.",
+                            ""))
+        return self._backend
+
+    def _require_backend(self):
+        with self._lock:
+            if self._backend is None:
+                raise Talk2MError("not logged in")
+            return self._backend
+
+    # -- methods
+
+    def do_hello(self, params, peer):
+        with self._lock:
+            owner = self._owner
+            backend = self._backend
+        return {
+            "version": __version__,
+            "methods": list(METHODS),
+            "owner": owner.uid if owner else None,
+            "state": (backend.status() if backend else idle_status())["state"],
+        }
+
+    def do_login(self, params, peer):
+        account = params.get("account")
+        user = params.get("user")
+        password = params.get("password")
+        if not (account and user and password):
+            raise Talk2MError("login needs account, user and password")
+        with self._lock:
+            if self._owner is not None and self._owner.uid != peer.uid:
+                self._require_owner(peer)
+            if self._backend is None:
+                self._backend = self._new_backend()
+                self._backend.subscribe(self._on_event)
+            backend = self._backend
+            self._secrets = [password]
+        result = backend.login(account, user, password,
+                               sms_code=params.get("smsCode"),
+                               send_sms=bool(params.get("sendSms")))
+        if result.status == "ok":
+            with self._lock:
+                self._owner = peer
+        return {"status": result.status, "fleet": result.fleet,
+                "twoStep": result.two_step, "userId": result.user_id}
+
+    def do_fleet(self, params, peer):
+        return self._require_backend().fleet()
+
+    def do_connect(self, params, peer):
+        backend = self._require_owner(peer)
+        device = params.get("device")
+        if device is None:
+            raise Talk2MError("connect needs a device")
+        return backend.connect(device)
+
+    def do_disconnect(self, params, peer):
+        self._require_owner(peer).disconnect()
+        return {"state": State.IDLE}
+
+    def do_status(self, params, peer):
+        with self._lock:
+            backend = self._backend
+        return backend.status() if backend else idle_status()
+
+    def do_logs(self, params, peer):
+        backend = self._require_backend()
+        limit = int(params.get("limit", 200))
+        with self._lock:
+            secrets = list(self._secrets)
+        return [rpc.scrub(_event_frame(e), secrets) for e in backend.logs(limit)]
+
+    def do_dump(self, params, peer):
+        backend = self._require_backend()
+        return backend.dump(full=bool(params.get("full")),
+                            include_config=bool(params.get("includeConfig")),
+                            language=params.get("language", "en"))
+
+    def do_logout(self, params, peer):
+        backend = self._require_owner(peer)
+        backend.logout()
+        with self._lock:
+            self._owner = None
+            self._secrets = []
+        return {"state": State.IDLE}
+
+    # -- idle reaper
+
+    def reap_if_idle(self):
+        """Log out an idle session.
+
+        Three things stop the reaper, per the design: a live tunnel, a client that
+        is still subscribed, and recent activity. A tunnel that someone is watching
+        is not idle no matter how quiet the socket is.
+        """
+        with self._lock:
+            backend, owner, watchers = self._backend, self._owner, len(self._subscribers)
+        if backend is None or owner is None or watchers:
+            return False
+        if backend.status()["state"] != State.IDLE:
+            return False
+        if self._clock() - self._last_activity < self._idle_timeout:
+            return False
+        backend.logout()
+        with self._lock:
+            self._owner = None
+            self._secrets = []
+        return True

@@ -1,0 +1,173 @@
+import unittest
+
+from catchfree import daemon
+from catchfree.backend import FakeBackend
+from catchfree.errors import Talk2MError
+
+ALICE = daemon.Peer(pid=100, uid=1000, gid=1000)
+BOB = daemon.Peer(pid=200, uid=1001, gid=1001)
+
+CREDS = {"account": "Acme", "user": "bob", "password": "hunter2"}
+
+
+def make_service(**kwargs):
+    return daemon.Service(backend_factory=lambda: FakeBackend(), **kwargs)
+
+
+class HelloTests(unittest.TestCase):
+    def test_hello_needs_no_login_and_reports_no_owner(self):
+        service = make_service()
+        result = service.call("hello", {}, ALICE)
+        self.assertIn("version", result)
+        self.assertIn("login", result["methods"])
+        self.assertIsNone(result["owner"])
+        self.assertEqual(result["state"], "idle")
+
+    def test_unknown_method_is_refused(self):
+        service = make_service()
+        with self.assertRaises(Talk2MError):
+            service.call("rm_rf", {}, ALICE)
+
+
+class LoginTests(unittest.TestCase):
+    def test_login_returns_the_fleet_and_records_the_owner(self):
+        service = make_service()
+        result = service.call("login", CREDS, ALICE)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["fleet"])
+        self.assertEqual(service.owner.uid, ALICE.uid)
+
+    def test_the_password_is_never_in_a_result(self):
+        service = make_service()
+        result = service.call("login", CREDS, ALICE)
+        self.assertNotIn("hunter2", repr(result))
+
+    def test_a_second_user_cannot_take_over_the_session(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        with self.assertRaises(Talk2MError) as caught:
+            service.call("connect", {"device": "MACHINE-042"}, BOB)
+        message = str(caught.exception)
+        self.assertIn("1000", message, "the refusal should name who holds it")
+
+    def test_the_same_user_may_use_several_clients(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        other_client = daemon.Peer(pid=999, uid=ALICE.uid, gid=ALICE.gid)
+        self.assertTrue(service.call("fleet", {}, other_client))
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.service = make_service()
+        self.service.call("login", CREDS, ALICE)
+
+    def test_connect_then_status_then_disconnect(self):
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        self.assertEqual(self.service.call("status", {}, ALICE)["state"], "connected")
+        self.service.call("disconnect", {}, ALICE)
+        self.assertEqual(self.service.call("status", {}, ALICE)["state"], "idle")
+
+    def test_status_has_the_same_keys_as_the_backend(self):
+        from catchfree.backend import idle_status
+        self.assertEqual(set(self.service.call("status", {}, ALICE)), set(idle_status()))
+
+    def test_connect_before_login_is_refused(self):
+        service = make_service()
+        with self.assertRaises(Talk2MError):
+            service.call("connect", {"device": "MACHINE-042"}, ALICE)
+
+    def test_logout_clears_the_owner(self):
+        self.service.call("logout", {}, ALICE)
+        self.assertIsNone(self.service.owner)
+
+    def test_logs_come_back_as_frames_not_namedtuples(self):
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        entries = self.service.call("logs", {}, ALICE)
+        self.assertTrue(entries)
+        self.assertEqual(sorted(entries[0]), ["detail", "message", "status", "step"])
+
+
+class SubscriberTests(unittest.TestCase):
+    def test_a_full_queue_drops_the_oldest_rather_than_blocking(self):
+        # The emit path runs on ConnectSession's pump thread, which is what drains
+        # openvpn's stdout. Blocking it hangs openvpn.
+        sub = daemon.Subscriber(maxsize=2)
+        for n in range(5):
+            sub.put({"n": n})
+        self.assertEqual(sub.dropped, 3)
+        self.assertEqual(sub.get(0)["n"], 3, "the oldest should have been dropped")
+
+    def test_events_reach_subscribers(self):
+        service = make_service()
+        sub = service.add_subscriber()
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        steps = []
+        while True:
+            payload = sub.get(0)
+            if payload is None:
+                break
+            if payload["status"] == "ok":
+                steps.append(payload["step"])
+        from catchfree.session import STEPS
+        self.assertEqual([s for s in steps if s in STEPS][:5], list(STEPS))
+
+    def test_a_removed_subscriber_stops_receiving(self):
+        service = make_service()
+        sub = service.add_subscriber()
+        service.remove_subscriber(sub)
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        self.assertIsNone(sub.get(0))
+
+    def test_the_password_never_reaches_an_event(self):
+        service = make_service()
+        sub = service.add_subscriber()
+        service.call("login", CREDS, ALICE)
+        service._on_event(_event_carrying("the password is hunter2"))
+        self.assertNotIn("hunter2", repr(sub.get(0)))
+
+
+def _event_carrying(message):
+    from catchfree.session import Event
+    return Event("log", "ok", message)
+
+
+class IdleTests(unittest.TestCase):
+    def test_an_idle_session_is_reaped(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        now[0] += 61
+        self.assertTrue(service.reap_if_idle())
+        self.assertIsNone(service.owner)
+
+    def test_activity_postpones_the_reaper(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        now[0] += 50
+        service.call("status", {}, ALICE)
+        now[0] += 50
+        self.assertFalse(service.reap_if_idle())
+
+    def test_a_subscribed_client_stops_the_reaper(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        service.add_subscriber()
+        now[0] += 10 ** 6
+        self.assertFalse(service.reap_if_idle(), "someone is still watching")
+
+    def test_a_live_tunnel_never_times_out(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        now[0] += 10 ** 6
+        self.assertFalse(service.reap_if_idle())
+
+
+if __name__ == "__main__":
+    unittest.main()
