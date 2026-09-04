@@ -1,0 +1,200 @@
+"""The command line. Same commands and same output as the original single file."""
+
+import argparse
+import json
+import os
+import signal
+import ssl
+import subprocess
+import sys
+import time
+import xmlrpc.client
+
+from .backend import DirectBackend, FakeBackend
+from .dump import json_default
+from .errors import Talk2MError
+from .protocol import ACCOUNT_SERVER
+from .vpn import ECATCHER_TAP, IS_WINDOWS, is_admin
+
+DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".talk2m.json")
+
+STEP_GLYPH = {"start": "◌", "ok": "✓", "fail": "✗"}
+
+
+def load_credentials(path):
+    """Read {"account","user","password"} from a JSON file.
+
+    Keeps the password out of shell history, argv (visible to other processes
+    via ps or Task Manager) and any terminal transcript. Restrict the file:
+    chmod 600, or on Windows `icacls %USERPROFILE%\\.talk2m.json /inheritance:r
+    /grant:r %USERNAME%:R`.
+    """
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not IS_WINDOWS and (os.stat(path).st_mode & 0o077):
+        print("warning: %s is readable by other users; chmod 600 it" % path, file=sys.stderr)
+    return {key: data.get(key) for key in ("account", "user", "password")}
+
+
+def resolve_credentials(args, stored):
+    return tuple(getattr(args, field) or stored.get(field)
+                 for field in ("account", "user", "password"))
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="Talk2M VPN client (unofficial)")
+    parser.add_argument("--credentials",
+                        default=os.environ.get("TALK2M_CREDENTIALS", DEFAULT_CREDENTIALS),
+                        help='JSON file with {"account","user","password"} (default %s)'
+                             % DEFAULT_CREDENTIALS)
+    parser.add_argument("--account", default=os.environ.get("TALK2M_ACCOUNT"))
+    parser.add_argument("--user", default=os.environ.get("TALK2M_USER"))
+    parser.add_argument("--password", default=os.environ.get("TALK2M_PASSWORD"))
+    parser.add_argument("--sms-code", help="2FA code, if the account enforces two-step login")
+    parser.add_argument("--send-sms", action="store_true",
+                        help="ask Talk2M to text a 2FA code to the primary phone")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--server", default=os.environ.get("TALK2M_SERVER"),
+                        help="account server (default %s)" % ACCOUNT_SERVER)
+    parser.add_argument("--backend", choices=("auto", "direct", "fake"),
+                        default=os.environ.get("TALK2M_BACKEND", "auto"),
+                        help="auto is direct until the service lands (phase 2)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
+    sub.add_parser("status", help="show the current connection").set_defaults(func=cmd_status)
+    dump = sub.add_parser("dump", help="dump everything the API exposes as JSON")
+    dump.add_argument("-o", "--output", help="write to a file instead of stdout")
+    dump.add_argument("--full", action="store_true",
+                      help="add per-device calls (vpn endpoints, applications, tunnel measure)")
+    dump.add_argument("--include-config", action="store_true",
+                      help="with --full, also retrieve each Ewon's configuration (slow)")
+    dump.add_argument("--language", default="en", help="language for firmware descriptions")
+    dump.set_defaults(func=cmd_dump)
+    connect = sub.add_parser("connect", help="open the tunnel to one device")
+    connect.add_argument("device", help="device name or id")
+    connect.set_defaults(func=cmd_connect)
+    return parser
+
+
+def make_backend(name, server):
+    if name == "fake":
+        return FakeBackend()
+    return DirectBackend(server)
+
+
+# -- commands
+
+def cmd_list(backend, _args):
+    print("%-6s %-28s %-16s %-18s %s" % ("id", "name", "vpn ip", "lan", "status"))
+    for row in backend.fleet():
+        lan = "%s/%s" % (row.get("lanIp") or "-", row.get("subnetMask") or "-")
+        print("%-6s %-28s %-16s %-18s %s"
+              % (row["id"], row["name"], row.get("vpnIp") or "-", lan, row["status"]))
+
+
+def cmd_status(backend, _args):
+    status = backend.status()
+    device = status.get("device")
+    if not device:
+        print("idle")
+        return
+    print("connected to %s via %s dev %s" % (device.get("name"), status.get("gateway"),
+                                             status.get("ifname")))
+    for net in status.get("routes") or []:
+        print("  route %s" % net)
+
+
+def cmd_dump(backend, args):
+    out = backend.dump(full=args.full, include_config=args.include_config,
+                       language=args.language)
+    text = json.dumps(out, indent=2, sort_keys=False, default=json_default, ensure_ascii=False)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        print("wrote %s (%.1f KB)" % (args.output, len(text) / 1024.0), file=sys.stderr)
+    else:
+        print(text)
+
+
+def warn_if_adapter_busy():
+    """On Windows there is one TAP adapter and eCatcher's service owns it while connected."""
+    if not IS_WINDOWS:
+        return
+    out = subprocess.run(["tasklist", "/fi", "imagename eq openvpn.exe"],
+                         capture_output=True, text=True).stdout.lower()
+    if "openvpn.exe" in out:
+        print("warning: openvpn.exe is already running (eCatcher connected?). The %s adapter can "
+              "only\n         be held by one process -- disconnect eCatcher first, or expect an "
+              "open_tun failure." % ECATCHER_TAP, file=sys.stderr)
+
+
+def cmd_connect(backend, args):
+    warn_if_adapter_busy()
+
+    def render(event):
+        if event.step == "log":
+            if args.verbose:
+                print("  openvpn| %s" % event.message, file=sys.stderr)
+            return
+        if event.status == "start":
+            return
+        print("%s %s" % (STEP_GLYPH.get(event.status, " "), event.message), file=sys.stderr)
+
+    backend.subscribe(render)
+    backend.connect(args.device)
+    print("\nconnected. Ctrl-C to disconnect.", file=sys.stderr)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        while backend.status().get("state") == "connected":
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\ndisconnecting...", file=sys.stderr)
+    finally:
+        backend.disconnect()
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    stored = load_credentials(args.credentials)
+    account, user, password = resolve_credentials(args, stored)
+    if not (account and user and password):
+        parser.error("no credentials: set TALK2M_ACCOUNT/_USER/_PASSWORD, or write %s\n"
+                     '       {"account": "...", "user": "...", "password": "..."}'
+                     % args.credentials)
+    if args.cmd == "connect" and args.backend != "fake" and not is_admin():
+        parser.error("connect needs %s (TAP device and routes)"
+                     % ("an elevated shell (Run as Administrator)" if IS_WINDOWS else "root"))
+
+    backend = make_backend(args.backend, args.server or ACCOUNT_SERVER)
+    try:
+        result = backend.login(account, user, password,
+                               sms_code=args.sms_code, send_sms=args.send_sms)
+        if result.status == "two_step_required":
+            raise Talk2MError(describe_two_step(result.two_step, args.send_sms))
+        # stderr, so `dump` can be piped as clean JSON
+        print("logged in on account %s" % account, file=sys.stderr)
+        args.func(backend, args)
+    except (Talk2MError, ssl.SSLError, xmlrpc.client.ProtocolError, OSError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        backend.logout()
+    return 0
+
+
+def describe_two_step(two_step, send_sms):
+    detail = []
+    if two_step.get("isWrongTwoStepAuthenticationCode"):
+        detail.append("the code was wrong")
+    if two_step.get("remainingAttemptCount") is not None:
+        detail.append("%s attempts left" % two_step["remainingAttemptCount"])
+    if two_step.get("primaryPhoneNumberTail"):
+        detail.append("phone ending %s" % two_step["primaryPhoneNumberTail"])
+    return ("this account requires two-step authentication%s.\n"
+            "       Re-run with --send-sms to have a code sent, then --sms-code <code>.\n"
+            "       For unattended use, create a Talk2M user without 2FA."
+            % (" (%s)" % ", ".join(detail) if detail else ""))
