@@ -169,5 +169,67 @@ class IdleTests(unittest.TestCase):
         self.assertFalse(service.reap_if_idle())
 
 
+class ConcurrentLoginTests(unittest.TestCase):
+    def test_a_second_login_in_flight_is_refused_rather_than_clobbering_secrets(self):
+        # Both logins passing the ownership guard would leave the first user's
+        # password out of the scrub list while their login was still running.
+        import threading
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowFake(FakeBackend):
+            def login(self, account, user, password, sms_code=None, send_sms=False):
+                started.set()
+                release.wait(5)
+                return super().login(account, user, password,
+                                     sms_code=sms_code, send_sms=send_sms)
+
+        service = daemon.Service(backend_factory=lambda: SlowFake())
+        first = threading.Thread(
+            target=lambda: service.call("login", CREDS, ALICE), daemon=True)
+        first.start()
+        self.assertTrue(started.wait(5), "the first login never started")
+        with self.assertRaises(Talk2MError) as caught:
+            service.call("login", dict(CREDS, password="other"), BOB)
+        self.assertIn("progress", str(caught.exception).lower())
+        release.set()
+        first.join(5)
+        self.assertEqual(service.owner.uid, ALICE.uid)
+
+    def test_a_login_that_fails_does_not_leave_the_flag_stuck(self):
+        class FailingFake(FakeBackend):
+            def login(self, account, user, password, sms_code=None, send_sms=False):
+                raise Talk2MError("Incorrect account, user or password.")
+
+        service = daemon.Service(backend_factory=lambda: FailingFake())
+        with self.assertRaises(Talk2MError):
+            service.call("login", CREDS, ALICE)
+        # A stuck flag would lock everyone out of the daemon until it restarted.
+        with self.assertRaises(Talk2MError) as caught:
+            service.call("login", CREDS, ALICE)
+        self.assertNotIn("progress", str(caught.exception).lower())
+
+
+class ReadAccessTests(unittest.TestCase):
+    def setUp(self):
+        self.service = make_service()
+        self.service.call("login", CREDS, ALICE)
+
+    def test_status_and_hello_stay_open_to_anyone(self):
+        # A non-owner needs to learn that someone else holds the session.
+        self.assertEqual(self.service.call("hello", {}, BOB)["owner"], ALICE.uid)
+        self.assertIn("state", self.service.call("status", {}, BOB))
+
+    def test_account_data_is_owner_only(self):
+        for method, params in (("fleet", {}), ("logs", {}), ("dump", {})):
+            with self.assertRaises(Talk2MError, msg="%s was readable by a non-owner" % method):
+                self.service.call(method, params, BOB)
+
+    def test_the_owner_can_still_read_all_of_it(self):
+        self.assertTrue(self.service.call("fleet", {}, ALICE))
+        self.assertIsInstance(self.service.call("logs", {}, ALICE), list)
+        self.assertIn("meta", self.service.call("dump", {}, ALICE))
+
+
 if __name__ == "__main__":
     unittest.main()
