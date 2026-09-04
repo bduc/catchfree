@@ -9,7 +9,14 @@ of it: the methods it exposes on the socket are Backend's methods, so production
 wraps DirectBackend and tests wrap FakeBackend.
 """
 
+import argparse
+import grp
+import os
 import queue
+import socket
+import socketserver
+import struct
+import sys
 import threading
 import time
 from typing import NamedTuple
@@ -306,3 +313,179 @@ class Service:
             self._owner = None
             self._secrets = []
         return True
+
+
+def peer_credentials(sock):
+    """(pid, uid, gid) of whoever is on the other end.
+
+    SO_PEERCRED is the kernel's answer, not the client's claim, so it cannot be
+    forged. Group membership on the socket is the authorization boundary; this is
+    for telling the owner apart from everyone else, and for saying so in refusals.
+    """
+    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return Peer(*struct.unpack("3i", raw))
+
+
+class Handler(socketserver.StreamRequestHandler):
+    """One connection: requests in on this thread, events out on another."""
+
+    def handle(self):
+        peer = peer_credentials(self.connection)
+        service = self.server.service
+        self._write_lock = threading.Lock()
+        subscriber = None
+        writer = None
+        try:
+            while True:
+                # Bounded read: rpc.decode checks the cap, but only once the line
+                # is already in memory. An unprivileged client sending an endless
+                # line with no newline would make this root process buffer without
+                # limit before that check ever ran.
+                line = self.rfile.readline(rpc.MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > rpc.MAX_LINE:
+                    self._send(rpc.fail(None, "BadFrame", "frame too large",
+                                        "frames are one JSON object per line"))
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    request_id, method, params = rpc.decode_request(line)
+                except rpc.FrameError as exc:
+                    self._send(rpc.fail(None, "BadFrame", str(exc),
+                                        "frames are one JSON object per line"))
+                    continue
+                if method == "subscribe":
+                    if subscriber is None:
+                        subscriber = service.add_subscriber()
+                        writer = threading.Thread(target=self._pump, args=(subscriber,),
+                                                  name="catchfree-events", daemon=True)
+                        writer.start()
+                    self._send(rpc.ok(request_id, {"subscribed": True}))
+                    continue
+                try:
+                    result = service.call(method, params, peer)
+                except Talk2MError as exc:
+                    fault = exc.fault
+                    self._drain(subscriber)
+                    self._send(rpc.fail(request_id,
+                                        fault.name if fault else "Error",
+                                        str(exc),
+                                        fault.hint if fault else ""))
+                except Exception as exc:      # never take the daemon down for one client
+                    self._drain(subscriber)
+                    self._send(rpc.fail(request_id, "InternalError", str(exc), ""))
+                else:
+                    self._drain(subscriber)
+                    self._send(rpc.ok(request_id, result))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            self._closing = True
+            if subscriber is not None:
+                service.remove_subscriber(subscriber)
+
+    def _send(self, frame):
+        with self._write_lock:
+            try:
+                self.wfile.write(rpc.encode(frame).encode("utf-8"))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ValueError):
+                pass
+
+    def _pump(self, subscriber):
+        while not getattr(self, "_closing", False):
+            payload = subscriber.get(timeout=0.2)
+            if payload is not None:
+                self._send(rpc.event(payload))
+
+    def _drain(self, subscriber):
+        """Flush this connection's own already-queued events before its response.
+
+        A handler call can generate events synchronously and much faster than the
+        pump thread gets scheduled to relay them (FakeBackend's zero-delay steps
+        are the extreme case), which would otherwise let a request's response
+        race ahead of the very events it just caused. This only pops what is
+        already sitting in the queue at this instant, on the request thread
+        itself, so there is no race left to lose -- _pump is still what delivers
+        anything that arrives between requests.
+        """
+        if subscriber is None:
+            return
+        while True:
+            payload = subscriber.get()
+            if payload is None:
+                return
+            self._send(rpc.event(payload))
+
+
+class DaemonServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, socket_path, service):
+        self.service = service
+        super().__init__(socket_path, Handler)
+
+
+def serve(socket_path, service, group=None, mode=0o660):
+    """Bind the socket and return the server, not yet serving.
+
+    A stale socket from a crashed daemon would make bind fail, so it is removed
+    first -- systemd's RuntimeDirectory normally does this for us, but not when the
+    daemon is run by hand.
+    """
+    try:
+        os.unlink(socket_path)
+    except FileNotFoundError:
+        pass
+    server = DaemonServer(socket_path, service)
+    if group:
+        try:
+            os.chown(socket_path, -1, grp.getgrnam(group).gr_gid)
+        except (KeyError, PermissionError) as exc:
+            print("warning: could not set group %s on %s: %s" % (group, socket_path, exc),
+                  file=sys.stderr)
+    os.chmod(socket_path, mode)
+    return server
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="catchfreed",
+                                     description="catchfree privileged service")
+    parser.add_argument("--socket", default=os.environ.get("CATCHFREE_SOCKET", DEFAULT_SOCKET))
+    parser.add_argument("--group", default=os.environ.get("CATCHFREE_GROUP", "catchfree"),
+                        help="group allowed to use the socket")
+    parser.add_argument("--server", default=os.environ.get("CATCHFREE_SERVER"),
+                        help="Talk2M account server override")
+    parser.add_argument("--idle-timeout", type=int, default=IDLE_TIMEOUT)
+    args = parser.parse_args(argv)
+
+    service = Service(backend_factory=lambda: DirectBackend(args.server),
+                      idle_timeout=args.idle_timeout)
+    server = serve(args.socket, service, group=args.group)
+    reaper = threading.Thread(target=_reap_forever, args=(service,), daemon=True)
+    reaper.start()
+    print("catchfreed listening on %s" % args.socket, file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
+
+
+def _reap_forever(service, interval=60):
+    while True:
+        time.sleep(interval)
+        try:
+            service.reap_if_idle()
+        except Exception as exc:
+            print("warning: idle reaper: %s" % exc, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
