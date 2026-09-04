@@ -680,9 +680,10 @@ class Service:
     already correctly locked internally and its status() is lock-free, and holding a
     lock here across a 60-second connect would block every status poll.
 
-    Access policy: `hello` and `status` answer anyone in the group; every method that
-    returns account data (`fleet`, `logs`, `dump`) or touches the session
-    (`connect`, `disconnect`, `logout`) requires being the owner.
+    Access policy: `hello` answers anyone in the group and reveals the owner; `status`
+    answers anyone but is redacted for non-owners; every method that returns account
+    data (`fleet`, `logs`, `dump`) or touches the session (`connect`, `disconnect`,
+    `logout`) requires being the owner.
     """
 
     def __init__(self, backend_factory=None, idle_timeout=IDLE_TIMEOUT, clock=time.time):
@@ -751,6 +752,14 @@ class Service:
                             ""))
         return self._backend
 
+    def _forget(self, password):
+        """Drop one password from the scrub list, if it is still there.
+
+        Caller must hold self._lock.
+        """
+        if password in self._secrets:
+            self._secrets.remove(password)
+
     # -- methods
 
     def do_hello(self, params, peer):
@@ -781,31 +790,38 @@ class Service:
                                 "someone else is logging in right now; try again in "
                                 "a moment", ""))
             self._authenticating = True
-            if self._backend is None:
-                self._backend = self._new_backend()
-                self._backend.subscribe(self._on_event)
-            backend = self._backend
             self._secrets.append(password)
         try:
-            result = backend.login(account, user, password,
-                                   sms_code=params.get("smsCode"),
-                                   send_sms=bool(params.get("sendSms")))
-        except Exception:
             with self._lock:
-                if password in self._secrets:
-                    self._secrets.remove(password)
-            raise
+                if self._backend is None:
+                    self._backend = self._new_backend()
+                    self._backend.subscribe(self._on_event)
+                backend = self._backend
+            try:
+                result = backend.login(account, user, password,
+                                       sms_code=params.get("smsCode"),
+                                       send_sms=bool(params.get("sendSms")))
+            except Exception:
+                with self._lock:
+                    self._forget(password)
+                raise
+            with self._lock:
+                if result.status == "ok":
+                    self._owner = peer
+                    self._secrets = [password]
+                elif result.status != "two_step_required":
+                    # Not reachable today -- LoginResult only ever returns "ok"
+                    # or "two_step_required" -- kept so a future failure status
+                    # can't strand a password in the scrub list forever.
+                    self._forget(password)
+                # "two_step_required" is neither success nor failure: nobody
+                # owns the session yet, and the password stays in _secrets
+                # because the client will resend this same password with an
+                # smsCode on retry. Forgetting it here would leave that retry's
+                # window unscrubbed for no reason.
         finally:
             with self._lock:
                 self._authenticating = False
-        if result.status == "ok":
-            with self._lock:
-                self._owner = peer
-                self._secrets = [password]
-        else:
-            with self._lock:
-                if password in self._secrets:
-                    self._secrets.remove(password)
         return {"status": result.status, "fleet": result.fleet,
                 "twoStep": result.two_step, "userId": result.user_id}
 
@@ -825,8 +841,14 @@ class Service:
 
     def do_status(self, params, peer):
         with self._lock:
-            backend = self._backend
-        return backend.status() if backend else idle_status()
+            backend, owner = self._backend, self._owner
+        status = backend.status() if backend else idle_status()
+        if owner is not None and peer.uid != owner.uid:
+            # A non-owner learns that a tunnel exists, not which customer site it
+            # reaches; hello() tells them whose it is. Same nine keys either way --
+            # every backend reports one status shape and front-ends rely on it.
+            return dict(idle_status(), state=status["state"])
+        return status
 
     def do_logs(self, params, peer):
         backend = self._require_owner(peer)
