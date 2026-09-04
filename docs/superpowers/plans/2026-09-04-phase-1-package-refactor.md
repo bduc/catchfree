@@ -2143,7 +2143,11 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
   sms_code=None, send_sms=False) -> LoginResult`, `fleet() -> list`, `connect(device_id) -> dict`,
   `disconnect() -> None`, `status() -> dict`, `logs(limit=200) -> list`, `subscribe(callback) ->
   None`, `dump(**kwargs) -> dict`, `logout() -> None`; `DirectBackend(server=None,
-  session_factory=None, api_factory=None)`.
+  api_factory=None, session_factory=None)`.
+
+Note the argument orders differ by design and must not be transposed: `Backend.login` takes
+`(account, user, password)`, `Talk2M.login` takes `(user, password, account)`. `FakeApi` records
+what it was passed so a transposition fails a test rather than only failing against production.
 
 `fleet()` returns a list of dicts shaped `{"id", "name", "sn", "description", "lanIp",
 "subnetMask", "vpnIp", "status"}` where `status` is one of `disabled`, `offline`, `online`, `waking`,
