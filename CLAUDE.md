@@ -62,6 +62,7 @@ Verified the hard way; do not re-derive:
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
 | `README.md` | user-facing docs |
 | `docs/superpowers/specs/` | design docs, including the GUI + privileged service design |
+| `docs/superpowers/plans/` | implementation plans, including phase 1 package refactor |
 | `src/xmlrpc-client/` | decompiled Talk2M SDK — the interfaces under `xmlrpc/*/` *are* the API docs |
 | `src/ecatcher/` | decompiled eCatcher app; `Model.login`, `ConnectionController`, `OpenVpnManager`, `gui/workers/StartConnectionWorker` hold the real flow |
 
@@ -70,7 +71,7 @@ from a Windows eCatcher install.
 
 ## Conventions
 
-- Python 3.9+, **standard library only**. No dependencies — the point is to drop one file on a box.
+- Python 3.9+. Everything shipped today is standard library only; the dependency boundary is the next bullet.
 - One package, not one file. `talk2m/` holds the client; `talk2m_connect.py` is a shim kept for
   existing scripts. The privileged process stays standard-library only and ships as readable
   source — no third-party code runs as root. Third-party dependencies are allowed only in the
