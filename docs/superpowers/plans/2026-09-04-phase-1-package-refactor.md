@@ -2155,6 +2155,7 @@ both backends agree on it.
 `tests/test_direct_backend.py`:
 
 ```python
+import copy
 import unittest
 
 from talk2m.backend import DirectBackend, LoginResult
@@ -2178,7 +2179,11 @@ STARTUP = {
 
 class FakeApi:
     def __init__(self, response=None):
-        self.response = response if response is not None else STARTUP
+        # Deep copy: STARTUP is module-level, and test_sorted_by_name_case_insensitively
+        # appends to startup["deviceInfos"]. Sharing it by reference lets that mutation
+        # leak into LoginTests, which unittest runs afterwards (classes run alphabetically),
+        # where it fails an unrelated assertion about the fleet's length.
+        self.response = copy.deepcopy(response if response is not None else STARTUP)
         self.startup = None
         self.token = None
         self.user_id = None
