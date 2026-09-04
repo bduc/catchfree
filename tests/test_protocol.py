@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 import xmlrpc.client
 
@@ -158,6 +160,28 @@ class LogoutTests(unittest.TestCase):
         api, calls, _urls = make_api()
         api.logout()
         self.assertEqual(calls, [])
+
+    def test_expected_fault_is_swallowed_silently(self):
+        fault = xmlrpc.client.Fault(1051, "biz.ewon.talk2m.exception.SessionExpired: expired")
+        api, _calls, _urls = make_api({"Session.stop": fault})
+        api.token = "tok-1"
+        stderr_capture = io.StringIO()
+        with contextlib.redirect_stderr(stderr_capture):
+            api.logout()
+        self.assertIsNone(api.token)
+        self.assertEqual(stderr_capture.getvalue(), "")
+
+    def test_unexpected_fault_warns_but_does_not_raise(self):
+        fault = xmlrpc.client.Fault(1004, "biz.ewon.talk2m.exception.InvalidClientInterfaceVersion: nope")
+        api, _calls, _urls = make_api({"Session.stop": fault})
+        api.token = "tok-1"
+        stderr_capture = io.StringIO()
+        with contextlib.redirect_stderr(stderr_capture):
+            api.logout()
+        self.assertIsNone(api.token)
+        stderr = stderr_capture.getvalue()
+        self.assertIn("warning", stderr)
+        self.assertIn("logout failed", stderr)
 
 
 if __name__ == "__main__":

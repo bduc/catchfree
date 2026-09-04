@@ -1,5 +1,6 @@
 import os
 import ssl
+import sys
 import xmlrpc.client
 
 from .errors import Talk2MError, describe_fault
@@ -31,6 +32,9 @@ REMOTE_CLASSES = {
 PROTO_UDP, PROTO_TCP, PROTO_NAP = 0, 1, 2
 PROTO_NAMES = {PROTO_UDP: "udp", PROTO_TCP: "tcp", PROTO_NAP: "nap(stunnel)"}
 STATUS_ONLINE = 3
+
+# Session.stop faults on a token that is already gone; that is not worth reporting.
+EXPECTED_LOGOUT_FAULTS = ("InvalidToken", "SessionExpired")
 
 
 # --------------------------------------------------------------------------- API
@@ -142,11 +146,13 @@ class Talk2M:
         if self.token:
             try:
                 self._call(self._session().stop, self.token)
-            except Talk2MError:
-                # Best-effort: our token is likely already gone server-side
-                # (expired, or Session.stop faults on a stale one -- see
-                # CLAUDE.md), so there is nothing left to clean up remotely.
-                pass
+            except Talk2MError as exc:
+                # A dead token is the expected case -- Session.stop faults on a
+                # stale one, and logout runs from a finally: where raising would
+                # turn a command that already succeeded into a traceback.
+                # Anything else means Talk2M refused for a reason worth seeing.
+                if not (exc.fault and exc.fault.name in EXPECTED_LOGOUT_FAULTS):
+                    print("warning: logout failed: %s" % exc, file=sys.stderr)
             finally:
                 self.token = None
 
