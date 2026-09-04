@@ -6,14 +6,13 @@ reader thread demultiplexes: frames with an id belong to a waiting caller, frame
 with an event belong to the subscribers.
 """
 
-import collections
 import itertools
 import socket
 import sys
 import threading
 
 from . import rpc
-from .backend import LOG_LIMIT, Backend, LoginResult
+from .backend import Backend, LoginResult
 from .daemon import DEFAULT_SOCKET
 from .errors import Fault, Talk2MError
 from .session import Event
@@ -62,9 +61,9 @@ class ServiceBackend(Backend):
         self._ids = itertools.count(1)
         self._pending = {}
         self._subscribers = []
-        self._events = collections.deque(maxlen=LOG_LIMIT)
         self._arrived = threading.Semaphore(0)
-        self._closed = False
+        self._resubscribe = False
+        self._reader_error = None
 
     # -- connection
 
@@ -93,13 +92,50 @@ class ServiceBackend(Backend):
         self._sock = sock
         self._rfile = sock.makefile("r", encoding="utf-8", newline="\n")
         self._wfile = sock.makefile("w", encoding="utf-8", newline="\n")
+        self._reader_error = None
+        # A reconnection has no subscription on the daemon even though this
+        # object still holds the callbacks, so the next _call must re-attach
+        # the stream -- otherwise a front-end that subscribed keeps its
+        # callbacks and silently stops receiving anything.
+        if self._subscribers:
+            self._resubscribe = True
         threading.Thread(target=self._read_forever, name="catchfree-rpc", daemon=True).start()
+
+    def _drop_connection(self):
+        """Tear down a dead connection so the next _ensure() rebuilds one.
+
+        Shutdown before close: the reader thread is almost always blocked in a
+        read on _rfile, and closing that buffered object out from under it
+        would block this call until the read unblocks on its own -- which
+        without traffic is never. Shutdown operates on the socket itself, so
+        it reliably makes that blocked read return end-of-file instead. Every
+        step here tolerates the connection already being half (or fully) dead.
+        """
+        try:
+            self._sock and self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        for handle in (self._rfile, self._wfile):
+            try:
+                handle and handle.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            self._sock and self._sock.close()
+        except OSError:
+            pass
+        self._sock = None
+        self._rfile = None
+        self._wfile = None
 
     def _read_forever(self):
         try:
             while True:
                 line = self._rfile.readline(rpc.MAX_LINE + 1)
                 if not line:
+                    break
+                if len(line) > rpc.MAX_LINE:
+                    self._reader_error = "the service sent a frame larger than the protocol allows"
                     break
                 try:
                     frame = rpc.decode(line)
@@ -120,26 +156,40 @@ class ServiceBackend(Backend):
     def _dispatch_event(self, payload):
         event = Event(payload.get("step", ""), payload.get("status", ""),
                       payload.get("message", ""), payload.get("detail", ""))
-        self._events.append(event)
-        self._arrived.release()
         for callback in list(self._subscribers):
             try:
                 callback(event)
             except Exception:
                 pass          # a front-end that raises must not kill the reader
+        self._arrived.release()
 
     def _call(self, method, params=None):
         self._ensure()
+        if self._resubscribe and method != "subscribe":
+            self._resubscribe = False
+            try:
+                self._call("subscribe")
+            except Talk2MError as exc:
+                # Not the owner yet is routine; connect() subscribes again.
+                if not (exc.fault and exc.fault.name == "NotLoggedIn"):
+                    raise
         request_id = next(self._ids)
         slot = _Slot()
         self._pending[request_id] = slot
-        with self._write_lock:
-            self._wfile.write(rpc.encode(rpc.request(request_id, method, params)))
-            self._wfile.flush()
+        try:
+            with self._write_lock:
+                self._wfile.write(rpc.encode(rpc.request(request_id, method, params)))
+                self._wfile.flush()
+        except (OSError, ValueError) as exc:
+            self._pending.pop(request_id, None)
+            self._drop_connection()
+            raise _service_error("lost the connection to the catchfree service: %s" % exc,
+                                 "it may have restarted -- try again") from None
         frame = slot.wait(self._timeout)
         if frame is None:
             self._pending.pop(request_id, None)
-            raise _service_error("the catchfree service did not answer",
+            message = self._reader_error or "the catchfree service did not answer"
+            raise _service_error(message,
                                  "check `systemctl status catchfreed` and its journal")
         if not frame.get("ok"):
             error = frame.get("error") or {}
@@ -149,27 +199,11 @@ class ServiceBackend(Backend):
         return frame.get("result")
 
     def close(self):
-        self._closed = True
-        # Shut the socket down before closing the file wrappers. The reader
-        # thread is almost always blocked in a blocking read on _rfile; closing
-        # that buffered object out from under it would block this call until
-        # the read unblocks on its own, which without traffic is never. Shutdown
-        # operates on the socket itself, so it reliably makes that blocked read
-        # return end-of-file instead.
-        try:
-            self._sock and self._sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        for handle in (self._rfile, self._wfile):
-            try:
-                handle and handle.close()
-            except OSError:
-                pass
-        try:
-            self._sock and self._sock.close()
-        except OSError:
-            pass
-        self._sock = None
+        # _drop_connection is the teardown; the lock is what close() adds to it,
+        # so a concurrent in-flight _call cannot have _wfile pulled out from
+        # under its write and turn that into a raw "I/O operation on closed file".
+        with self._write_lock:
+            self._drop_connection()
 
     def wait_for_events(self, count, timeout=5.0):
         """Block until count events have arrived, or timeout. For tests and the CLI."""

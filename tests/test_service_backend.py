@@ -1,5 +1,6 @@
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import unittest
@@ -112,6 +113,89 @@ class AvailabilityTests(ServiceBackendTestCase):
 
     def test_not_available_when_the_socket_is_absent(self):
         self.assertFalse(service_available(os.path.join(self.dir, "nope")))
+
+
+class ReconnectionTests(ServiceBackendTestCase):
+    def _sever(self):
+        """Simulate the daemon dying out from under an established connection.
+
+        self.server.shutdown() + self.server.server_close() alone do *not* do
+        this: DaemonServer sets daemon_threads = True, and
+        ThreadingMixIn.server_close() only joins (and never otherwise touches)
+        threads whose `daemon` flag is False -- confirmed against the stdlib
+        source and empirically. So an already-accepted connection's handler
+        thread keeps right on serving requests after the server object is
+        "closed". Shutting down the socket the client is actually holding is
+        what reproduces "the daemon is gone" the way ServiceBackend would
+        really observe it: the next write raises a raw BrokenPipeError, same
+        as review found against a real daemon killed with SIGKILL.
+        """
+        self.server.shutdown()
+        self.server.server_close()
+        self.backend._sock.shutdown(socket.SHUT_RDWR)
+
+    def test_a_restarted_daemon_gives_a_talk2m_error_not_a_socket_error(self):
+        # The whole seam depends on failures arriving as Talk2MError with a hint.
+        self.backend.login("Acme", "bob", "hunter2")
+        self._sever()
+        with self.assertRaises(Talk2MError) as caught:
+            self.backend.status()
+        self.assertTrue(caught.exception.fault, "the failure should carry a hint")
+
+    def test_it_reconnects_to_a_daemon_that_came_back(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self._sever()
+        try:
+            self.backend.status()
+        except Talk2MError:
+            pass
+        # A fresh daemon on the same socket path, as a restart would be.
+        self.service = daemon.Service(backend_factory=lambda: FakeBackend())
+        self.server = daemon.serve(self.path, self.service)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.assertEqual(self.backend.status()["state"], "idle")
+
+    def test_a_failed_write_does_not_leak_a_pending_slot(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self._sever()
+        for _ in range(3):
+            try:
+                self.backend.status()
+            except Talk2MError:
+                pass
+        self.assertEqual(self.backend._pending, {},
+                         "a failed call left its slot behind")
+
+    def test_a_reconnection_re_attaches_the_event_stream(self):
+        from catchfree.session import STEPS
+        seen = []
+        self.backend.subscribe(seen.append)
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect("MACHINE-042")
+        # Each step emits both a "start" and an "ok"/"fail" event, so a
+        # successful connect is len(STEPS) * 2 events, matching
+        # EventTests.test_subscribers_receive_the_five_steps. Draining all of
+        # them (not just len(STEPS)) matters here: wait_for_events counts
+        # semaphore releases, and leftover releases from this first batch
+        # would let the second wait below return before any new event from
+        # the reconnected stream has actually arrived.
+        self.backend.wait_for_events(len(STEPS) * 2, timeout=5)
+        self.assertTrue(seen, "no events before the reconnection")
+        before = len(seen)
+        self.backend._drop_connection()
+        self.backend.login("Acme", "bob", "hunter2")
+        # _drop_connection only tears down the client's socket -- the daemon
+        # (and the FakeBackend behind it) is not actually restarted here, so
+        # it still thinks MACHINE-042 is connected from above. A real daemon
+        # restart would reset that state for free; here disconnect() stands
+        # in for it so the second connect() below is exercising the
+        # reconnect-and-resubscribe path, not tripping over stale state.
+        self.backend.disconnect()
+        self.backend.connect("MACHINE-042")
+        self.backend.wait_for_events(len(STEPS) * 2, timeout=5)
+        self.assertGreater(len(seen), before,
+                           "the stream went silent after reconnecting")
 
 
 class TunnelSurvivalTests(ServiceBackendTestCase):
