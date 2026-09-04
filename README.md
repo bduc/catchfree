@@ -59,6 +59,11 @@ running the whole client as root, install the service and let it hold the tunnel
 ```bash
 sudo groupadd -f catchfree
 sudo usermod -aG catchfree "$USER"        # log out and back in for this to take effect
+# There is no pip install: the unit runs `python3 -m catchfree.daemon` with an
+# explicit WorkingDirectory and PYTHONPATH, so the package has to actually be
+# at that path first.
+sudo install -d /usr/lib/catchfree
+sudo cp -r catchfree /usr/lib/catchfree/
 sudo install -m644 packaging/catchfreed.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now catchfreed

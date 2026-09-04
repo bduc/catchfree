@@ -1,11 +1,15 @@
 [Unit]
 Description=catchfree Talk2M VPN service
-Documentation=https://github.com/your-org/catchfree
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=notify
+# The package is plain source, deliberately not pip-installable, so the unit has
+# to be told where it lives. Phase 4's package will install it here; until then
+# the README says to copy it.
+WorkingDirectory=/usr/lib/catchfree
+Environment=PYTHONPATH=/usr/lib/catchfree
 ExecStart=/usr/bin/python3 -m catchfree.daemon --socket /run/catchfree/sock --group catchfree
 # Group= makes the RuntimeDirectory group-owned so members can traverse it; the
 # process still runs as uid 0 because creating a tap device and writing routes
@@ -15,6 +19,14 @@ RuntimeDirectory=catchfree
 RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=5
+# KillMode=mixed sends SIGTERM only to the main process, not to the openvpn and
+# ip children too -- the daemon's own SIGTERM handler tears those down itself
+# (disconnectDevice, closeUserTunnel, then stop openvpn) so Talk2M's account
+# state agrees with the tunnel actually being gone. TimeoutStopSec gives that
+# sequence, which is two Talk2M API calls plus an openvpn exit, room to finish
+# before systemd escalates to SIGKILL.
+KillMode=mixed
+TimeoutStopSec=45
 
 # The tunnel is the point, so the network capabilities stay. Everything else goes.
 NoNewPrivileges=yes

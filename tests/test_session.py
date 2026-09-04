@@ -1,5 +1,6 @@
 import io
 import ipaddress
+import os
 import threading
 import time
 import unittest
@@ -389,6 +390,40 @@ class StatusTests(SessionTestCase):
         session, _events, _tunnels, _routes = self.make_session(api)
         session.connect(1)
         self.assertEqual(session.status()["routes"], ["192.168.77.0/24"])
+
+
+class DefaultWorkdirTests(unittest.TestCase):
+    def test_it_prefers_the_daemon_runtime_directory(self):
+        # systemd creates and removes /run/catchfree, so a crash cannot leave the
+        # private key behind -- and under ProtectSystem=strict it is the only
+        # writable place the daemon has.
+        import shutil as shutil_
+        import tempfile as tempfile_
+        from catchfree import session as session_mod
+        runtime = tempfile_.mkdtemp(prefix="catchfree-runtime-")
+        self.addCleanup(shutil_.rmtree, runtime, True)
+        original = session_mod.RUNTIME_DIR
+        session_mod.RUNTIME_DIR = runtime
+        try:
+            workdir = session_mod._default_workdir()
+        finally:
+            session_mod.RUNTIME_DIR = original
+        self.addCleanup(shutil_.rmtree, workdir, True)
+        self.assertTrue(workdir.startswith(runtime), "%s is not under %s" % (workdir, runtime))
+        self.assertEqual(os.stat(workdir).st_mode & 0o777, 0o700)
+
+    def test_it_falls_back_when_there_is_no_runtime_directory(self):
+        import shutil as shutil_
+        from catchfree import session as session_mod
+        original = session_mod.RUNTIME_DIR
+        session_mod.RUNTIME_DIR = "/nonexistent/catchfree"
+        try:
+            workdir = session_mod._default_workdir()
+        finally:
+            session_mod.RUNTIME_DIR = original
+        self.addCleanup(shutil_.rmtree, workdir, True)
+        self.assertTrue(os.path.isdir(workdir))
+        self.assertEqual(os.stat(workdir).st_mode & 0o777, 0o700)
 
 
 if __name__ == "__main__":

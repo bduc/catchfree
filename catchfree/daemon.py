@@ -13,6 +13,7 @@ import argparse
 import grp
 import os
 import queue
+import signal
 import socket
 import socketserver
 import struct
@@ -315,6 +316,32 @@ class Service:
             self._subscribers = []
         return {"state": State.IDLE}
 
+    # -- shutdown
+
+    def shutdown(self):
+        """Log the session out, if a backend has ever been created, then forget it.
+
+        Called both from the SIGTERM handler and from main()'s `finally`, so it
+        has to be safe to run twice, and it must never raise -- an exception
+        here must not stop the process from exiting, which is the one thing
+        that matters more than a clean Talk2M logout at this point. Like every
+        other entry point, the lock is not held across the backend call:
+        backend.logout() disconnects the device and closes the user tunnel,
+        which can take a while.
+        """
+        with self._lock:
+            backend, self._backend = self._backend, None
+        if backend is None:
+            return
+        try:
+            backend.logout()
+        except Exception as exc:
+            print("warning: shutdown: logout failed: %s" % exc, file=sys.stderr)
+        with self._lock:
+            self._owner = None
+            self._secrets = []
+            self._subscribers = []
+
     # -- idle reaper
 
     def reap_if_idle(self):
@@ -368,9 +395,12 @@ def sd_notify(message):
         sock.connect(address)
         sock.sendall(message.encode("utf-8"))
         sock.close()
-        return True
     except OSError:
         return False
+    # systemd's own guidance: unset it once used, so it is not inherited by
+    # every openvpn and ip child process this daemon goes on to spawn.
+    os.environ.pop("NOTIFY_SOCKET", None)
+    return True
 
 
 def peer_credentials(sock):
@@ -541,12 +571,29 @@ def main(argv=None):
     sd_notify("READY=1")
     reaper = threading.Thread(target=_reap_forever, args=(service,), daemon=True)
     reaper.start()
+
+    def _handle_sigterm(signum, frame):
+        # Python's default disposition for SIGTERM is to die immediately, which
+        # would skip the `finally` below entirely -- no route cleanup, no
+        # disconnectDevice, no closeUserTunnel, and Talk2M going on believing
+        # the device is still connected. Tear the session down here instead.
+        #
+        # server.shutdown() must run on a thread other than the one blocked in
+        # serve_forever() or it deadlocks (this handler runs on that thread,
+        # interrupting it), so hand it to a throwaway thread rather than
+        # calling it directly.
+        service.shutdown()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     print("catchfreed listening on %s" % args.socket, file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        service.shutdown()
         server.shutdown()
         server.server_close()
     return 0

@@ -36,8 +36,25 @@ class Event(NamedTuple):
     detail: str = ""
 
 
+RUNTIME_DIR = "/run/catchfree"
+
+
 def _default_workdir():
-    workdir = tempfile.mkdtemp(prefix="catchfree-", dir="/run" if os.path.isdir("/run") else None)
+    """Where the session's certificates and ovpn config live.
+
+    Prefer the daemon's RuntimeDirectory: systemd creates and removes it, so a
+    crash cannot leave the private key behind. Under `sudo catchfree connect`
+    there is no daemon and no such directory, so fall back to /run, and to the
+    system temp dir on a host without it.
+    """
+    for base in (RUNTIME_DIR, "/run"):
+        if os.path.isdir(base) and os.access(base, os.W_OK):
+            return _make_workdir(base)
+    return _make_workdir(None)
+
+
+def _make_workdir(base):
+    workdir = tempfile.mkdtemp(prefix="catchfree-", dir=base)
     os.chmod(workdir, 0o700)
     return workdir
 

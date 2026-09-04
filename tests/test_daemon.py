@@ -92,6 +92,22 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(entries)
         self.assertEqual(sorted(entries[0]), ["detail", "message", "status", "step"])
 
+    def test_shutdown_logs_the_session_out(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        service.shutdown()
+        self.assertIsNone(service.owner)
+        self.assertEqual(service.call("status", {}, ALICE)["state"], "idle")
+
+    def test_shutdown_is_safe_to_call_twice_and_when_idle(self):
+        service = make_service()
+        service.shutdown()
+        service.call("login", CREDS, ALICE)
+        service.shutdown()
+        service.shutdown()
+        self.assertIsNone(service.owner)
+
 
 class SubscriberTests(unittest.TestCase):
     def test_a_full_queue_drops_the_oldest_rather_than_blocking(self):
