@@ -2831,9 +2831,12 @@ and break in the field, which is the one thing this fake exists to prevent:
 2. **The connecting state is observable.** The real session publishes `CONNECTING` before running the
    sequence; the fake jumped straight from idle to connected, so a spinner or a disabled button could
    never be exercised against it — despite `delay=` existing to simulate exactly that window.
-3. **A second connect is refused.** `ConnectSession` raises `already connected to <name>`; the fake
-   silently reassigned, so a double-connect bug in front-end code would surface only against
-   production.
+3. **A second connect is refused, on state.** `ConnectSession` raises `already connected to <name>`
+   whenever its state is not `IDLE`; the fake silently reassigned. The first attempt at this guard
+   tested `self._connected is not None`, which only becomes true *after* a connect finishes — blind
+   during exactly the `CONNECTING` window a double-click lands in. Guarding on state instead covers
+   connecting, connected and disconnecting alike. Without it a reentrant connect does not merely
+   interleave: it recurses until the stack runs out, which is what the test demonstrates.
 
 The key-parity test derives its expectation from `ConnectSession(api=None).status()` rather than
 hardcoding the nine names, so a future change to the real session's shape fails the fake immediately
