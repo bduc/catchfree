@@ -1,7 +1,11 @@
+import os
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 
 from talk2m.errors import Talk2MError
-from talk2m.vpn import build_ovpn_config, pick_endpoint
+from talk2m.vpn import IS_WINDOWS, build_ovpn_config, pick_endpoint, write_session_files
 
 UDP = {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 1194, "protocol": 0}
 TCP = {"hostname": "client.vpn12.talk2m.com", "ip": "1.2.3.4", "port": 443, "protocol": 1}
@@ -80,6 +84,52 @@ class PickEndpointTests(unittest.TestCase):
     def test_explicit_preference_is_honoured(self):
         chosen = pick_endpoint({"name": "vpn12", "EndPoints": [TCP, UDP]}, prefer=(1, 0))
         self.assertEqual(chosen["protocol"], 1)
+
+
+class WriteSessionFilesTests(unittest.TestCase):
+    CERT = {
+        "ca": "CA-PEM",
+        "cert": "CERT-PEM",
+        "pvk": "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----",
+    }
+
+    def setUp(self):
+        self.workdir = tempfile.mkdtemp(prefix="talk2m-test-")
+        self.addCleanup(shutil.rmtree, self.workdir, True)
+
+    def _write(self, cert=None):
+        # The real helper shells out to `openvpn --version`; the version probe is
+        # not what these tests are about.
+        with mock.patch("talk2m.vpn.openvpn_supports_allow_compression", return_value=False):
+            return write_session_files(self.workdir, cert or self.CERT, UDP, "/usr/sbin/openvpn")
+
+    def test_writes_the_three_pem_files(self):
+        self._write()
+        for name, expected in (("ca.crt", "CA-PEM"), ("client.crt", "CERT-PEM")):
+            with open(os.path.join(self.workdir, name)) as fh:
+                self.assertEqual(fh.read(), expected + "\n")
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX file modes")
+    def test_key_material_is_not_readable_by_other_users(self):
+        self._write()
+        for name in ("ca.crt", "client.crt", "client.key"):
+            mode = os.stat(os.path.join(self.workdir, name)).st_mode & 0o777
+            self.assertEqual(mode, 0o600, "%s is mode %o" % (name, mode))
+
+    def test_a_pem_that_already_ends_in_a_newline_is_not_double_terminated(self):
+        self._write(dict(self.CERT, ca="CA-PEM\n"))
+        with open(os.path.join(self.workdir, "ca.crt")) as fh:
+            self.assertEqual(fh.read(), "CA-PEM\n")
+
+    def test_returns_a_config_path_and_never_inlines_the_key(self):
+        path = self._write()
+        self.assertEqual(path, os.path.join(self.workdir, "talk2m.ovpn"))
+        with open(path) as fh:
+            config = fh.read()
+        # The config must reference the key by relative filename, never embed it.
+        self.assertIn("key client.key", config)
+        self.assertNotIn("PRIVATE KEY", config)
+        self.assertIn("dev tap", config)
 
 
 if __name__ == "__main__":
