@@ -21,6 +21,8 @@ pytest, so the suite runs on any box with no install, matching how the tool itse
   annotations` where annotations help, or `typing.Optional`/`typing.List`.
 - **Standard library only.** Every module in this phase. No third-party imports, including in tests.
 - **No live API calls in tests.** Fakes only. The live canary is run by a human at Task 9.
+- **`tests/` is a package.** `tests/__init__.py` must exist and stay committed, or
+  `python3 -m unittest discover -s tests -t .` cannot import the directory on a clean checkout.
 - **Never print, log or return `userCertificate.pvk`, `cert`, `ca`, or a password.** `dump` redacts;
   events and logs must too. There is a test for this in Task 6.
 - **`dev tap` and `comp-lzo` stay in the ovpn config.** Both are load-bearing traps documented in
@@ -59,6 +61,8 @@ Not in this phase (they are phase 2+): `talk2m/daemon.py`, the socket protocol, 
 **Files:**
 - Create: `talk2m/__init__.py`
 - Create: `talk2m/errors.py`
+- Create: `tests/__init__.py` (empty — Python 3.11+ dropped namespace-package discovery, so
+  `unittest discover -s tests -t .` fails to import `tests/` without it)
 - Test: `tests/test_errors.py`
 
 **Interfaces:**
