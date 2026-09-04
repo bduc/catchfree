@@ -679,6 +679,10 @@ class Service:
     and nothing else. It is deliberately not held across connect: ConnectSession is
     already correctly locked internally and its status() is lock-free, and holding a
     lock here across a 60-second connect would block every status poll.
+
+    Access policy: `hello` and `status` answer anyone in the group; every method that
+    returns account data (`fleet`, `logs`, `dump`) or touches the session
+    (`connect`, `disconnect`, `logout`) requires being the owner.
     """
 
     def __init__(self, backend_factory=None, idle_timeout=IDLE_TIMEOUT, clock=time.time):
@@ -687,6 +691,7 @@ class Service:
         self._lock = threading.RLock()
         self._owner = None
         self._secrets = []
+        self._authenticating = False
         self._subscribers = []
         self._idle_timeout = idle_timeout
         self._clock = clock
@@ -746,12 +751,6 @@ class Service:
                             ""))
         return self._backend
 
-    def _require_backend(self):
-        with self._lock:
-            if self._backend is None:
-                raise Talk2MError("not logged in")
-            return self._backend
-
     # -- methods
 
     def do_hello(self, params, peer):
@@ -774,22 +773,44 @@ class Service:
         with self._lock:
             if self._owner is not None and self._owner.uid != peer.uid:
                 self._require_owner(peer)
+            if self._authenticating:
+                raise Talk2MError(
+                    "another login is already in progress",
+                    fault=Fault(None, "LoginInProgress",
+                                "another login is already in progress",
+                                "someone else is logging in right now; try again in "
+                                "a moment", ""))
+            self._authenticating = True
             if self._backend is None:
                 self._backend = self._new_backend()
                 self._backend.subscribe(self._on_event)
             backend = self._backend
-            self._secrets = [password]
-        result = backend.login(account, user, password,
-                               sms_code=params.get("smsCode"),
-                               send_sms=bool(params.get("sendSms")))
+            self._secrets.append(password)
+        try:
+            result = backend.login(account, user, password,
+                                   sms_code=params.get("smsCode"),
+                                   send_sms=bool(params.get("sendSms")))
+        except Exception:
+            with self._lock:
+                if password in self._secrets:
+                    self._secrets.remove(password)
+            raise
+        finally:
+            with self._lock:
+                self._authenticating = False
         if result.status == "ok":
             with self._lock:
                 self._owner = peer
+                self._secrets = [password]
+        else:
+            with self._lock:
+                if password in self._secrets:
+                    self._secrets.remove(password)
         return {"status": result.status, "fleet": result.fleet,
                 "twoStep": result.two_step, "userId": result.user_id}
 
     def do_fleet(self, params, peer):
-        return self._require_backend().fleet()
+        return self._require_owner(peer).fleet()
 
     def do_connect(self, params, peer):
         backend = self._require_owner(peer)
@@ -808,14 +829,14 @@ class Service:
         return backend.status() if backend else idle_status()
 
     def do_logs(self, params, peer):
-        backend = self._require_backend()
+        backend = self._require_owner(peer)
         limit = int(params.get("limit", 200))
         with self._lock:
             secrets = list(self._secrets)
         return [rpc.scrub(_event_frame(e), secrets) for e in backend.logs(limit)]
 
     def do_dump(self, params, peer):
-        backend = self._require_backend()
+        backend = self._require_owner(peer)
         return backend.dump(full=bool(params.get("full")),
                             include_config=bool(params.get("includeConfig")),
                             language=params.get("language", "en"))
