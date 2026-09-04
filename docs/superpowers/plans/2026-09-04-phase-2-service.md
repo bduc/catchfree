@@ -1337,6 +1337,7 @@ with an event belong to the subscribers.
 import collections
 import itertools
 import socket
+import sys
 import threading
 
 from . import rpc
@@ -1525,10 +1526,15 @@ class ServiceBackend(Backend):
                                    "language": kwargs.get("language", "en")})
 
     def logout(self):
+        # Best effort, and narrow on purpose -- the same rule the human chose for
+        # Talk2M.logout in phase 1. A session that is already gone is routine; a
+        # service refusing for any other reason is worth seeing.
         try:
             self._call("logout")
-        except Talk2MError:
-            pass          # best effort, same as Talk2M.logout
+        except Talk2MError as exc:
+            name = exc.fault.name if exc.fault else ""
+            if name not in ("NotLoggedIn", "ServiceUnavailable"):
+                print("warning: logout failed: %s" % exc, file=sys.stderr)
         finally:
             self.close()
 ```
