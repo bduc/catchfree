@@ -349,6 +349,15 @@ class ReadAccessTests(unittest.TestCase):
     def test_subscribe_checks_and_attaches_atomically(self):
         # If the check and the append are separate acquisitions, a logout landing
         # between them attaches a subscriber to a session nobody authorized.
+        #
+        # Weak guard, empirically: reverted subscribe() to the pre-fix
+        # two-acquisition form (_require_owner(peer); ...; add_subscriber())
+        # and ran this test 20 times -- 0/20 failed. The barrier only
+        # synchronizes the start of the race; it does not force the logout's
+        # internal lock acquisition to land inside subscribe()'s window, so
+        # on this machine the two threads never actually interleave badly
+        # within 20 tries. Left as documentation, not tightened to go red --
+        # do not treat a pass here as proof the atomicity fix is unnecessary.
         import threading
         service = make_service()
         service.call("login", CREDS, ALICE)
@@ -380,6 +389,37 @@ class ReadAccessTests(unittest.TestCase):
         if sub is not None:
             self.assertIsNone(sub.get(0),
                               "a subscription attached around a logout saw the next session")
+
+    def test_a_subscription_made_during_a_reap_does_not_survive_it(self):
+        # reap_if_idle releases the lock across backend.logout(), and the owner is
+        # still the owner throughout that window, so they can legitimately
+        # subscribe in the middle of their own session being reaped.
+        import threading
+        in_logout = threading.Event()
+        release = threading.Event()
+
+        class SlowLogout(FakeBackend):
+            def logout(self):
+                in_logout.set()
+                release.wait(5)
+                return super().logout()
+
+        now = [1000.0]
+        service = daemon.Service(backend_factory=lambda: SlowLogout(),
+                                 idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        now[0] += 61
+        reaper = threading.Thread(target=service.reap_if_idle, daemon=True)
+        reaper.start()
+        self.assertTrue(in_logout.wait(5), "the reaper never reached logout")
+        sub = service.subscribe(ALICE)
+        release.set()
+        reaper.join(5)
+        self.assertEqual(service._subscribers, [],
+                         "a subscription attached during the reap survived it")
+        service.call("login", dict(CREDS, password="bobs"), BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        self.assertIsNone(sub.get(0), "it received the next owner's events")
 
     def test_a_subscriber_pins_the_reaper_until_the_client_goes(self):
         # The reaper never has subscribers to clear, because one subscriber is

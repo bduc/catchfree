@@ -326,9 +326,13 @@ class Service:
         """
         with self._lock:
             backend, owner, watchers = self._backend, self._owner, len(self._subscribers)
-        # A subscribed client is exactly why the reaper never has subscribers
-        # to clear: this check refuses first, so the session-teardown below
-        # never runs while anyone is still watching.
+        # This is a fast path, not a guarantee: the lock is released below,
+        # across backend.status() and backend.logout(), and self._owner stays
+        # set throughout that window, so the current owner can legitimately
+        # call subscribe() (atomic since Fix in subscribe()) in the middle of
+        # their own session being reaped. That subscriber is appended after
+        # this snapshot and would survive teardown to receive the next
+        # owner's events, which is why the teardown below clears them too.
         if backend is None or owner is None or watchers:
             return False
         if backend.status()["state"] != State.IDLE:
@@ -339,6 +343,12 @@ class Service:
         with self._lock:
             self._owner = None
             self._secrets = []
+            # A subscription attached while the lock was released above (see
+            # the comment at the top of this method) is authorized against
+            # the session that just ended, not the next one, so it must not
+            # survive -- otherwise it would go on receiving the next owner's
+            # device names, VPN endpoints and LAN subnets.
+            self._subscribers = []
         return True
 
 
