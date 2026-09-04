@@ -521,7 +521,9 @@ class SubscriberTests(unittest.TestCase):
             payload = sub.get(0)
             if payload is None:
                 break
-            steps.append(payload["step"])
+            # Each step emits start then ok; only the ok events form the sequence.
+            if payload["status"] == "ok":
+                steps.append(payload["step"])
         from catchfree.session import STEPS
         self.assertEqual([s for s in steps if s in STEPS][:5], list(STEPS))
 
