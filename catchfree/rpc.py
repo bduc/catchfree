@@ -81,11 +81,14 @@ def scrub(value, secrets):
     process holding both the password and the OpenVPN private key, and its clients
     are unprivileged.
 
-    Two limits worth knowing. Values that are neither text nor a container -- a bare
+    Three limits worth knowing. Values that are neither text nor a container -- a bare
     JSON number, say -- pass through untouched, so a numeric secret must be embedded
     in a string to be caught. And two *distinct* secrets that overlap in the text
     without one containing the other can leave a fragment of the loser behind; the
-    daemon holds one secret at a time, which is why that is acceptable here.
+    daemon holds one secret at a time, which is why that is acceptable here. Finally,
+    a secret used as a dict key collapses to the marker, so two such keys collide and
+    one entry is lost; hiding too much is the safe direction, and this protocol's
+    keys are fixed field names, which is why that is acceptable.
     """
     live = []
     for secret in secrets:

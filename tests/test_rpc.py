@@ -130,12 +130,13 @@ class ScrubTests(unittest.TestCase):
                          "pass=%s" % rpc.REDACTED)
 
     def test_a_contained_secret_is_redacted_whole_in_either_order(self):
+        # Guards the longest-first sort in the current implementation, not a defect in the previous one.
         for order in (["abc", "abcd"], ["abcd", "abc"]):
             self.assertEqual(rpc.scrub("x=abcd", order), "x=%s" % rpc.REDACTED,
                              "order %r left a fragment" % (order,))
 
     def test_a_regex_metacharacter_in_a_secret_is_matched_literally(self):
-        # A password of "a.c" must not match "abc".
+        # A password of "a.c" must not match "abc". Guards the hazard the re.sub switch introduced.
         self.assertEqual(rpc.scrub("p=abc", ["a.c"]), "p=abc")
         self.assertEqual(rpc.scrub("p=a.c", ["a.c"]), "p=%s" % rpc.REDACTED)
 
