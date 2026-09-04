@@ -732,9 +732,58 @@ class PickEndpointTests(unittest.TestCase):
         self.assertEqual(chosen["protocol"], 1)
 
 
+class WriteSessionFilesTests(unittest.TestCase):
+    CERT = {
+        "ca": "CA-PEM",
+        "cert": "CERT-PEM",
+        "pvk": "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----",
+    }
+
+    def setUp(self):
+        self.workdir = tempfile.mkdtemp(prefix="talk2m-test-")
+        self.addCleanup(shutil.rmtree, self.workdir, True)
+
+    def _write(self, cert=None):
+        # The real helper shells out to `openvpn --version`; the version probe is
+        # not what these tests are about.
+        with mock.patch("talk2m.vpn.openvpn_supports_allow_compression", return_value=False):
+            return write_session_files(self.workdir, cert or self.CERT, UDP, "/usr/sbin/openvpn")
+
+    def test_writes_the_three_pem_files(self):
+        self._write()
+        for name, expected in (("ca.crt", "CA-PEM"), ("client.crt", "CERT-PEM")):
+            with open(os.path.join(self.workdir, name)) as fh:
+                self.assertEqual(fh.read(), expected + "\n")
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX file modes")
+    def test_key_material_is_not_readable_by_other_users(self):
+        self._write()
+        for name in ("ca.crt", "client.crt", "client.key"):
+            mode = os.stat(os.path.join(self.workdir, name)).st_mode & 0o777
+            self.assertEqual(mode, 0o600, "%s is mode %o" % (name, mode))
+
+    def test_a_pem_that_already_ends_in_a_newline_is_not_double_terminated(self):
+        self._write(dict(self.CERT, ca="CA-PEM\n"))
+        with open(os.path.join(self.workdir, "ca.crt")) as fh:
+            self.assertEqual(fh.read(), "CA-PEM\n")
+
+    def test_returns_a_config_path_and_never_inlines_the_key(self):
+        path = self._write()
+        self.assertEqual(path, os.path.join(self.workdir, "talk2m.ovpn"))
+        with open(path) as fh:
+            config = fh.read()
+        # The config must reference the key by relative filename, never embed it.
+        self.assertIn("key client.key", config)
+        self.assertNotIn("PRIVATE KEY", config)
+        self.assertIn("dev tap", config)
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
+
+The imports this file needs: `os`, `shutil`, `tempfile`, `unittest`, `from unittest import mock`, and
+from `talk2m.vpn`: `IS_WINDOWS`, `build_ovpn_config`, `pick_endpoint`, `write_session_files`.
 
 - [ ] **Step 2: Run to verify they fail**
 
@@ -884,7 +933,7 @@ def write_session_files(workdir, cert, endpoint, binary):
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `python3 -m unittest tests.test_vpn_config -v`
-Expected: PASS, 15 tests.
+Expected: PASS, 19 tests.
 
 - [ ] **Step 5: Commit**
 
@@ -1192,7 +1241,8 @@ Expected: PASS, 14 tests.
 - [ ] **Step 5: Run the whole suite**
 
 Run: `python3 -m unittest discover -s tests -t . -v`
-Expected: PASS, 50 tests.
+Expected: every test passes, output pristine. Do not treat a
+higher count than the plan predicted as a failure -- review fixes add tests.
 
 - [ ] **Step 6: Commit**
 
@@ -2689,7 +2739,7 @@ Expected: PASS, 10 tests.
 - [ ] **Step 5: Run the whole suite**
 
 Run: `python3 -m unittest discover -s tests -t . -v`
-Expected: PASS, 92 tests.
+Expected: every test passes, output pristine.
 
 - [ ] **Step 6: Commit**
 
@@ -3101,7 +3151,7 @@ TALK2M_BACKEND=fake TALK2M_ACCOUNT=A TALK2M_USER=u TALK2M_PASSWORD=p ./talk2m_co
 TALK2M_BACKEND=fake TALK2M_ACCOUNT=A TALK2M_USER=u TALK2M_PASSWORD=p python3 -m talk2m list
 ```
 
-Expected: 104 tests pass; both `list` invocations print the same five-row fleet table.
+Expected: every test passes; both `list` invocations print the same five-row fleet table.
 
 - [ ] **Step 8: Live canary — run this yourself, with real credentials**
 
@@ -3210,7 +3260,7 @@ is that check.
 python3 -m unittest discover -s tests -t . -v
 ```
 
-Expected: 104 tests pass.
+Expected: every test passes.
 
 - [ ] **Step 7: Commit**
 
@@ -3230,7 +3280,7 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 
 ## Done when
 
-- `python3 -m unittest discover -s tests -t . -v` passes, 104 tests, on a box with no Talk2M account.
+- `python3 -m unittest discover -s tests -t . -v` passes in full on a box with no Talk2M account.
 - `./talk2m_connect.py list` prints the real fleet, unchanged in layout from before the refactor.
 - `TALK2M_BACKEND=fake ./talk2m_connect.py list` works with no network.
 - `CLAUDE.md` describes the package, not the single file.
