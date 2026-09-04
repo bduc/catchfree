@@ -4,6 +4,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import unittest
 
 from catchfree import daemon, rpc
@@ -28,6 +29,7 @@ class SocketTestCase(unittest.TestCase):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(self.path)
         self.addCleanup(sock.close)
+        sock.settimeout(5)
         return sock.makefile("rw", buffering=1, encoding="utf-8", newline="\n")
 
     def send(self, fh, request_id, method, params=None):
@@ -91,6 +93,7 @@ class LifecycleOverSocketTests(SocketTestCase):
 
 class SubscribeTests(SocketTestCase):
     def test_events_stream_while_requests_still_work(self):
+        from catchfree.session import STEPS
         fh = self.client()
         self.send(fh, 1, "login", CREDS)
         fh.write(rpc.encode(rpc.request(2, "subscribe")))
@@ -98,16 +101,56 @@ class SubscribeTests(SocketTestCase):
         self.assertTrue(rpc.decode(fh.readline())["ok"])
         fh.write(rpc.encode(rpc.request(3, "connect", {"device": "MACHINE-042"})))
         fh.flush()
-        events, response = [], None
-        while response is None:
+        # Events and the response share one connection and are produced by two
+        # threads, so a response may legitimately arrive before events the same
+        # request caused. Read until both have shown up.
+        seen, response = set(), None
+        deadline = time.time() + 5
+        while (response is None or not set(STEPS).issubset(seen)) and time.time() < deadline:
             frame = rpc.decode(fh.readline())
             if "event" in frame:
-                events.append(frame["event"]["step"])
+                seen.add(frame["event"]["step"])
             else:
                 response = frame
-        self.assertTrue(response["ok"], "the request must still be answered")
+        self.assertIsNotNone(response, "no response arrived")
+        self.assertTrue(response["ok"])
+        self.assertTrue(set(STEPS).issubset(seen), "missing steps: %s" % (set(STEPS) - seen))
+
+    def test_a_subscriber_sees_events_caused_by_another_connection(self):
+        # This is what the pump thread is for: the watching connection is idle
+        # and the events it receives come from another connection's request.
         from catchfree.session import STEPS
-        self.assertTrue(set(STEPS).issubset(set(events)))
+        watcher = self.client()
+        self.send(watcher, 1, "login", CREDS)
+        watcher.write(rpc.encode(rpc.request(2, "subscribe")))
+        watcher.flush()
+        self.assertTrue(rpc.decode(watcher.readline())["ok"])
+        actor = self.client()
+        self.assertTrue(self.send(actor, 1, "connect", {"device": "MACHINE-042"})["ok"])
+        seen = set()
+        deadline = time.time() + 5
+        while not set(STEPS).issubset(seen) and time.time() < deadline:
+            frame = rpc.decode(watcher.readline())
+            if "event" in frame:
+                seen.add(frame["event"]["step"])
+        self.assertTrue(set(STEPS).issubset(seen), "missing steps: %s" % (set(STEPS) - seen))
+
+    def test_an_oversized_frame_is_refused_without_buffering_it(self):
+        fh = self.client()
+        fh.write("x" * (rpc.MAX_LINE + 1000))
+        fh.flush()
+        frame = rpc.decode(fh.readline())
+        self.assertFalse(frame["ok"])
+        self.assertEqual(frame["error"]["code"], "BadFrame")
+
+    def test_a_non_owner_cannot_subscribe(self):
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        # Pretend the session belongs to somebody else.
+        self.service._owner = daemon.Peer(pid=1, uid=os.getuid() + 1, gid=0)
+        frame = self.send(fh, 2, "subscribe")
+        self.assertFalse(frame["ok"], "a non-owner must not get the event stream")
+        self.assertTrue(self.send(fh, 3, "hello")["ok"], "connection should survive")
 
 
 class PermissionTests(SocketTestCase):

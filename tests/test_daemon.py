@@ -318,6 +318,13 @@ class ReadAccessTests(unittest.TestCase):
             with self.assertRaises(Talk2MError, msg="%s was allowed" % method):
                 self.service.call(method, {}, BOB)
 
+    def test_subscribe_is_owner_only(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        with self.assertRaises(Talk2MError):
+            service.subscribe(BOB)
+        self.assertTrue(service.subscribe(ALICE))
+
 
 if __name__ == "__main__":
     unittest.main()
