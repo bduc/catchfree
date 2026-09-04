@@ -797,40 +797,79 @@ class ReadAccessTests(unittest.TestCase):
         now[0] += 10 ** 6
         self.assertTrue(service.reap_if_idle(), "a detached subscriber still pinned the reaper")
 
-    def test_subscribe_checks_and_attaches_atomically(self):
-        # If the check and the append are separate acquisitions, a logout landing
-        # between them attaches a subscriber to a session nobody authorized.
+    def test_subscribe_cannot_attach_around_a_logout(self):
+        # Forced interleaving, not a hope: the ownership check blocks, and a logout
+        # runs on another thread while it is blocked. If the check and the append
+        # are separate lock acquisitions, the logout completes in between and the
+        # subscriber lands in a session nobody authorized it against.
         import threading
         service = make_service()
         service.call("login", CREDS, ALICE)
-        barrier = threading.Barrier(2, timeout=5)
 
-        def logout_soon():
-            barrier.wait()
-            service.call("logout", {}, ALICE)
+        checking = threading.Event()
+        proceed = threading.Event()
+        original = service._require_owner
 
-        helper = threading.Thread(target=logout_soon, daemon=True)
-        helper.start()
-        barrier.wait()
-        try:
-            sub = service.subscribe(ALICE)
-        except Talk2MError:
-            sub = None          # lost the race cleanly, which is the correct outcome
-        else:
-            # subscribe() attaches under the same lock as the ownership check
-            # (Fix 1), so if it did not raise, the attach already happened at
-            # the moment it returned. Checking this only after the concurrent
-            # logout has also fully finished (it unconditionally clears
-            # _subscribers on the way out, same as any other logout) would
-            # make this branch impossible to observe rather than racy.
-            self.assertIn(sub, service._subscribers,
-                          "subscribe returned a subscriber that was not attached")
-        helper.join(5)
+        def blocking_require_owner(peer):
+            result = original(peer)
+            checking.set()
+            proceed.wait(5)
+            return result
+
+        service._require_owner = blocking_require_owner
+        attached = []
+        subscriber = threading.Thread(
+            target=lambda: attached.append(service.subscribe(ALICE)), daemon=True)
+        subscriber.start()
+        self.assertTrue(checking.wait(5), "the ownership check never ran")
+
+        logout = threading.Thread(
+            target=lambda: service.call("logout", {}, ALICE), daemon=True)
+        logout.start()
+        logout.join(0.5)          # blocked on the lock if subscribe holds it
+        proceed.set()
+        subscriber.join(5)
+        logout.join(5)
+        service._require_owner = original
+
+        self.assertEqual(service._subscribers, [],
+                         "a subscription attached around a logout survived it")
         service.call("login", dict(CREDS, password="bobs"), BOB)
         service.call("connect", {"device": "MACHINE-042"}, BOB)
-        if sub is not None:
-            self.assertIsNone(sub.get(0),
-                              "a subscription attached around a logout saw the next session")
+        self.assertTrue(attached, "subscribe did not return")
+        self.assertIsNone(attached[0].get(0),
+                          "the stale subscription received the next owner's events")
+
+    def test_a_subscription_made_during_a_reap_does_not_survive_it(self):
+        # reap_if_idle releases the lock across backend.logout(), and the owner is
+        # still the owner throughout that window, so they can legitimately
+        # subscribe in the middle of their own session being reaped.
+        import threading
+        in_logout = threading.Event()
+        release = threading.Event()
+
+        class SlowLogout(FakeBackend):
+            def logout(self):
+                in_logout.set()
+                release.wait(5)
+                return super().logout()
+
+        now = [1000.0]
+        service = daemon.Service(backend_factory=lambda: SlowLogout(),
+                                 idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        now[0] += 61
+        reaper = threading.Thread(target=service.reap_if_idle, daemon=True)
+        reaper.start()
+        self.assertTrue(in_logout.wait(5), "the reaper never reached logout")
+        sub = service.subscribe(ALICE)
+        release.set()
+        reaper.join(5)
+        self.assertEqual(service._subscribers, [],
+                         "a subscription attached during the reap survived it")
+        service.call("login", dict(CREDS, password="bobs"), BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        self.assertIsNone(sub.get(0), "it received the next owner's events")
 
     def test_a_subscriber_pins_the_reaper_until_the_client_goes(self):
         # The reaper never has subscribers to clear, because one subscriber is
@@ -1101,9 +1140,13 @@ class Service:
         """
         with self._lock:
             backend, owner, watchers = self._backend, self._owner, len(self._subscribers)
-        # A subscribed client is exactly why the reaper never has subscribers
-        # to clear: this check refuses first, so the session-teardown below
-        # never runs while anyone is still watching.
+        # This is a fast path, not a guarantee: the lock is released below,
+        # across backend.status() and backend.logout(), and self._owner stays
+        # set throughout that window, so the current owner can legitimately
+        # call subscribe() (atomic since Fix in subscribe()) in the middle of
+        # their own session being reaped. That subscriber is appended after
+        # this snapshot and would survive teardown to receive the next
+        # owner's events, which is why the teardown below clears them too.
         if backend is None or owner is None or watchers:
             return False
         if backend.status()["state"] != State.IDLE:
@@ -1114,6 +1157,12 @@ class Service:
         with self._lock:
             self._owner = None
             self._secrets = []
+            # A subscription attached while the lock was released above (see
+            # the comment at the top of this method) is authorized against
+            # the session that just ended, not the next one, so it must not
+            # survive -- otherwise it would go on receiving the next owner's
+            # device names, VPN endpoints and LAN subnets.
+            self._subscribers = []
         return True
 
 
