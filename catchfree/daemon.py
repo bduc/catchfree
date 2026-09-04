@@ -352,6 +352,27 @@ class Service:
         return True
 
 
+def sd_notify(message):
+    """Tell systemd we are ready. Ten lines instead of a dependency.
+
+    Type=notify means systemd holds dependent units until the socket is actually
+    listening, rather than racing them against a fork.
+    """
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return False
+    if address.startswith("@"):          # abstract namespace
+        address = "\0" + address[1:]
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC)
+        sock.connect(address)
+        sock.sendall(message.encode("utf-8"))
+        sock.close()
+        return True
+    except OSError:
+        return False
+
+
 def peer_credentials(sock):
     """(pid, uid, gid) of whoever is on the other end.
 
@@ -517,6 +538,7 @@ def main(argv=None):
     service = Service(backend_factory=lambda: DirectBackend(args.server),
                       idle_timeout=args.idle_timeout)
     server = serve(args.socket, service, group=args.group)
+    sd_notify("READY=1")
     reaper = threading.Thread(target=_reap_forever, args=(service,), daemon=True)
     reaper.start()
     print("catchfreed listening on %s" % args.socket, file=sys.stderr)

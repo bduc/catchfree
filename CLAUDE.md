@@ -27,6 +27,9 @@ executable entry point; `python3 -m catchfree` is the same program.
   - Everything under `Devices`, `Users`, `UserGroup`, `DevicePool`, `Account` also has `add`,
     `update`, `delete`, `enable`, `disable` methods. Only ever call the getters.
 - **Don't redistribute `src/`** — decompiled HMS code, local reference only, gitignored.
+- **The daemon runs as root.** Everything it can reach must stay standard-library only, and
+  `rpc.scrub` runs on everything leaving the process — it is the only process holding both the
+  password and the OpenVPN private key, and its clients are unprivileged.
 
 ## Traps that already cost hours
 
@@ -55,9 +58,13 @@ Verified the hard way; do not re-derive:
 | `catchfree/session.py` | `ConnectSession`: the connect state machine, emits events |
 | `catchfree/dump.py` | `collect()`: everything the read-only API exposes |
 | `catchfree/backend.py` | `Backend` interface + `DirectBackend` + `FakeBackend` |
+| `catchfree/rpc.py` | wire format (newline-delimited JSON) and `scrub`, the redaction every frame leaving the daemon passes through |
+| `catchfree/daemon.py` | `catchfreed`: the privileged service — owns the `Backend`, the socket, the idle reaper |
+| `catchfree/service.py` | `ServiceBackend`: the `Backend` interface spoken over the daemon's socket, for unprivileged clients |
 | `catchfree/cli.py` | argparse, commands, credentials, `main()` |
 | `catchfree/__main__.py` | `python3 -m catchfree` entry point |
 | `catchfree.py` | executable entry point; the CLI lives in `catchfree/cli.py` |
+| `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
 | `README.md` | user-facing docs |
@@ -99,5 +106,5 @@ calls are still the only proof the protocol matches, so run `list` after touchin
 
 ## Open work
 
-See "Not built yet" in README: stunnel/443 fallback, systemd unit, multi-device sessions. Also
-outstanding and non-technical: getting HMS's written OK for third-party client use.
+See "Not built yet" in README: stunnel/443 fallback, multi-device sessions. Also outstanding and
+non-technical: getting HMS's written OK for third-party client use.

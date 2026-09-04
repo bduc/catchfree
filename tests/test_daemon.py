@@ -1,4 +1,9 @@
+import os
+import shutil
+import socket
+import tempfile
 import unittest
+from unittest import mock
 
 from catchfree import daemon
 from catchfree.backend import FakeBackend
@@ -431,6 +436,24 @@ class ReadAccessTests(unittest.TestCase):
         self.assertFalse(service.reap_if_idle(), "a watcher should stop the reaper")
         service.remove_subscriber(sub)
         self.assertTrue(service.reap_if_idle(), "with the watcher gone it should reap")
+
+
+class SdNotifyTests(unittest.TestCase):
+    def test_it_is_a_no_op_without_a_notify_socket(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(daemon.sd_notify("READY=1"))
+
+    def test_it_sends_the_message_to_the_notify_socket(self):
+        directory = tempfile.mkdtemp(prefix="catchfree-test-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "notify")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        listener.bind(path)
+        self.addCleanup(listener.close)
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": path}):
+            self.assertTrue(daemon.sd_notify("READY=1"))
+        listener.settimeout(2)
+        self.assertEqual(listener.recv(64), b"READY=1")
 
 
 if __name__ == "__main__":

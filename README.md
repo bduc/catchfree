@@ -51,6 +51,26 @@ needs a user without 2FA.
 Set `CATCHFREE_BACKEND=fake` (or pass `--backend fake`) to run against canned data — useful for trying
 the commands out without an account.
 
+## Running as a service
+
+`connect` needs root, because it creates a tap device and writes the route table. Rather than
+running the whole client as root, install the service and let it hold the tunnel:
+
+```bash
+sudo groupadd -f catchfree
+sudo usermod -aG catchfree "$USER"        # log out and back in for this to take effect
+sudo install -m644 packaging/catchfreed.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now catchfreed
+```
+
+After that `catchfree connect <device>` works as an ordinary user, and the tunnel outlives the
+command that started it — closing the terminal does not drop it. `catchfree disconnect` or
+`systemctl stop catchfreed` tears it down.
+
+`--backend` picks explicitly: `auto` (prefer the service, fall back to running the tunnel in-process),
+`service`, `direct`, or `fake` for canned data. `CATCHFREE_BACKEND` sets it for scripts.
+
 ## How it works
 
 ```
@@ -87,7 +107,6 @@ is in **[PROTOCOL.md](PROTOCOL.md)**. Read it before changing the client.
 
 - **NAP/stunnel (443) fallback** for sites where both UDP 1194 and TCP are blocked. eCatcher wraps
   OpenVPN in stunnel there; see `Talk2MClientStunnel.ovpn` and `stunnel.conf` in the eCatcher install.
-- **systemd unit** for always-on tunnels (restart on failure, clean teardown on stop).
 - **Multi-device access** in one process (needs one Talk2M user per concurrent device).
 
 ## Regenerating the decompiled reference

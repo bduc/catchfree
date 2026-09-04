@@ -1,0 +1,31 @@
+[Unit]
+Description=catchfree Talk2M VPN service
+Documentation=https://github.com/your-org/catchfree
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -m catchfree.daemon --socket /run/catchfree/sock --group catchfree
+# Group= makes the RuntimeDirectory group-owned so members can traverse it; the
+# process still runs as uid 0 because creating a tap device and writing routes
+# need CAP_NET_ADMIN.
+Group=catchfree
+RuntimeDirectory=catchfree
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=5
+
+# The tunnel is the point, so the network capabilities stay. Everything else goes.
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
