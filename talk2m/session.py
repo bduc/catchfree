@@ -138,7 +138,11 @@ class ConnectSession:
             self._publish()
             try:
                 return self._connect(device_id)
-            except Exception:
+            except BaseException:
+                # BaseException, not Exception: a KeyboardInterrupt or SystemExit
+                # mid-sequence must not skip teardown either -- state stuck at
+                # CONNECTING, openvpn still running and the private key still on
+                # disk is exactly the failure mode this class exists to avoid.
                 self._teardown_to_idle()
                 raise
 

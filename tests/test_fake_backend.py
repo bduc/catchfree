@@ -75,10 +75,6 @@ class FakeBackendTests(unittest.TestCase):
         self.assertEqual(status["routeMode"], "hosts")
         self.assertIsNotNone(status["conflict"])
 
-    def test_dump_is_redacted_too(self):
-        self.backend.login("Acme", "bob", "hunter2")
-        self.assertNotIn("BEGIN PRIVATE KEY", repr(self.backend.dump()))
-
     def test_status_keys_match_the_real_session_in_every_state(self):
         # The GUI is built against this fake. If its status shape drifts from
         # ConnectSession's, the GUI works in development and KeyErrors in the

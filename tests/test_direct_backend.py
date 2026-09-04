@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from talk2m.backend import DirectBackend, LoginResult
+from talk2m.backend import DirectBackend, LoginResult, fleet_rows
 
 STARTUP = {
     "token": "tok",
@@ -148,6 +148,18 @@ class FleetTests(unittest.TestCase):
         self.api.startup["DeviceConnectionInfos"] = [{"deviceId": 1, "connectionStatus": 99}]
         rows = {row["name"]: row for row in self.backend.fleet()}
         self.assertEqual(rows["MACHINE-042"]["status"], "unknown")
+
+
+class FleetRowsTests(unittest.TestCase):
+    def test_a_connection_status_absent_from_status_names_maps_to_unknown(self):
+        # cmd_list renders this as "?" -- a regression here silently shows the
+        # wrong status for any device whose connectionStatus Talk2M adds later.
+        startup = {
+            "deviceInfos": [{"id": 1, "name": "MACHINE-042"}],
+            "DeviceConnectionInfos": [{"deviceId": 1, "connectionStatus": 99}],
+        }
+        rows = fleet_rows(startup)
+        self.assertEqual(rows[0]["status"], "unknown")
 
 
 class ConnectTests(unittest.TestCase):

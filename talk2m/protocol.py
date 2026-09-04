@@ -146,12 +146,17 @@ class Talk2M:
         if self.token:
             try:
                 self._call(self._session().stop, self.token)
-            except Talk2MError as exc:
+            except Exception as exc:
                 # A dead token is the expected case -- Session.stop faults on a
                 # stale one, and logout runs from a finally: where raising would
-                # turn a command that already succeeded into a traceback.
-                # Anything else means Talk2M refused for a reason worth seeing.
-                if not (exc.fault and exc.fault.name in EXPECTED_LOGOUT_FAULTS):
+                # turn a command that already succeeded into a traceback. Widened
+                # past Talk2MError because _call only wraps xmlrpc.client.Fault:
+                # an OSError or ssl.SSLError from a broken transport arrives here
+                # raw, and logout is the one thing that runs on every exit path.
+                # Anything other than a dead token means Talk2M refused for a
+                # reason worth seeing.
+                fault = getattr(exc, "fault", None)
+                if not (fault and fault.name in EXPECTED_LOGOUT_FAULTS):
                     print("warning: logout failed: %s" % exc, file=sys.stderr)
             finally:
                 self.token = None

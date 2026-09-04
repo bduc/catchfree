@@ -26,21 +26,30 @@ export TALK2M_ACCOUNT=YourAccount TALK2M_USER=automation TALK2M_PASSWORD=...
 # then: chmod 600 ~/.talk2m.json
 
 ./talk2m_connect.py list                        # fleet: id, name, vpn ip, lan, status
+./talk2m_connect.py status                      # show the current connection, if any
 ./talk2m_connect.py dump -o talk2m.json         # everything the API exposes, as JSON
 ./talk2m_connect.py dump --full                 # + per-device endpoint/application/measure calls
 sudo -E ./talk2m_connect.py connect "MACHINE-042"   # tunnel; Ctrl-C tears it down cleanly
+./talk2m_connect.py --backend fake list         # canned data, no account needed
 ```
 
 `connect` accepts a device name or id. It opens the tunnel, waits until Talk2M reports the user
-tunnel online, connects the device, and routes the Ewon's LAN subnet via the device's VPN IP. On exit
-it removes the route, disconnects the device, closes the user tunnel and ends the session.
+tunnel online, connects the device, and routes the Ewon's LAN subnet via the device's VPN IP. If that
+subnet overlaps a network the host is already on (typical laptop LAN, `192.168.1.0/24` and friends),
+it falls back to host routes for the Ewon plus its known LAN devices instead, the same fallback
+eCatcher uses (see PROTOCOL.md §3 step 7) -- so `ip route` will show one `/32` per host rather than
+the Ewon's subnet, depending on what network you're running from. On exit it removes the route, disconnects the device, closes the
+user tunnel and ends the session. Once the tunnel is up, `connect` prints exactly one line to stdout,
+flushed immediately, of the form `connected <device name> <gateway ip> <interface>` -- everything else
+goes to stderr, so a script can block on that line to know when the tunnel is ready without scraping
+narration.
 
 Two-factor accounts: `--send-sms` requests a code, then pass it with `--sms-code`. Unattended use
 needs a user without 2FA.
 
 `python3 -m talk2m <command>` and `./talk2m_connect.py <command>` are the same program.
-Set `TALK2M_BACKEND=fake` to run against canned data — useful for trying the commands out
-without an account.
+Set `TALK2M_BACKEND=fake` (or pass `--backend fake`) to run against canned data — useful for trying
+the commands out without an account.
 
 ## How it works
 

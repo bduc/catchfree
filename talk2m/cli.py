@@ -134,9 +134,15 @@ def warn_if_adapter_busy():
 def cmd_connect(backend, args):
     warn_if_adapter_busy()
 
+    # Flipped once backend.connect() returns. Before that, openvpn's own log is
+    # the only explanation a failed bring-up gets (TLS handshake, open_tun,
+    # AUTH_FAILED, ...), so it prints unconditionally. Once the tunnel is up,
+    # the steady-state stream is only interesting with --verbose.
+    up = {"tunnel": False}
+
     def render(event):
         if event.step == "log":
-            if args.verbose:
+            if not up["tunnel"] or args.verbose:
                 print("  openvpn| %s" % event.message, file=sys.stderr)
             return
         if event.status == "start":
@@ -145,8 +151,12 @@ def cmd_connect(backend, args):
 
     backend.subscribe(render)
     try:
-        backend.connect(args.device)
+        status = backend.connect(args.device)
+        up["tunnel"] = True
         print("\nconnected. Ctrl-C to disconnect.", file=sys.stderr)
+        device = status.get("device") or {}
+        print("connected %s %s %s" % (device.get("name"), status.get("gateway"),
+                                      status.get("ifname")), flush=True)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         while backend.status().get("state") == "connected":
             time.sleep(1)
@@ -183,7 +193,13 @@ def main(argv=None):
         print("logged in as user %s on account %s" % (result.user_id, account), file=sys.stderr)
         args.func(backend, args)
     except (Talk2MError, ssl.SSLError, xmlrpc.client.ProtocolError, OSError) as exc:
-        print("error: %s" % exc, file=sys.stderr)
+        fault = getattr(exc, "fault", None)
+        if fault is not None:
+            print("error: %s (code %s)" % (exc, fault.code), file=sys.stderr)
+            if fault.hint:
+                print("       %s" % fault.hint, file=sys.stderr)
+        else:
+            print("error: %s" % exc, file=sys.stderr)
         return 1
     finally:
         backend.logout()

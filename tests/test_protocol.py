@@ -171,6 +171,19 @@ class LogoutTests(unittest.TestCase):
         self.assertIsNone(api.token)
         self.assertEqual(stderr_capture.getvalue(), "")
 
+    def test_survives_a_transport_error(self):
+        # _call only wraps xmlrpc.client.Fault -- an OSError from a broken
+        # transport arrives here raw, and logout runs from main's finally:,
+        # where raising would turn an already-successful command into a
+        # traceback.
+        api, _calls, _urls = make_api({"Session.stop": OSError("connection reset by peer")})
+        api.token = "tok-1"
+        stderr_capture = io.StringIO()
+        with contextlib.redirect_stderr(stderr_capture):
+            api.logout()
+        self.assertIsNone(api.token)
+        self.assertIn("warning", stderr_capture.getvalue())
+
     def test_unexpected_fault_warns_but_does_not_raise(self):
         fault = xmlrpc.client.Fault(1004, "biz.ewon.talk2m.exception.InvalidClientInterfaceVersion: nope")
         api, _calls, _urls = make_api({"Session.stop": fault})

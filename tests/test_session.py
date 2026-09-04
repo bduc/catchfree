@@ -166,6 +166,17 @@ class ConnectTests(SessionTestCase):
         self.assertTrue(tunnels[0].stopped)
         self.assertEqual(session.state, State.IDLE)
 
+    def test_a_keyboard_interrupt_mid_connect_still_tears_down(self):
+        # connect() catches Exception, not BaseException -- a Ctrl-C landing
+        # between steps must not skip teardown either, or the state is stuck at
+        # CONNECTING with openvpn still running and the private key on disk.
+        api = FakeApi(connect_error=KeyboardInterrupt())
+        session, _events, tunnels, _routes = self.make_session(api)
+        with self.assertRaises(KeyboardInterrupt):
+            session.connect(1)
+        self.assertEqual(session.state, State.IDLE)
+        self.assertTrue(tunnels[0].stopped, "the tunnel must not be left running")
+
     def test_a_failing_route_disconnects_the_device_it_already_connected(self):
         api = FakeApi()
         session, _events, tunnels, _routes = self.make_session(api)

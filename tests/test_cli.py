@@ -8,15 +8,45 @@ from unittest import mock
 
 from talk2m import cli
 from talk2m.backend import FakeBackend
+from talk2m.errors import Talk2MError, describe_fault
 
 
 class DroppingBackend(FakeBackend):
-    """A tunnel that goes down the moment it is polled."""
+    """A tunnel that comes up, is seen connected once, then goes down.
+
+    Drops on the *second* poll rather than the first so the wait loop body
+    actually runs once -- dropping on the first poll would exit the loop
+    before it ever executes, which proves nothing about the loop itself.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._polls = 0
 
     def status(self):
-        if super().status()["state"] == "connected":
-            self.disconnect()
+        result = super().status()
+        if result["state"] != "connected":
+            return result
+        self._polls += 1
+        if self._polls < 2:
+            return result
+        self.disconnect()
         return super().status()
+
+
+class ImmediatelyIdleBackend(FakeBackend):
+    """A tunnel that is already idle by the time anything polls it.
+
+    Unlike DroppingBackend, this is a fast double for tests that only care
+    that connect() itself succeeded (e.g. the readiness line), not for
+    anything that inspects the wait loop's behaviour.
+    """
+
+    def status(self):
+        result = super().status()
+        if result["state"] == "connected":
+            self.disconnect()
+        return result
 
 
 class InterruptingBackend(FakeBackend):
@@ -24,6 +54,14 @@ class InterruptingBackend(FakeBackend):
 
     def connect(self, device_id):
         raise KeyboardInterrupt()
+
+
+class FaultyLoginBackend(FakeBackend):
+    """Login fails with a translated Talk2M fault, hint and all."""
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        raise Talk2MError("Talk2M rejected this client.",
+                          fault=describe_fault(1001, "InvalidClient"))
 
 
 class ParserTests(unittest.TestCase):
@@ -120,7 +158,7 @@ class ListOutputTests(unittest.TestCase):
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
         self.assertEqual(code, 1)
-        self.assertIn("error:", err)
+        self.assertIn("the tunnel went down", err)
 
     def test_ctrl_c_during_the_connect_sequence_is_not_a_traceback(self):
         with mock.patch.object(cli, "make_backend", lambda name, server: InterruptingBackend()):
@@ -134,6 +172,41 @@ class ListOutputTests(unittest.TestCase):
         _code, _out, err = self._run(
             ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertIn("logged in as user", err)
+
+    def test_a_fault_prints_its_hint_and_code(self):
+        # errors.py builds a hint for exactly this reason -- InvalidClient's
+        # hint names the login trap. Nothing was printing it before this test.
+        with mock.patch.object(cli, "make_backend", lambda name, server: FaultyLoginBackend()):
+            code, _out, err = self._run(
+                ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertEqual(code, 1)
+        self.assertIn("error: Talk2M rejected this client. (code 1001)", err)
+        self.assertIn("startAndGetInfoWithSecondStep", err)
+
+    def test_connect_prints_a_readiness_line_on_stdout(self):
+        # A script doing `connect X | while read line` blocks forever on a pipe
+        # that never produces a line -- this is that line.
+        with mock.patch.object(cli, "make_backend", lambda name, server: ImmediatelyIdleBackend()):
+            _code, out, err = self._run(
+                ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
+                 "connect", "MACHINE-042"])
+        self.assertEqual(out.strip(), "connected MACHINE-042 10.219.12.30 tap0")
+        self.assertIn("connected. Ctrl-C to disconnect.", err)
+        self.assertNotIn("connected MACHINE-042", err)
+
+
+class ListRenderingTests(unittest.TestCase):
+    def test_unknown_status_renders_as_a_question_mark(self):
+        class UnknownStatusBackend(FakeBackend):
+            def fleet(self):
+                return [{"id": 9, "name": "MYSTERY", "vpnIp": None, "lanIp": None,
+                         "subnetMask": None, "status": "unknown"}]
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.cmd_list(UnknownStatusBackend(), None)
+        line = [l for l in out.getvalue().splitlines() if "MYSTERY" in l][0]
+        self.assertTrue(line.rstrip().endswith("?"))
 
 
 class StatusTests(unittest.TestCase):

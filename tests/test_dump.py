@@ -3,6 +3,7 @@ import unittest
 from talk2m.dump import collect
 
 CERT = {"ca": "CA-PEM", "cert": "CERT-PEM", "pvk": "-----BEGIN PRIVATE KEY-----"}
+TOKEN = "tok-live-session-secret"
 
 
 class FakeNamespace:
@@ -24,10 +25,10 @@ class FakeApi:
     def __init__(self, failures=None):
         self.failures = failures or {}
         self.server = "example.test"
-        self.token = "tok"
+        self.token = TOKEN
         self.user_id = 77
         self.startup = {
-            "token": "tok",
+            "token": TOKEN,
             "userCertificate": CERT,
             "loggedUserInfo": {"id": 77},
             "deviceInfos": [{"id": 1, "name": "MACHINE-042"}],
@@ -55,6 +56,12 @@ class RedactionTests(unittest.TestCase):
         api = FakeApi()
         collect(api, account="Acme", user="bob")
         self.assertEqual(api.startup["userCertificate"], CERT)
+
+    def test_the_session_token_never_reaches_the_output(self):
+        out = collect(FakeApi(), account="Acme", user="bob")
+        blob = repr(out)
+        self.assertNotIn(TOKEN, blob)
+        self.assertIn("_redacted", out["session"]["token"])
 
 
 class CollectionTests(unittest.TestCase):

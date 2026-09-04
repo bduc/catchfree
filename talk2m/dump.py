@@ -32,6 +32,11 @@ def collect(api, account, user, full=False, include_config=False, language="en")
     # StartupInfo carries the OpenVPN client identity, private key included.
     if startup.get("userCertificate"):
         startup["userCertificate"] = {"_redacted": "contains the VPN private key (pvk)"}
+    # ...and the live session token, a different secret: it authorises
+    # connectDevice on the account until it expires, and a dump is the kind of
+    # artefact people paste into tickets and issue trackers.
+    if startup.get("token"):
+        startup["token"] = {"_redacted": "the live Talk2M session token"}
 
     devices = startup.get("deviceInfos") or []
     device_ids = [d["id"] for d in devices]
