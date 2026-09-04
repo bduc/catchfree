@@ -203,9 +203,13 @@ UI never polls and holds no protocol logic: a `render(state)` function over the 
 Account, user, password, remember. On `two_step_required` the form swaps to a code field showing the
 phone tail and remaining attempts, with a button mapping to `sendSmsToPrimaryPhone`.
 
-`rememberThisComputer` is deliberately not offered in v1: it requires forging the `clientIdentification`
-fingerprint (`V1//savedClientId//MAC//user//volumeId`) into an account's trusted-device list, which is a
-larger decision than a checkbox.
+The account does not use 2FA today, so this path is built but not relied on: it exists so that enabling
+2FA later produces a code prompt rather than an unexplained login failure.
+
+`rememberThisComputer` is deliberately not offered in v1. It requires synthesising the
+`clientIdentification` fingerprint (`V1//savedClientId//MAC//user//volumeId`) into an account's
+trusted-device list, which is a larger decision than a checkbox — and with 2FA unused, it currently
+buys nothing.
 
 ### Credentials at rest
 
@@ -297,4 +301,4 @@ The reasoning is recorded here so a later session does not undo it.
   allows it, v1 does not implement it.
 - NAP/stunnel (443) fallback — still outstanding from the existing roadmap, unchanged by this work.
 - eCatcher parity browsing (pools, users, roles, credit, firmware). `dump` still collects it.
-- `rememberThisComputer` / trusted-device registration.
+- `rememberThisComputer` / trusted-device registration — the account does not use 2FA today.
