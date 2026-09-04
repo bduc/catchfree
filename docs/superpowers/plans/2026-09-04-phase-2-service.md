@@ -228,6 +228,44 @@ class ScrubTests(unittest.TestCase):
         rpc.scrub(payload, ["hunter2"])
         self.assertEqual(payload["a"], "hunter2")
 
+    def test_key_material_in_bytes_does_not_slip_through(self):
+        # bytes is how key material arrives from a subprocess read without text=True.
+        blob = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"
+        self.assertEqual(rpc.scrub({"pvk": blob}, [])["pvk"], rpc.REDACTED)
+
+    def test_a_secret_inside_bytes_is_removed(self):
+        self.assertEqual(rpc.scrub(b"pass=hunter2", ["hunter2"]),
+                         "pass=%s" % rpc.REDACTED)
+
+    def test_overlapping_secrets_leak_nothing_in_either_order(self):
+        # Replacing the shorter first would leave the tail of the longer one.
+        for order in (["hunter2", "hunter2x"], ["hunter2x", "hunter2"]):
+            self.assertEqual(rpc.scrub("token=hunter2x", order),
+                             "token=%s" % rpc.REDACTED, "order %r leaked" % (order,))
+
+    def test_a_secret_used_as_a_dict_key_is_removed(self):
+        self.assertEqual(list(rpc.scrub({"hunter2": "value"}, ["hunter2"])),
+                         [rpc.REDACTED])
+
+    def test_a_non_string_secret_does_not_raise(self):
+        self.assertEqual(rpc.scrub("pin=1234", [1234]), "pin=%s" % rpc.REDACTED)
+
+    def test_a_bytes_secret_is_decoded_before_matching(self):
+        # str(b"hunter2") is "b'hunter2'", which never matches the plaintext.
+        self.assertEqual(rpc.scrub("pass=hunter2", [b"hunter2"]),
+                         "pass=%s" % rpc.REDACTED)
+
+    def test_a_contained_secret_is_redacted_whole_in_either_order(self):
+        # Guards the longest-first sort in the current implementation, not a defect in the previous one.
+        for order in (["abc", "abcd"], ["abcd", "abc"]):
+            self.assertEqual(rpc.scrub("x=abcd", order), "x=%s" % rpc.REDACTED,
+                             "order %r left a fragment" % (order,))
+
+    def test_a_regex_metacharacter_in_a_secret_is_matched_literally(self):
+        # A password of "a.c" must not match "abc". Guards the hazard the re.sub switch introduced.
+        self.assertEqual(rpc.scrub("p=abc", ["a.c"]), "p=abc")
+        self.assertEqual(rpc.scrub("p=a.c", ["a.c"]), "p=%s" % rpc.REDACTED)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -521,7 +559,6 @@ class SubscriberTests(unittest.TestCase):
             payload = sub.get(0)
             if payload is None:
                 break
-            # Each step emits start then ok; only the ok events form the sequence.
             if payload["status"] == "ok":
                 steps.append(payload["step"])
         from catchfree.session import STEPS
@@ -581,6 +618,196 @@ class IdleTests(unittest.TestCase):
         service.call("connect", {"device": "MACHINE-042"}, ALICE)
         now[0] += 10 ** 6
         self.assertFalse(service.reap_if_idle())
+
+    def test_a_strangers_poll_does_not_keep_a_session_alive(self):
+        # The reaper asks whether the owner is still around; a stranger polling
+        # hello is not evidence that they are.
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        for _ in range(5):
+            now[0] += 20
+            service.call("hello", {}, BOB)
+        self.assertTrue(service.reap_if_idle())
+
+
+class ConcurrentLoginTests(unittest.TestCase):
+    def test_a_second_login_in_flight_is_refused_rather_than_clobbering_secrets(self):
+        # Both logins passing the ownership guard would leave the first user's
+        # password out of the scrub list while their login was still running.
+        import threading
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowFake(FakeBackend):
+            def login(self, account, user, password, sms_code=None, send_sms=False):
+                started.set()
+                release.wait(5)
+                return super().login(account, user, password,
+                                     sms_code=sms_code, send_sms=send_sms)
+
+        service = daemon.Service(backend_factory=lambda: SlowFake())
+        first = threading.Thread(
+            target=lambda: service.call("login", CREDS, ALICE), daemon=True)
+        first.start()
+        self.assertTrue(started.wait(5), "the first login never started")
+        with self.assertRaises(Talk2MError) as caught:
+            service.call("login", dict(CREDS, password="other"), BOB)
+        self.assertIn("progress", str(caught.exception).lower())
+        release.set()
+        first.join(5)
+        self.assertEqual(service.owner.uid, ALICE.uid)
+
+    def test_a_login_that_fails_does_not_leave_the_flag_stuck(self):
+        class FailingFake(FakeBackend):
+            def login(self, account, user, password, sms_code=None, send_sms=False):
+                raise Talk2MError("Incorrect account, user or password.")
+
+        service = daemon.Service(backend_factory=lambda: FailingFake())
+        with self.assertRaises(Talk2MError):
+            service.call("login", CREDS, ALICE)
+        # A stuck flag would lock everyone out of the daemon until it restarted.
+        with self.assertRaises(Talk2MError) as caught:
+            service.call("login", CREDS, ALICE)
+        self.assertNotIn("progress", str(caught.exception).lower())
+
+    def test_a_successful_login_settles_owner_and_secrets_together(self):
+        # The race this guards would leave one settled and the other not.
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        self.assertEqual(service.owner.uid, ALICE.uid)
+        self.assertEqual(service._secrets, [CREDS["password"]])
+        self.assertFalse(service._authenticating)
+
+    def test_a_failed_login_settles_nothing_and_forgets_its_password(self):
+        class FailingFake(FakeBackend):
+            def login(self, account, user, password, sms_code=None, send_sms=False):
+                raise Talk2MError("Incorrect account, user or password.")
+
+        service = daemon.Service(backend_factory=lambda: FailingFake())
+        with self.assertRaises(Talk2MError):
+            service.call("login", CREDS, ALICE)
+        self.assertIsNone(service.owner)
+        self.assertEqual(service._secrets, [])
+        self.assertFalse(service._authenticating)
+
+    def test_a_two_step_challenge_does_not_claim_ownership(self):
+        # two_step_required is not a successful login; nobody owns the session yet,
+        # and the password must stay scrubbed for the retry.
+        service = daemon.Service(backend_factory=lambda: FakeBackend(fail_at="login"))
+        result = service.call("login", CREDS, ALICE)
+        self.assertEqual(result["status"], "two_step_required")
+        self.assertIsNone(service.owner)
+        self.assertFalse(service._authenticating)
+        # The client will resend this same password with an smsCode; forgetting
+        # it here would leave that retry's scrub list empty for no reason.
+        self.assertEqual(service._secrets, [CREDS["password"]])
+
+    def test_a_pending_two_step_password_survives_another_users_login(self):
+        # A is mid-challenge, so their password must stay scrubbed. B logging in
+        # must not wipe it out of the list.
+        service = daemon.Service(backend_factory=lambda: FakeBackend(fail_at="login"))
+        result = service.call("login", CREDS, ALICE)
+        self.assertEqual(result["status"], "two_step_required")
+        self.assertIn(CREDS["password"], service._secrets)
+        service.call("login", dict(CREDS, password="bobs-password"), BOB)
+        self.assertIn(CREDS["password"], service._secrets,
+                      "a pending two-step password must stay scrubbed")
+        self.assertIn("bobs-password", service._secrets)
+
+    def test_logout_clears_every_secret(self):
+        service = daemon.Service(backend_factory=lambda: FakeBackend(fail_at="login"))
+        service.call("login", CREDS, ALICE)                    # two-step, password kept
+        service.call("login", dict(CREDS, password="second"), ALICE)
+        service.call("logout", {}, ALICE)
+        self.assertEqual(service._secrets, [])
+
+
+class ReadAccessTests(unittest.TestCase):
+    def setUp(self):
+        self.service = make_service()
+        self.service.call("login", CREDS, ALICE)
+
+    def test_status_and_hello_stay_open_to_anyone(self):
+        # A non-owner needs to learn that someone else holds the session.
+        self.assertEqual(self.service.call("hello", {}, BOB)["owner"], ALICE.uid)
+        self.assertIn("state", self.service.call("status", {}, BOB))
+
+    def test_account_data_is_owner_only(self):
+        for method, params in (("fleet", {}), ("logs", {}), ("dump", {})):
+            with self.assertRaises(Talk2MError, msg="%s was readable by a non-owner" % method):
+                self.service.call(method, params, BOB)
+
+    def test_the_owner_can_still_read_all_of_it(self):
+        self.assertTrue(self.service.call("fleet", {}, ALICE))
+        self.assertIsInstance(self.service.call("logs", {}, ALICE), list)
+        self.assertIn("meta", self.service.call("dump", {}, ALICE))
+
+    def test_a_non_owner_sees_the_state_but_not_which_site(self):
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        seen = self.service.call("status", {}, BOB)
+        self.assertEqual(seen["state"], "connected")
+        self.assertIsNone(seen["device"], "a non-owner must not learn the site")
+        self.assertIsNone(seen["gateway"])
+        self.assertEqual(seen["routes"], [])
+
+    def test_a_non_owner_gets_the_same_keys_as_the_owner(self):
+        # Front-ends are built against one status shape; withholding values must
+        # not become withholding keys.
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        self.assertEqual(set(self.service.call("status", {}, BOB)),
+                         set(self.service.call("status", {}, ALICE)))
+
+    def test_the_owner_still_sees_everything(self):
+        self.service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        seen = self.service.call("status", {}, ALICE)
+        self.assertEqual(seen["device"]["name"], "MACHINE-042")
+        self.assertTrue(seen["routes"])
+
+    def test_a_non_owner_cannot_disconnect_or_log_out_the_session(self):
+        for method in ("disconnect", "logout"):
+            with self.assertRaises(Talk2MError, msg="%s was allowed" % method):
+                self.service.call(method, {}, BOB)
+
+    def test_subscribe_is_owner_only(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        with self.assertRaises(Talk2MError):
+            service.subscribe(BOB)
+        self.assertIsInstance(service.subscribe(ALICE), daemon.Subscriber)
+
+    def test_a_subscription_does_not_survive_the_session(self):
+        # A former owner keeping the connection open must not receive the next
+        # owner's stream -- it names the customer site and its network.
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        stale = service.subscribe(ALICE)
+        service.call("logout", {}, ALICE)
+        service.call("login", dict(CREDS, password="bobs-password"), BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        self.assertIsNone(stale.get(0), "a stale subscriber received the new session's events")
+
+    def test_a_stale_subscriber_does_not_pin_the_reaper(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        service.subscribe(ALICE)
+        service.call("logout", {}, ALICE)
+        service.call("login", CREDS, ALICE)
+        now[0] += 10 ** 6
+        self.assertTrue(service.reap_if_idle(), "a detached subscriber still pinned the reaper")
+
+    def test_the_reaper_also_detaches_subscribers(self):
+        now = [1000.0]
+        service = make_service(idle_timeout=60, clock=lambda: now[0])
+        service.call("login", CREDS, ALICE)
+        stale = service.subscribe(ALICE)
+        service.remove_subscriber(stale)          # so the reaper is not pinned
+        now[0] += 61
+        self.assertTrue(service.reap_if_idle())
+        service.call("login", CREDS, BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        self.assertIsNone(stale.get(0))
 
 
 if __name__ == "__main__":
@@ -958,6 +1185,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import unittest
 
 from catchfree import daemon, rpc
@@ -982,6 +1210,7 @@ class SocketTestCase(unittest.TestCase):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(self.path)
         self.addCleanup(sock.close)
+        sock.settimeout(5)
         return sock.makefile("rw", buffering=1, encoding="utf-8", newline="\n")
 
     def send(self, fh, request_id, method, params=None):
@@ -1024,6 +1253,14 @@ class ProtocolTests(SocketTestCase):
         self.assertTrue(self.send(first, 1, "login", CREDS)["ok"])
         self.assertTrue(self.send(second, 1, "fleet")["ok"])
 
+    def test_an_oversized_frame_is_refused_without_buffering_it(self):
+        fh = self.client()
+        fh.write("x" * (rpc.MAX_LINE + 1000))
+        fh.flush()
+        frame = rpc.decode(fh.readline())
+        self.assertFalse(frame["ok"])
+        self.assertEqual(frame["error"]["code"], "BadFrame")
+
 
 class LifecycleOverSocketTests(SocketTestCase):
     def test_connect_and_disconnect(self):
@@ -1045,6 +1282,7 @@ class LifecycleOverSocketTests(SocketTestCase):
 
 class SubscribeTests(SocketTestCase):
     def test_events_stream_while_requests_still_work(self):
+        from catchfree.session import STEPS
         fh = self.client()
         self.send(fh, 1, "login", CREDS)
         fh.write(rpc.encode(rpc.request(2, "subscribe")))
@@ -1052,16 +1290,70 @@ class SubscribeTests(SocketTestCase):
         self.assertTrue(rpc.decode(fh.readline())["ok"])
         fh.write(rpc.encode(rpc.request(3, "connect", {"device": "MACHINE-042"})))
         fh.flush()
-        events, response = [], None
-        while response is None:
+        # Events and the response share one connection and are produced by two
+        # threads, so a response may legitimately arrive before events the same
+        # request caused. Read until both have shown up.
+        seen, response = set(), None
+        deadline = time.time() + 5
+        while (response is None or not set(STEPS).issubset(seen)) and time.time() < deadline:
             frame = rpc.decode(fh.readline())
             if "event" in frame:
-                events.append(frame["event"]["step"])
+                seen.add(frame["event"]["step"])
             else:
                 response = frame
-        self.assertTrue(response["ok"], "the request must still be answered")
+        self.assertIsNotNone(response, "no response arrived")
+        self.assertTrue(response["ok"])
+        self.assertTrue(set(STEPS).issubset(seen), "missing steps: %s" % (set(STEPS) - seen))
+
+    def test_a_subscriber_sees_events_caused_by_another_connection(self):
+        # This is what the pump thread is for: the watching connection is idle
+        # and the events it receives come from another connection's request.
         from catchfree.session import STEPS
-        self.assertTrue(set(STEPS).issubset(set(events)))
+        watcher = self.client()
+        self.send(watcher, 1, "login", CREDS)
+        watcher.write(rpc.encode(rpc.request(2, "subscribe")))
+        watcher.flush()
+        self.assertTrue(rpc.decode(watcher.readline())["ok"])
+        actor = self.client()
+        self.assertTrue(self.send(actor, 1, "connect", {"device": "MACHINE-042"})["ok"])
+        seen = set()
+        deadline = time.time() + 5
+        while not set(STEPS).issubset(seen) and time.time() < deadline:
+            frame = rpc.decode(watcher.readline())
+            if "event" in frame:
+                seen.add(frame["event"]["step"])
+        self.assertTrue(set(STEPS).issubset(seen), "missing steps: %s" % (set(STEPS) - seen))
+
+    def test_a_non_owner_cannot_subscribe(self):
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        # Pretend the session belongs to somebody else.
+        self.service._owner = daemon.Peer(pid=1, uid=os.getuid() + 1, gid=0)
+        frame = self.send(fh, 2, "subscribe")
+        self.assertFalse(frame["ok"], "a non-owner must not get the event stream")
+        self.assertTrue(self.send(fh, 3, "hello")["ok"], "connection should survive")
+
+    def test_a_client_can_subscribe_again_after_the_session_ends(self):
+        # Logging out detaches the subscription server-side; the same connection
+        # must be able to attach a new one rather than silently receiving nothing.
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        self.assertTrue(self.send(fh, 2, "subscribe")["ok"])
+        self.assertTrue(self.send(fh, 3, "logout")["ok"])
+        self.send(fh, 4, "login", CREDS)
+        self.assertTrue(self.send(fh, 5, "subscribe")["ok"], "could not re-attach")
+        fh.write(rpc.encode(rpc.request(6, "connect", {"device": "MACHINE-042"})))
+        fh.flush()
+        from catchfree.session import STEPS
+        seen, response = set(), None
+        deadline = time.time() + 5
+        while (response is None or not set(STEPS).issubset(seen)) and time.time() < deadline:
+            frame = rpc.decode(fh.readline())
+            if "event" in frame:
+                seen.add(frame["event"]["step"])
+            else:
+                response = frame
+        self.assertTrue(set(STEPS).issubset(seen), "the new subscription received nothing")
 
 
 class PermissionTests(SocketTestCase):
