@@ -797,17 +797,52 @@ class ReadAccessTests(unittest.TestCase):
         now[0] += 10 ** 6
         self.assertTrue(service.reap_if_idle(), "a detached subscriber still pinned the reaper")
 
-    def test_the_reaper_also_detaches_subscribers(self):
+    def test_subscribe_checks_and_attaches_atomically(self):
+        # If the check and the append are separate acquisitions, a logout landing
+        # between them attaches a subscriber to a session nobody authorized.
+        import threading
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        barrier = threading.Barrier(2, timeout=5)
+
+        def logout_soon():
+            barrier.wait()
+            service.call("logout", {}, ALICE)
+
+        helper = threading.Thread(target=logout_soon, daemon=True)
+        helper.start()
+        barrier.wait()
+        try:
+            sub = service.subscribe(ALICE)
+        except Talk2MError:
+            sub = None          # lost the race cleanly, which is the correct outcome
+        else:
+            # subscribe() attaches under the same lock as the ownership check
+            # (Fix 1), so if it did not raise, the attach already happened at
+            # the moment it returned. Checking this only after the concurrent
+            # logout has also fully finished (it unconditionally clears
+            # _subscribers on the way out, same as any other logout) would
+            # make this branch impossible to observe rather than racy.
+            self.assertIn(sub, service._subscribers,
+                          "subscribe returned a subscriber that was not attached")
+        helper.join(5)
+        service.call("login", dict(CREDS, password="bobs"), BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        if sub is not None:
+            self.assertIsNone(sub.get(0),
+                              "a subscription attached around a logout saw the next session")
+
+    def test_a_subscriber_pins_the_reaper_until_the_client_goes(self):
+        # The reaper never has subscribers to clear, because one subscriber is
+        # enough to stop it. They go when the connection does, or at logout.
         now = [1000.0]
         service = make_service(idle_timeout=60, clock=lambda: now[0])
         service.call("login", CREDS, ALICE)
-        stale = service.subscribe(ALICE)
-        service.remove_subscriber(stale)          # so the reaper is not pinned
+        sub = service.subscribe(ALICE)
         now[0] += 61
-        self.assertTrue(service.reap_if_idle())
-        service.call("login", CREDS, BOB)
-        service.call("connect", {"device": "MACHINE-042"}, BOB)
-        self.assertIsNone(stale.get(0))
+        self.assertFalse(service.reap_if_idle(), "a watcher should stop the reaper")
+        service.remove_subscriber(sub)
+        self.assertTrue(service.reap_if_idle(), "with the watcher gone it should reap")
 
 
 if __name__ == "__main__":
@@ -822,83 +857,6 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'catchfree.daemon'`
 - [ ] **Step 3: Write `catchfree/daemon.py` (state object only)**
 
 ```python
-"""The privileged service: owns the Talk2M session and the tunnel.
-
-Runs as root because creating a tap device and writing the route table need
-CAP_NET_ADMIN. Nothing else here needs privilege, and nothing outside the standard
-library is imported -- see the dependency boundary in CLAUDE.md.
-
-The daemon is a thin skin over the Backend interface rather than a reimplementation
-of it: the methods it exposes on the socket are Backend's methods, so production
-wraps DirectBackend and tests wrap FakeBackend.
-"""
-
-import queue
-import threading
-import time
-from typing import NamedTuple
-
-from . import rpc
-from . import __version__
-from .backend import DirectBackend, idle_status
-from .errors import Fault, Talk2MError
-from .session import State
-
-DEFAULT_SOCKET = "/run/catchfree/sock"
-IDLE_TIMEOUT = 1800          # 30 minutes with no tunnel and no activity
-EVENT_QUEUE = 256            # per connection
-
-METHODS = ("hello", "login", "fleet", "connect", "disconnect",
-           "status", "logs", "dump", "logout")
-
-
-class Peer(NamedTuple):
-    pid: int
-    uid: int
-    gid: int
-
-
-class Subscriber:
-    """A bounded mailbox for one connection.
-
-    put() never blocks and never raises: it runs on ConnectSession's pump thread,
-    the one draining openvpn's stdout, so a front-end that stops reading must lose
-    old events rather than stall the tunnel.
-    """
-
-    def __init__(self, maxsize=EVENT_QUEUE):
-        self._queue = queue.Queue(maxsize)
-        self.dropped = 0
-
-    def put(self, payload):
-        try:
-            self._queue.put_nowait(payload)
-            return
-        except queue.Full:
-            pass
-        try:
-            self._queue.get_nowait()
-        except queue.Empty:
-            pass
-        self.dropped += 1
-        try:
-            self._queue.put_nowait(payload)
-        except queue.Full:
-            pass
-
-    def get(self, timeout=None):
-        """The next payload, or None if nothing arrived in time."""
-        try:
-            return self._queue.get(timeout=timeout) if timeout else self._queue.get_nowait()
-        except queue.Empty:
-            return None
-
-
-def _event_frame(event):
-    return {"step": event.step, "status": event.status,
-            "message": event.message, "detail": event.detail}
-
-
 class Service:
     """Shared state: one Backend, one owner, one short-lived lock.
 
@@ -938,6 +896,25 @@ class Service:
         sub = Subscriber(maxsize)
         with self._lock:
             self._subscribers.append(sub)
+        return sub
+
+    def subscribe(self, peer, maxsize=EVENT_QUEUE):
+        """Attach an event stream. Owner only -- events name the customer site.
+
+        The stream carries device names, VPN endpoints, LAN subnets and raw
+        openvpn output, which is what do_logs refuses a non-owner and what
+        do_status withholds.
+
+        The check and the attach are one critical section on purpose: checking
+        under one acquisition and appending under another lets a session end in
+        between, and the subscription then belongs to a session nobody
+        authorized it against.
+        """
+        sub = Subscriber(maxsize)
+        with self._lock:
+            self._require_owner(peer)
+            self._subscribers.append(sub)
+            self._last_activity = self._clock()
         return sub
 
     def remove_subscriber(self, sub):
@@ -1106,6 +1083,11 @@ class Service:
         with self._lock:
             self._owner = None
             self._secrets = []
+            # A subscription is authorized against one session (subscribe()
+            # checks ownership once, at attach time), so it must not survive
+            # this session ending -- otherwise a former owner who keeps the
+            # connection open would go on receiving the next owner's stream.
+            self._subscribers = []
         return {"state": State.IDLE}
 
     # -- idle reaper
@@ -1119,6 +1101,9 @@ class Service:
         """
         with self._lock:
             backend, owner, watchers = self._backend, self._owner, len(self._subscribers)
+        # A subscribed client is exactly why the reaper never has subscribers
+        # to clear: this check refuses first, so the session-teardown below
+        # never runs while anyone is still watching.
         if backend is None or owner is None or watchers:
             return False
         if backend.status()["state"] != State.IDLE:
@@ -1130,6 +1115,197 @@ class Service:
             self._owner = None
             self._secrets = []
         return True
+
+
+def peer_credentials(sock):
+    """(pid, uid, gid) of whoever is on the other end.
+
+    SO_PEERCRED is the kernel's answer, not the client's claim, so it cannot be
+    forged. Group membership on the socket is the authorization boundary; this is
+    for telling the owner apart from everyone else, and for saying so in refusals.
+    """
+    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return Peer(*struct.unpack("3i", raw))
+
+
+class Handler(socketserver.StreamRequestHandler):
+    """One connection: requests in on this thread, events out on another."""
+
+    def handle(self):
+        self._write_lock = threading.Lock()
+        self._subscriber = None
+        self._closing = False
+        peer = peer_credentials(self.connection)
+        service = self.server.service
+        pump = None
+        try:
+            while True:
+                # Bounded read: rpc.decode checks the cap, but only once the line
+                # is already in memory. An unprivileged client sending an endless
+                # line with no newline would make this root process buffer without
+                # limit before that check ever ran.
+                line = self.rfile.readline(rpc.MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > rpc.MAX_LINE:
+                    self._send(rpc.fail(None, "BadFrame", "frame too large",
+                                        "frames are one JSON object per line"))
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    request_id, method, params = rpc.decode_request(line)
+                except rpc.FrameError as exc:
+                    self._send(rpc.fail(None, "BadFrame", str(exc),
+                                        "frames are one JSON object per line"))
+                    continue
+                if method == "subscribe":
+                    try:
+                        fresh = service.subscribe(peer)
+                    except Talk2MError as exc:
+                        fault = exc.fault
+                        self._send(rpc.fail(request_id,
+                                            fault.name if fault else "Error",
+                                            str(exc),
+                                            fault.hint if fault else ""))
+                    except Exception as exc:  # never take the daemon down for one client
+                        self._send(rpc.fail(request_id, "InternalError", str(exc), ""))
+                    else:
+                        # A subscription is authorized against one session; a
+                        # client that was detached (its session ended) must be
+                        # able to attach a fresh one rather than being stuck
+                        # with a permanently empty subscriber slot.
+                        stale, self._subscriber = self._subscriber, fresh
+                        if stale is not None:
+                            service.remove_subscriber(stale)
+                        if pump is None:
+                            pump = threading.Thread(target=self._pump,
+                                                    name="catchfree-events", daemon=True)
+                            pump.start()
+                        self._send(rpc.ok(request_id, {"subscribed": True}))
+                    continue
+                try:
+                    result = service.call(method, params, peer)
+                except Talk2MError as exc:
+                    fault = exc.fault
+                    self._send(rpc.fail(request_id,
+                                        fault.name if fault else "Error",
+                                        str(exc),
+                                        fault.hint if fault else ""))
+                except Exception as exc:      # never take the daemon down for one client
+                    self._send(rpc.fail(request_id, "InternalError", str(exc), ""))
+                else:
+                    self._send(rpc.ok(request_id, result))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            self._closing = True
+            if self._subscriber is not None:
+                service.remove_subscriber(self._subscriber)
+
+    def _send(self, frame):
+        try:
+            line = rpc.encode(frame)
+        except (TypeError, ValueError) as exc:
+            # Always answer. A client blocked on an id we never reply to is
+            # worse to diagnose than an error frame.
+            line = rpc.encode(rpc.fail(frame.get("id"), "InternalError",
+                                       "could not encode the response: %s" % exc, ""))
+        with self._write_lock:
+            try:
+                self.wfile.write(line.encode("utf-8"))
+                self.wfile.flush()
+            except (OSError, ValueError):
+                pass
+
+    def _pump(self):
+        # Reads self._subscriber fresh each iteration rather than closing over
+        # one instance, so it follows whatever the connection is currently
+        # subscribed to (including "nothing", after a logout detaches it) and
+        # picks up a replacement transparently if the client re-subscribes.
+        while not self._closing:
+            subscriber = self._subscriber
+            if subscriber is None:
+                time.sleep(0.2)
+                continue
+            payload = subscriber.get(timeout=0.2)
+            if payload is not None:
+                self._send(rpc.event(payload))
+
+
+class DaemonServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, socket_path, service):
+        self.service = service
+        super().__init__(socket_path, Handler)
+
+
+def serve(socket_path, service, group=None, mode=0o660):
+    """Bind the socket and return the server, not yet serving.
+
+    A stale socket from a crashed daemon would make bind fail, so it is removed
+    first -- systemd's RuntimeDirectory normally does this for us, but not when the
+    daemon is run by hand.
+    """
+    try:
+        os.unlink(socket_path)
+    except FileNotFoundError:
+        pass
+    previous_umask = os.umask(0o177)
+    try:
+        server = DaemonServer(socket_path, service)
+    finally:
+        os.umask(previous_umask)
+    if group:
+        try:
+            os.chown(socket_path, -1, grp.getgrnam(group).gr_gid)
+        except (KeyError, PermissionError) as exc:
+            print("warning: could not set group %s on %s: %s" % (group, socket_path, exc),
+                  file=sys.stderr)
+    os.chmod(socket_path, mode)
+    return server
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="catchfreed",
+                                     description="catchfree privileged service")
+    parser.add_argument("--socket", default=os.environ.get("CATCHFREE_SOCKET", DEFAULT_SOCKET))
+    parser.add_argument("--group", default=os.environ.get("CATCHFREE_GROUP", "catchfree"),
+                        help="group allowed to use the socket")
+    parser.add_argument("--server", default=os.environ.get("CATCHFREE_SERVER"),
+                        help="Talk2M account server override")
+    parser.add_argument("--idle-timeout", type=int, default=IDLE_TIMEOUT)
+    args = parser.parse_args(argv)
+
+    service = Service(backend_factory=lambda: DirectBackend(args.server),
+                      idle_timeout=args.idle_timeout)
+    server = serve(args.socket, service, group=args.group)
+    reaper = threading.Thread(target=_reap_forever, args=(service,), daemon=True)
+    reaper.start()
+    print("catchfreed listening on %s" % args.socket, file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
+
+
+def _reap_forever(service, interval=60):
+    while True:
+        time.sleep(interval)
+        try:
+            service.reap_if_idle()
+        except Exception as exc:
+            print("warning: idle reaper: %s" % exc, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 ```
 
 - [ ] **Step 4: Run to verify they pass**
@@ -1356,6 +1532,21 @@ class SubscribeTests(SocketTestCase):
         self.assertTrue(set(STEPS).issubset(seen), "the new subscription received nothing")
 
 
+class ErrorHandlingTests(SocketTestCase):
+    def test_an_unencodable_result_still_answers(self):
+        # Never leave a client blocked on an id that gets no reply.
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        original = self.service.do_status
+        self.service.do_status = lambda params, peer: {"bad": object()}
+        try:
+            frame = self.send(fh, 2, "status")
+        finally:
+            self.service.do_status = original
+        self.assertFalse(frame["ok"])
+        self.assertEqual(frame["error"]["code"], "InternalError")
+
+
 class PermissionTests(SocketTestCase):
     def test_the_socket_is_not_world_writable(self):
         mode = os.stat(self.path).st_mode & 0o777
@@ -1393,10 +1584,11 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         self._write_lock = threading.Lock()
+        self._subscriber = None
+        self._closing = False
         peer = peer_credentials(self.connection)
         service = self.server.service
-        subscriber = None
-        writer = None
+        pump = None
         try:
             while True:
                 # Bounded read: rpc.decode checks the cap, but only once the line
@@ -1420,18 +1612,27 @@ class Handler(socketserver.StreamRequestHandler):
                     continue
                 if method == "subscribe":
                     try:
-                        if subscriber is None:
-                            subscriber = service.subscribe(peer)
-                            writer = threading.Thread(target=self._pump, args=(subscriber,),
-                                                      name="catchfree-events", daemon=True)
-                            writer.start()
+                        fresh = service.subscribe(peer)
                     except Talk2MError as exc:
                         fault = exc.fault
                         self._send(rpc.fail(request_id,
                                             fault.name if fault else "Error",
                                             str(exc),
                                             fault.hint if fault else ""))
+                    except Exception as exc:  # never take the daemon down for one client
+                        self._send(rpc.fail(request_id, "InternalError", str(exc), ""))
                     else:
+                        # A subscription is authorized against one session; a
+                        # client that was detached (its session ended) must be
+                        # able to attach a fresh one rather than being stuck
+                        # with a permanently empty subscriber slot.
+                        stale, self._subscriber = self._subscriber, fresh
+                        if stale is not None:
+                            service.remove_subscriber(stale)
+                        if pump is None:
+                            pump = threading.Thread(target=self._pump,
+                                                    name="catchfree-events", daemon=True)
+                            pump.start()
                         self._send(rpc.ok(request_id, {"subscribed": True}))
                     continue
                 try:
@@ -1450,19 +1651,34 @@ class Handler(socketserver.StreamRequestHandler):
             pass
         finally:
             self._closing = True
-            if subscriber is not None:
-                service.remove_subscriber(subscriber)
+            if self._subscriber is not None:
+                service.remove_subscriber(self._subscriber)
 
     def _send(self, frame):
+        try:
+            line = rpc.encode(frame)
+        except (TypeError, ValueError) as exc:
+            # Always answer. A client blocked on an id we never reply to is
+            # worse to diagnose than an error frame.
+            line = rpc.encode(rpc.fail(frame.get("id"), "InternalError",
+                                       "could not encode the response: %s" % exc, ""))
         with self._write_lock:
             try:
-                self.wfile.write(rpc.encode(frame).encode("utf-8"))
+                self.wfile.write(line.encode("utf-8"))
                 self.wfile.flush()
             except (OSError, ValueError):
                 pass
 
-    def _pump(self, subscriber):
-        while not getattr(self, "_closing", False):
+    def _pump(self):
+        # Reads self._subscriber fresh each iteration rather than closing over
+        # one instance, so it follows whatever the connection is currently
+        # subscribed to (including "nothing", after a logout detaches it) and
+        # picks up a replacement transparently if the client re-subscribes.
+        while not self._closing:
+            subscriber = self._subscriber
+            if subscriber is None:
+                time.sleep(0.2)
+                continue
             payload = subscriber.get(timeout=0.2)
             if payload is not None:
                 self._send(rpc.event(payload))
