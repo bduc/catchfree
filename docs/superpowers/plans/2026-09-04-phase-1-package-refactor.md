@@ -2842,6 +2842,14 @@ The key-parity test derives its expectation from `ConnectSession(api=None).statu
 hardcoding the nine names, so a future change to the real session's shape fails the fake immediately
 instead of letting it drift.
 
+A third round found the two still diverged in *when* status fields fill in — and that the real
+session was the one at fault. `ConnectSession` assigned `self._device` without publishing, so
+`status()["device"]` stayed `None` for the whole endpoint-and-tunnel window, up to a minute; the GUI
+card that names the device it is connecting to could not have worked. Fixed in `6b5979f` by
+publishing as soon as the device is resolved (this also closes the Minor logged against Task 5), and
+`FakeBackend` now fills `ifname`/`vpnIp` after the tunnel step, `gateway` after the device step, and
+the route fields after the route step, instead of jumping from empty to complete.
+
 - [ ] **Step 6: Commit**
 
 ```bash
