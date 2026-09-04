@@ -2818,6 +2818,27 @@ Expected: PASS, 10 tests.
 Run: `python3 -m unittest discover -s tests -t . -v`
 Expected: every test passes, output pristine.
 
+**Amendments from review.** The code above is the starting point; review found three ways the fake
+diverged from the backend it stands in for, all fixed in `7f161e9`. The shipped `talk2m/backend.py`
+is authoritative. Every one of these is a way a GUI built against the fake would work in development
+and break in the field, which is the one thing this fake exists to prevent:
+
+1. **One status schema everywhere.** `ConnectSession.status()` always returns nine keys. The fake
+   returned a bare `{"state", "device"}` until a connect succeeded, and `DirectBackend` returned that
+   same bare dict until a session existed — so `status()["routes"]` raised `KeyError` in some states
+   and not others. `idle_status()` now supplies the one shape both backends report when nothing is
+   connected.
+2. **The connecting state is observable.** The real session publishes `CONNECTING` before running the
+   sequence; the fake jumped straight from idle to connected, so a spinner or a disabled button could
+   never be exercised against it — despite `delay=` existing to simulate exactly that window.
+3. **A second connect is refused.** `ConnectSession` raises `already connected to <name>`; the fake
+   silently reassigned, so a double-connect bug in front-end code would surface only against
+   production.
+
+The key-parity test derives its expectation from `ConnectSession(api=None).status()` rather than
+hardcoding the nine names, so a future change to the real session's shape fails the fake immediately
+instead of letting it drift.
+
 - [ ] **Step 6: Commit**
 
 ```bash
