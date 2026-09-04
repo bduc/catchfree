@@ -1100,9 +1100,9 @@ class Handler(socketserver.StreamRequestHandler):
     """One connection: requests in on this thread, events out on another."""
 
     def handle(self):
+        self._write_lock = threading.Lock()
         peer = peer_credentials(self.connection)
         service = self.server.service
-        self._write_lock = threading.Lock()
         subscriber = None
         writer = None
         try:
@@ -1127,15 +1127,23 @@ class Handler(socketserver.StreamRequestHandler):
                                         "frames are one JSON object per line"))
                     continue
                 if method == "subscribe":
-                    if subscriber is None:
-                        subscriber = service.add_subscriber()
-                        writer = threading.Thread(target=self._pump, args=(subscriber,),
-                                                  name="catchfree-events", daemon=True)
-                        writer.start()
-                    self._send(rpc.ok(request_id, {"subscribed": True}))
+                    try:
+                        if subscriber is None:
+                            subscriber = service.subscribe(peer)
+                            writer = threading.Thread(target=self._pump, args=(subscriber,),
+                                                      name="catchfree-events", daemon=True)
+                            writer.start()
+                    except Talk2MError as exc:
+                        fault = exc.fault
+                        self._send(rpc.fail(request_id,
+                                            fault.name if fault else "Error",
+                                            str(exc),
+                                            fault.hint if fault else ""))
+                    else:
+                        self._send(rpc.ok(request_id, {"subscribed": True}))
                     continue
                 try:
-                    self._send(rpc.ok(request_id, service.call(method, params, peer)))
+                    result = service.call(method, params, peer)
                 except Talk2MError as exc:
                     fault = exc.fault
                     self._send(rpc.fail(request_id,
@@ -1144,6 +1152,8 @@ class Handler(socketserver.StreamRequestHandler):
                                         fault.hint if fault else ""))
                 except Exception as exc:      # never take the daemon down for one client
                     self._send(rpc.fail(request_id, "InternalError", str(exc), ""))
+                else:
+                    self._send(rpc.ok(request_id, result))
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -1156,7 +1166,7 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 self.wfile.write(rpc.encode(frame).encode("utf-8"))
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ValueError):
+            except (OSError, ValueError):
                 pass
 
     def _pump(self, subscriber):
@@ -1186,7 +1196,11 @@ def serve(socket_path, service, group=None, mode=0o660):
         os.unlink(socket_path)
     except FileNotFoundError:
         pass
-    server = DaemonServer(socket_path, service)
+    previous_umask = os.umask(0o177)
+    try:
+        server = DaemonServer(socket_path, service)
+    finally:
+        os.umask(previous_umask)
     if group:
         try:
             os.chown(socket_path, -1, grp.getgrnam(group).gr_gid)
