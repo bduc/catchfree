@@ -10,7 +10,6 @@ wraps DirectBackend and tests wrap FakeBackend.
 """
 
 import argparse
-import grp
 import os
 import queue
 import signal
@@ -26,9 +25,9 @@ from . import rpc
 from . import __version__
 from .backend import DirectBackend, idle_status
 from .errors import Fault, Talk2MError
+from .service import DEFAULT_SOCKET
 from .session import State
 
-DEFAULT_SOCKET = "/run/catchfree/sock"
 IDLE_TIMEOUT = 1800          # 30 minutes with no tunnel and no activity
 EVENT_QUEUE = 256            # per connection
 
@@ -564,6 +563,7 @@ def serve(socket_path, service, group=None, mode=0o660):
     finally:
         os.umask(previous_umask)
     if group:
+        import grp
         try:
             os.chown(socket_path, -1, grp.getgrnam(group).gr_gid)
         except (KeyError, PermissionError) as exc:

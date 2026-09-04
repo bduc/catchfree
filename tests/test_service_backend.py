@@ -4,11 +4,12 @@ import socket
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from catchfree import daemon
 from catchfree.backend import FakeBackend, idle_status
 from catchfree.errors import Talk2MError
-from catchfree.service import ServiceBackend, service_available
+from catchfree.service import ServiceBackend, service_available, service_probe
 
 
 class ServiceBackendTestCase(unittest.TestCase):
@@ -113,6 +114,21 @@ class AvailabilityTests(ServiceBackendTestCase):
 
     def test_not_available_when_the_socket_is_absent(self):
         self.assertFalse(service_available(os.path.join(self.dir, "nope")))
+
+    def test_probe_reports_up_and_down(self):
+        self.assertEqual(service_probe(self.path), "up")
+        self.assertEqual(service_probe(os.path.join(self.dir, "nope")), "down")
+
+    def test_probe_tells_denied_apart_from_down(self):
+        # A PermissionError means the socket exists and something is
+        # listening -- the service is fine, this caller just is not
+        # authorized (group membership not yet applied). That is a different
+        # fix than "nothing is listening here", so it must not collapse to
+        # the same "down" as a missing socket.
+        with mock.patch("socket.socket.connect", side_effect=PermissionError):
+            self.assertEqual(service_probe(self.path), "denied")
+            self.assertFalse(service_available(self.path),
+                             "service_available's truthiness must still work")
 
 
 class ReconnectionTests(ServiceBackendTestCase):

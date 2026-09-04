@@ -407,10 +407,14 @@ class ReadAccessTests(unittest.TestCase):
         proceed = threading.Event()
         original = service._require_owner
 
+        blocked = []
+
         def blocking_require_owner(peer):
             result = original(peer)
-            checking.set()
-            proceed.wait(5)
+            if not blocked:
+                blocked.append(True)
+                checking.set()
+                proceed.wait(5)
             return result
 
         service._require_owner = blocking_require_owner

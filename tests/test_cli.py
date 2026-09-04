@@ -223,6 +223,27 @@ class StatusTests(unittest.TestCase):
         self.assertIn("idle", out.getvalue())
 
 
+class DisconnectTests(unittest.TestCase):
+    def test_disconnect_exits_zero_and_calls_through(self):
+        calls = []
+
+        class RecordingBackend(FakeBackend):
+            def disconnect(self):
+                calls.append(True)
+                super().disconnect()
+
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None, service_up=None:
+                              RecordingBackend()):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                                 "--password", "p", "disconnect"])
+        self.assertEqual(code, 0)
+        self.assertIn("disconnected", err.getvalue())
+        self.assertTrue(calls, "cmd_disconnect did not call backend.disconnect()")
+
+
 class BackendSelectionTests(unittest.TestCase):
     def test_auto_uses_the_service_when_one_is_reachable(self):
         with mock.patch.object(cli, "service_available", return_value=True), \
@@ -294,6 +315,33 @@ class RootRequirementTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 cli.main(self._connect_args("auto"))
         self.assertEqual(caught.exception.code, 2)
+
+    def test_auto_names_the_group_fix_when_the_socket_denies_us(self):
+        # service_available collapses "denied" (the service is up, this user
+        # just is not in the group yet) and "down" (nobody home) to the same
+        # False. The gate must tell them apart rather than sending a user who
+        # only needs to log back in off to start a service that is already
+        # running.
+        err = io.StringIO()
+        with mock.patch.object(cli, "is_admin", return_value=False), \
+             mock.patch.object(cli, "service_available", return_value=False), \
+             mock.patch.object(cli, "service_probe", return_value="denied"), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(self._connect_args("auto"))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("catchfree group", err.getvalue())
+
+    def test_auto_still_says_start_it_when_the_socket_is_simply_down(self):
+        err = io.StringIO()
+        with mock.patch.object(cli, "is_admin", return_value=False), \
+             mock.patch.object(cli, "service_available", return_value=False), \
+             mock.patch.object(cli, "service_probe", return_value="down"), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(self._connect_args("auto"))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("start it", err.getvalue())
 
     def test_auto_with_root_and_no_service_runs_in_process(self):
         with mock.patch.object(cli, "is_admin", return_value=True), \

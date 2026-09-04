@@ -22,11 +22,15 @@ RestartSec=5
 # KillMode=mixed sends SIGTERM only to the main process, not to the openvpn and
 # ip children too -- the daemon's own SIGTERM handler tears those down itself
 # (disconnectDevice, closeUserTunnel, then stop openvpn) so Talk2M's account
-# state agrees with the tunnel actually being gone. TimeoutStopSec gives that
-# sequence, which is two Talk2M API calls plus an openvpn exit, room to finish
-# before systemd escalates to SIGKILL.
+# state agrees with the tunnel actually being gone. That teardown waits on the
+# same lock a connect in progress holds for the whole sequence -- up to 60s in
+# start_openvpn, another 60s in _wait_until_registered, plus connectDevice --
+# so TimeoutStopSec has to outlast a connect that is still running when the
+# stop is requested, not just the teardown itself. A fast teardown (nothing in
+# flight) still exits in a couple of seconds; this only stretches the worst
+# case before systemd escalates to SIGKILL.
 KillMode=mixed
-TimeoutStopSec=45
+TimeoutStopSec=180
 
 # The tunnel is the point, so the network capabilities stay. Everything else goes.
 NoNewPrivileges=yes

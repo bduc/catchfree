@@ -13,26 +13,44 @@ import threading
 
 from . import rpc
 from .backend import Backend, LoginResult
-from .daemon import DEFAULT_SOCKET
 from .errors import Fault, Talk2MError
 from .session import Event
+
+DEFAULT_SOCKET = "/run/catchfree/sock"
 
 
 def _service_error(message, hint):
     return Talk2MError(message, fault=Fault(None, "ServiceUnavailable", message, hint, ""))
 
 
-def service_available(socket_path=DEFAULT_SOCKET):
-    """True when something is listening and willing to talk to us."""
+def service_probe(socket_path=DEFAULT_SOCKET):
+    """Why service_available said what it said.
+
+    "up": something answered. "denied": the socket exists and is listening,
+    but connecting to it was refused -- the service is running fine, this
+    user just is not (yet) in the group that grants access, typically
+    because `usermod -aG catchfree` was run in this same login session and
+    has not taken effect. "down": anything else -- no socket, nobody home,
+    connection refused. service_available() collapses "denied" and "down"
+    to the same False, which is right for picking a backend but wrong for
+    telling a user what to do about it -- see main()'s auto root-check gate.
+    """
     try:
         # A context manager, so a failed connect() still closes the socket
         # instead of leaking the fd.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(2.0)
             sock.connect(socket_path)
-        return True
+        return "up"
+    except PermissionError:
+        return "denied"
     except OSError:
-        return False
+        return "down"
+
+
+def service_available(socket_path=DEFAULT_SOCKET):
+    """True when something is listening and willing to talk to us."""
+    return service_probe(socket_path) == "up"
 
 
 class _Slot:

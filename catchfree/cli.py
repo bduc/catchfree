@@ -11,11 +11,10 @@ import time
 import xmlrpc.client
 
 from .backend import DirectBackend, FakeBackend
-from .daemon import DEFAULT_SOCKET
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
-from .service import ServiceBackend, service_available
+from .service import DEFAULT_SOCKET, ServiceBackend, service_available, service_probe
 from .vpn import ECATCHER_TAP, IS_WINDOWS, is_admin
 
 DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".catchfree.json")
@@ -68,6 +67,8 @@ def build_parser():
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
     sub.add_parser("status", help="show the current connection").set_defaults(func=cmd_status)
+    sub.add_parser("disconnect", help="tear down the tunnel the service is holding") \
+        .set_defaults(func=cmd_disconnect)
     dump = sub.add_parser("dump", help="dump everything the API exposes as JSON")
     dump.add_argument("-o", "--output", help="write to a file instead of stdout")
     dump.add_argument("--full", action="store_true",
@@ -137,6 +138,11 @@ def cmd_status(backend, _args):
                                              status.get("ifname")))
     for net in status.get("routes") or []:
         print("  route %s" % net)
+
+
+def cmd_disconnect(backend, _args):
+    backend.disconnect()
+    print("disconnected", file=sys.stderr)
 
 
 def cmd_dump(backend, args):
@@ -226,6 +232,15 @@ def main(argv=None):
                      % ("an elevated shell (Run as Administrator)" if IS_WINDOWS else "root"))
     if args.cmd == "connect" and args.backend == "auto" \
             and not service_up and not is_admin():
+        # service_up alone cannot tell "nobody home" from "the service is right
+        # there but this user isn't authorized yet" -- both collapse to False.
+        # A second, narrow probe here (only reached once we already know we are
+        # about to refuse) tells them apart so the message points at the actual
+        # fix instead of at a service that is already running.
+        if service_probe(args.socket) == "denied":
+            parser.error("the catchfree service is running, but this user is not in the\n"
+                         "       catchfree group yet. Log out and back in to pick up a\n"
+                         "       fresh group membership (or run `newgrp catchfree`).")
         parser.error("connect needs root, or the catchfree service running.\n"
                      "       start it: sudo systemctl start catchfreed")
 

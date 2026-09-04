@@ -162,6 +162,28 @@ class FleetRowsTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "unknown")
 
 
+class ReloginTests(unittest.TestCase):
+    def test_a_second_login_re_attaches_instead_of_replacing_the_session(self):
+        # The daemon holds one DirectBackend and the CLI logs in on every run, so
+        # a second `catchfree status` must not build a new session: the old one is
+        # holding openvpn, the routes, and a device connected on the account.
+        backend, _api, sessions = make_backend()
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(len(sessions), 1, "a second login built a new session")
+
+    def test_a_different_user_is_refused_while_a_tunnel_is_up(self):
+        from catchfree.errors import Talk2MError
+        backend, _api, sessions = make_backend()
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        with self.assertRaises(Talk2MError):
+            backend.login("Acme", "someone-else", "hunter2")
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(backend.status()["state"], "connected")
+
+
 class ConnectTests(unittest.TestCase):
     def test_connect_delegates_to_the_session(self):
         backend, _api, sessions = make_backend()
