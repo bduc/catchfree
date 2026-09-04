@@ -8,6 +8,7 @@ without root, openvpn or Talk2M.
 import ipaddress
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -59,8 +60,7 @@ class ConnectSession:
 
     def __init__(self, api, on_event=None, tunnel_starter=None, route_applier=None,
                  local_nets=None, workdir_factory=None, openvpn_binary=None,
-                 cert_writer=None, cleanup=None, poll_interval=0.25, poll_timeout=60,
-                 tunnel_timeout=60):
+                 cert_writer=None, cleanup=None, poll_interval=0.25, poll_timeout=60):
         self.api = api
         self.state = State.IDLE
         self._on_event = on_event or (lambda event: None)
@@ -73,7 +73,6 @@ class ConnectSession:
         self._cleanup = cleanup or _default_cleanup
         self._poll_interval = poll_interval
         self._poll_timeout = poll_timeout
-        self._tunnel_timeout = tunnel_timeout
 
         self._device = None
         self._tunnel = None
@@ -93,22 +92,31 @@ class ConnectSession:
     # -- events
 
     def _emit(self, step, status, message, detail=""):
-        self._on_event(Event(step, status, message, detail))
+        try:
+            self._on_event(Event(step, status, message, detail))
+        except Exception as exc:
+            # A listener that raises must not kill the pump thread: nothing would
+            # drain openvpn's stdout after that, which is the freeze the pump
+            # exists to prevent.
+            print("warning: event listener failed: %s" % exc, file=sys.stderr)
 
     # -- public
 
     def status(self):
-        return {
-            "state": self.state,
-            "device": self._device,
-            "gateway": self._gateway,
-            "ifname": self._tunnel.ifname if self._tunnel else None,
-            "vpnIp": self._tunnel.vpn_ip if self._tunnel else None,
-            "routes": [str(net) for net in self._routes],
-            "routeMode": self._route_mode,
-            "conflict": str(self._conflict) if self._conflict else None,
-            "since": self._since,
-        }
+        """A snapshot. Safe to call from another thread while the tunnel dies."""
+        with self._lock:
+            tunnel = self._tunnel
+            return {
+                "state": self.state,
+                "device": dict(self._device) if self._device else None,
+                "gateway": self._gateway,
+                "ifname": tunnel.ifname if tunnel else None,
+                "vpnIp": tunnel.vpn_ip if tunnel else None,
+                "routes": [str(net) for net in self._routes],
+                "routeMode": self._route_mode,
+                "conflict": str(self._conflict) if self._conflict else None,
+                "since": self._since,
+            }
 
     def connect(self, device_id):
         with self._lock:
@@ -119,8 +127,7 @@ class ConnectSession:
             try:
                 return self._connect(device_id)
             except Exception:
-                self._teardown()
-                self.state = State.IDLE
+                self._teardown_to_idle()
                 raise
 
     def disconnect(self):
@@ -128,8 +135,7 @@ class ConnectSession:
             if self.state == State.IDLE:
                 return
             self.state = State.DISCONNECTING
-            self._teardown()
-            self.state = State.IDLE
+            self._teardown_to_idle()
 
     # -- the sequence
 
@@ -199,14 +205,20 @@ class ConnectSession:
                 return  # we are already tearing this down on purpose
             self._emit("tunnel", "fail", "openvpn exited (rc=%s)" % tunnel.poll())
             self.state = State.DISCONNECTING
-            self._teardown()
-            self.state = State.IDLE
+            self._teardown_to_idle()
 
     def _wait_until_registered(self):
         deadline = time.time() + self._poll_timeout
         while time.time() < deadline:
             if self.api.user_connection().get("connectionStatus") == STATUS_ONLINE:
                 return
+            tunnel = self._tunnel
+            if tunnel is not None and tunnel.poll() is not None:
+                self._emit("registered", "fail",
+                           "openvpn exited (rc=%s) before Talk2M saw the tunnel"
+                           % tunnel.poll())
+                raise Talk2MError(
+                    "openvpn exited (rc=%s) before Talk2M saw the tunnel" % tunnel.poll())
             time.sleep(self._poll_interval)
         self._emit("registered", "fail", "Talk2M never reported our tunnel as online")
         raise Talk2MError(
@@ -251,6 +263,13 @@ class ConnectSession:
 
     # -- teardown, in the order PROTOCOL.md section 3 step 8 gives
 
+    def _teardown_to_idle(self):
+        """Tear down and land in IDLE whatever happens on the way."""
+        try:
+            self._teardown()
+        finally:
+            self.state = State.IDLE
+
     def _teardown(self):
         for net in self._routes:
             try:
@@ -260,23 +279,33 @@ class ConnectSession:
         self._routes = []
 
         if self._connected_device_id is not None:
+            device_id, self._connected_device_id = self._connected_device_id, None
+            # Separate try blocks on purpose: PROTOCOL.md section 3 step 8 needs
+            # both calls, and a device that is already gone must not cost us the
+            # user tunnel -- that would stay registered on the account.
             try:
-                self.api.disconnect_device(self._connected_device_id)
-                self.api.close_user_tunnel()
-            except Talk2MError as exc:
+                self.api.disconnect_device(device_id)
+            except Exception as exc:
                 self._emit("device", "fail", "teardown warning: %s" % exc)
-            self._connected_device_id = None
+            try:
+                self.api.close_user_tunnel()
+            except Exception as exc:
+                self._emit("device", "fail", "teardown warning: %s" % exc)
 
         if self._tunnel is not None:
             self._tunnel.stop()
             self._tunnel = None
-        # Deliberately not joined: the pump may be blocked in read_line and is
+        # Deliberately not joined: the pump may be blocked in read_line() and is
         # about to see EOF, and joining while holding the lock it needs would
         # deadlock. It exits on its own, and finds _tunnel already None.
         self._pump = None
 
         if self._workdir is not None:
-            self._cleanup(self._workdir)
+            try:
+                self._cleanup(self._workdir)
+            except Exception as exc:
+                self._emit("tunnel", "fail",
+                           "could not remove %s: %s" % (self._workdir, exc))
             self._workdir = None
 
         self._device = None
