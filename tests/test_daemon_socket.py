@@ -175,6 +175,21 @@ class SubscribeTests(SocketTestCase):
         self.assertTrue(set(STEPS).issubset(seen), "the new subscription received nothing")
 
 
+class ErrorHandlingTests(SocketTestCase):
+    def test_an_unencodable_result_still_answers(self):
+        # Never leave a client blocked on an id that gets no reply.
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        original = self.service.do_status
+        self.service.do_status = lambda params, peer: {"bad": object()}
+        try:
+            frame = self.send(fh, 2, "status")
+        finally:
+            self.service.do_status = original
+        self.assertFalse(frame["ok"])
+        self.assertEqual(frame["error"]["code"], "InternalError")
+
+
 class PermissionTests(SocketTestCase):
     def test_the_socket_is_not_world_writable(self):
         mode = os.stat(self.path).st_mode & 0o777

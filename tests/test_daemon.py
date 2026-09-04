@@ -346,17 +346,52 @@ class ReadAccessTests(unittest.TestCase):
         now[0] += 10 ** 6
         self.assertTrue(service.reap_if_idle(), "a detached subscriber still pinned the reaper")
 
-    def test_the_reaper_also_detaches_subscribers(self):
+    def test_subscribe_checks_and_attaches_atomically(self):
+        # If the check and the append are separate acquisitions, a logout landing
+        # between them attaches a subscriber to a session nobody authorized.
+        import threading
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        barrier = threading.Barrier(2, timeout=5)
+
+        def logout_soon():
+            barrier.wait()
+            service.call("logout", {}, ALICE)
+
+        helper = threading.Thread(target=logout_soon, daemon=True)
+        helper.start()
+        barrier.wait()
+        try:
+            sub = service.subscribe(ALICE)
+        except Talk2MError:
+            sub = None          # lost the race cleanly, which is the correct outcome
+        else:
+            # subscribe() attaches under the same lock as the ownership check
+            # (Fix 1), so if it did not raise, the attach already happened at
+            # the moment it returned. Checking this only after the concurrent
+            # logout has also fully finished (it unconditionally clears
+            # _subscribers on the way out, same as any other logout) would
+            # make this branch impossible to observe rather than racy.
+            self.assertIn(sub, service._subscribers,
+                          "subscribe returned a subscriber that was not attached")
+        helper.join(5)
+        service.call("login", dict(CREDS, password="bobs"), BOB)
+        service.call("connect", {"device": "MACHINE-042"}, BOB)
+        if sub is not None:
+            self.assertIsNone(sub.get(0),
+                              "a subscription attached around a logout saw the next session")
+
+    def test_a_subscriber_pins_the_reaper_until_the_client_goes(self):
+        # The reaper never has subscribers to clear, because one subscriber is
+        # enough to stop it. They go when the connection does, or at logout.
         now = [1000.0]
         service = make_service(idle_timeout=60, clock=lambda: now[0])
         service.call("login", CREDS, ALICE)
-        stale = service.subscribe(ALICE)
-        service.remove_subscriber(stale)          # so the reaper is not pinned
+        sub = service.subscribe(ALICE)
         now[0] += 61
-        self.assertTrue(service.reap_if_idle())
-        service.call("login", CREDS, BOB)
-        service.call("connect", {"device": "MACHINE-042"}, BOB)
-        self.assertIsNone(stale.get(0))
+        self.assertFalse(service.reap_if_idle(), "a watcher should stop the reaper")
+        service.remove_subscriber(sub)
+        self.assertTrue(service.reap_if_idle(), "with the watcher gone it should reap")
 
 
 if __name__ == "__main__":

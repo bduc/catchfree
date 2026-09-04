@@ -128,11 +128,19 @@ class Service:
 
         The stream carries device names, VPN endpoints, LAN subnets and raw
         openvpn output, which is what do_logs refuses a non-owner and what
-        do_status withholds. It would be an odd door to leave open.
+        do_status withholds.
+
+        The check and the attach are one critical section on purpose: checking
+        under one acquisition and appending under another lets a session end in
+        between, and the subscription then belongs to a session nobody
+        authorized it against.
         """
-        self._require_owner(peer)
-        self._last_activity = self._clock()
-        return self.add_subscriber(maxsize)
+        sub = Subscriber(maxsize)
+        with self._lock:
+            self._require_owner(peer)
+            self._subscribers.append(sub)
+            self._last_activity = self._clock()
+        return sub
 
     def remove_subscriber(self, sub):
         with self._lock:
@@ -318,6 +326,9 @@ class Service:
         """
         with self._lock:
             backend, owner, watchers = self._backend, self._owner, len(self._subscribers)
+        # A subscribed client is exactly why the reaper never has subscribers
+        # to clear: this check refuses first, so the session-teardown below
+        # never runs while anyone is still watching.
         if backend is None or owner is None or watchers:
             return False
         if backend.status()["state"] != State.IDLE:
@@ -328,10 +339,6 @@ class Service:
         with self._lock:
             self._owner = None
             self._secrets = []
-            # Same reasoning as do_logout: a subscription is authorized
-            # against this session, so reaping the session must reap the
-            # subscription too, or a stale watcher outlives what it watched.
-            self._subscribers = []
         return True
 
 
@@ -386,6 +393,8 @@ class Handler(socketserver.StreamRequestHandler):
                                             fault.name if fault else "Error",
                                             str(exc),
                                             fault.hint if fault else ""))
+                    except Exception as exc:  # never take the daemon down for one client
+                        self._send(rpc.fail(request_id, "InternalError", str(exc), ""))
                     else:
                         # A subscription is authorized against one session; a
                         # client that was detached (its session ended) must be
@@ -420,11 +429,18 @@ class Handler(socketserver.StreamRequestHandler):
                 service.remove_subscriber(self._subscriber)
 
     def _send(self, frame):
+        try:
+            line = rpc.encode(frame)
+        except (TypeError, ValueError) as exc:
+            # Always answer. A client blocked on an id we never reply to is
+            # worse to diagnose than an error frame.
+            line = rpc.encode(rpc.fail(frame.get("id"), "InternalError",
+                                       "could not encode the response: %s" % exc, ""))
         with self._write_lock:
             try:
-                self.wfile.write(rpc.encode(frame).encode("utf-8"))
+                self.wfile.write(line.encode("utf-8"))
                 self.wfile.flush()
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError):
                 pass
 
     def _pump(self):
