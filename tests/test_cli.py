@@ -154,7 +154,7 @@ class ListOutputTests(unittest.TestCase):
     def test_a_dropped_tunnel_exits_one(self):
         # systemd Restart=on-failure and `until ... do` retry loops key on this.
         with mock.patch.object(cli, "make_backend",
-                              lambda name, server, socket_path=None: DroppingBackend()):
+                              lambda name, server, socket_path=None, service_up=None: DroppingBackend()):
             code, _out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
@@ -163,7 +163,7 @@ class ListOutputTests(unittest.TestCase):
 
     def test_ctrl_c_during_the_connect_sequence_is_not_a_traceback(self):
         with mock.patch.object(cli, "make_backend",
-                              lambda name, server, socket_path=None: InterruptingBackend()):
+                              lambda name, server, socket_path=None, service_up=None: InterruptingBackend()):
             code, _out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
@@ -179,7 +179,7 @@ class ListOutputTests(unittest.TestCase):
         # errors.py builds a hint for exactly this reason -- InvalidClient's
         # hint names the login trap. Nothing was printing it before this test.
         with mock.patch.object(cli, "make_backend",
-                              lambda name, server, socket_path=None: FaultyLoginBackend()):
+                              lambda name, server, socket_path=None, service_up=None: FaultyLoginBackend()):
             code, _out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 1)
@@ -190,7 +190,7 @@ class ListOutputTests(unittest.TestCase):
         # A script doing `connect X | while read line` blocks forever on a pipe
         # that never produces a line -- this is that line.
         with mock.patch.object(cli, "make_backend",
-                              lambda name, server, socket_path=None: ImmediatelyIdleBackend()):
+                              lambda name, server, socket_path=None, service_up=None: ImmediatelyIdleBackend()):
             _code, out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
@@ -278,6 +278,46 @@ class RootRequirementTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 cli.main(self._connect_args("direct"))
         self.assertEqual(caught.exception.code, 2)
+
+    def test_auto_needs_no_root_when_a_service_is_reachable(self):
+        with mock.patch.object(cli, "is_admin", return_value=False), \
+             mock.patch.object(cli, "service_available", return_value=True), \
+             mock.patch.object(cli, "make_backend", return_value=DroppingBackend()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(self._connect_args("auto"))
+        self.assertEqual(code, 1, "should reach the tunnel, not the root check")
+
+    def test_auto_needs_root_when_no_service_is_reachable(self):
+        with mock.patch.object(cli, "is_admin", return_value=False), \
+             mock.patch.object(cli, "service_available", return_value=False), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(self._connect_args("auto"))
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_auto_with_root_and_no_service_runs_in_process(self):
+        with mock.patch.object(cli, "is_admin", return_value=True), \
+             mock.patch.object(cli, "service_available", return_value=False), \
+             mock.patch.object(cli, "make_backend", return_value=DroppingBackend()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(self._connect_args("auto"))
+        self.assertEqual(code, 1)
+
+    def test_the_service_is_probed_once_per_invocation(self):
+        # Two probes can disagree, and the disagreement puts a non-root user into
+        # an in-process tunnel attempt.
+        with mock.patch.object(cli, "is_admin", return_value=True), \
+             mock.patch.object(cli, "service_available", return_value=True) as probe, \
+             mock.patch.object(cli, "make_backend", return_value=DroppingBackend()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(self._connect_args("auto"))
+        self.assertLessEqual(probe.call_count, 1,
+                             "the service was probed %d times" % probe.call_count)
+
+    def test_make_backend_does_not_probe_when_told(self):
+        with mock.patch.object(cli, "service_available") as probe:
+            cli.make_backend("auto", None, "/run/catchfree/sock", service_up=True)
+        probe.assert_not_called()
 
 
 if __name__ == "__main__":

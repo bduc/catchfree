@@ -82,21 +82,30 @@ def build_parser():
     return parser
 
 
-def make_backend(name, server, socket_path=DEFAULT_SOCKET):
+def make_backend(name, server, socket_path=DEFAULT_SOCKET, service_up=None):
     """Pick a backend.
 
     auto prefers the service, because it does not need root and its tunnel
     outlives this process. It falls back to direct so a bare box with no service
     installed still works.
+
+    `service_up`, when the caller already knows the answer (main() probes once
+    for its own root-check gate), is trusted instead of probing again here. Two
+    separate probes of the same socket can disagree -- the service restarting
+    in the gap between them -- and it is a non-root user who pays for that
+    disagreement, landing in an in-process tunnel attempt instead of the
+    intended "start the service or use root" message. Pass `None` to have this
+    function probe for itself, which is what every existing caller does.
     """
     if name == "fake":
         return FakeBackend()
     if name == "service":
         return ServiceBackend(socket_path)
+    if service_up is None:
+        service_up = service_available(socket_path)
     if name == "auto":
-        return ServiceBackend(socket_path) if service_available(socket_path) \
-            else DirectBackend(server)
-    if service_available(socket_path):
+        return ServiceBackend(socket_path) if service_up else DirectBackend(server)
+    if service_up:
         # Talk2M has never been tested with two concurrent logins on one account,
         # and the account has a session quota. Going behind the service's back is
         # a deliberate act, not a default.
@@ -202,15 +211,25 @@ def main(argv=None):
         parser.error("no credentials: set CATCHFREE_ACCOUNT/_USER/_PASSWORD, or write %s\n"
                      '       {"account": "...", "user": "...", "password": "..."}'
                      % args.credentials)
+    # Probed once, here, and threaded through everything that needs the answer.
+    # The root-check gate below and make_backend's own "auto" choice used to each
+    # open the socket themselves; two probes of the same socket can disagree if
+    # the service starts, stops, or restarts in the gap between them, and the
+    # disagreement is not symmetric -- it is a non-root user who slips past the
+    # root check and then lands in an in-process tunnel attempt, failing deep in
+    # TAP/route setup instead of getting the intended message.
+    service_up = None
+    if args.backend in ("auto", "direct"):
+        service_up = service_available(args.socket)
     if args.cmd == "connect" and args.backend == "direct" and not is_admin():
         parser.error("connect needs %s (TAP device and routes), or a running service"
                      % ("an elevated shell (Run as Administrator)" if IS_WINDOWS else "root"))
     if args.cmd == "connect" and args.backend == "auto" \
-            and not service_available(args.socket) and not is_admin():
+            and not service_up and not is_admin():
         parser.error("connect needs root, or the catchfree service running.\n"
                      "       start it: sudo systemctl start catchfreed")
 
-    backend = make_backend(args.backend, args.server or ACCOUNT_SERVER, args.socket)
+    backend = make_backend(args.backend, args.server or ACCOUNT_SERVER, args.socket, service_up)
     try:
         result = backend.login(account, user, password,
                                sms_code=args.sms_code, send_sms=args.send_sms)
