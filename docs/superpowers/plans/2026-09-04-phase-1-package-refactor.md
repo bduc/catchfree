@@ -3273,6 +3273,28 @@ Expected: the real fleet, in the same column layout as before the refactor. This
 run `connect` against production as part of this task** — it disconnects whoever that Talk2M user
 currently has connected. Phase 2 tests `connect` deliberately, once.
 
+**Amendments from review.** Review found five regressions against the retired client, fixed in
+`107bffc`. The shipped `talk2m/cli.py` is authoritative:
+
+1. **A dropped tunnel exits 1 again.** The wait loop returned cleanly when the session tore itself
+   down, so `main` returned 0. A `systemd Restart=on-failure`, an `until ... do` retry loop, or a
+   `&&` chain would have read a dead production tunnel as success. `cmd_connect` now raises when the
+   loop ends without a `KeyboardInterrupt`.
+2. **Ctrl-C during the connect sequence no longer tracebacks.** `backend.connect()` sat outside the
+   `try`, and `ConnectSession.connect` catches only `Exception`, so an interrupt during the endpoint,
+   tunnel or registration steps — up to two minutes of polling — escaped uncaught. The original
+   wrapped the whole sequence.
+3. **`FakeBackend` resolves a device by name or id**, mirroring `Talk2M.find_device`. It matched
+   integer ids only, so under `--backend fake` both `connect MACHINE-042` and `connect 1` failed —
+   leaving `cmd_connect` with no end-to-end coverage at the very commit that retires the original.
+4. **`list` prints `?` for an unmapped status**, as the original did. `fleet_rows` keeps the better
+   name `unknown` for the data layer and the GUI; only the CLI's rendering is pinned.
+5. **The login notice names the user again** (`logged in as user %s on account %s`). `LoginResult`
+   gained a `user_id` field to carry it.
+
+The header assertion was also tightened to compare the whole line, since splitting on whitespace made
+`"vpn ip"` two tokens and pinned no column widths at all.
+
 - [ ] **Step 9: Commit**
 
 ```bash
