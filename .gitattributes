@@ -1,0 +1,4 @@
+# The client is a Linux tool with a shebang: CRLF would break it with
+# "bad interpreter: /usr/bin/env python3^M". Keep LF in the working tree everywhere,
+# whatever core.autocrlf says on the machine doing the checkout.
+* text=auto eol=lf

@@ -1,0 +1,21 @@
+# Credentials -- never commit
+.talk2m.json
+*.env
+
+# Decompiled HMS code: local interoperability reference, not ours to redistribute.
+# Regenerate with CFR from an eCatcher install (see README).
+src/
+tools/
+
+# Captured session material (the pvk is an OpenVPN private key)
+*.ovpn
+*.crt
+*.key
+*.pem
+
+__pycache__/
+*.pyc
+talk2m.json
+
+# Brainstorming mockups
+.superpowers/
