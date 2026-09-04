@@ -167,6 +167,15 @@ class ConnectTests(SessionTestCase):
         self.assertTrue(tunnels[0].stopped)
         self.assertEqual(session.state, State.IDLE)
 
+    def test_a_failed_connect_device_still_closes_the_user_tunnel(self):
+        # Registration succeeded, so Talk2M has our tunnel; connectDevice failing
+        # does not release it. PROTOCOL.md section 3 step 8 lists it separately.
+        api = FakeApi(connect_error=Talk2MError("The Ewon is offline."))
+        session, _events, _tunnels, _routes = self.make_session(api)
+        with self.assertRaises(Talk2MError):
+            session.connect(1)
+        self.assertIn(("close_user_tunnel", None), api.calls)
+
     def test_a_keyboard_interrupt_mid_connect_still_tears_down(self):
         # connect() catches Exception, not BaseException -- a Ctrl-C landing
         # between steps must not skip teardown either, or the state is stuck at

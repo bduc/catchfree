@@ -33,6 +33,9 @@ PROTO_UDP, PROTO_TCP, PROTO_NAP = 0, 1, 2
 PROTO_NAMES = {PROTO_UDP: "udp", PROTO_TCP: "tcp", PROTO_NAP: "nap(stunnel)"}
 STATUS_ONLINE = 3
 
+# A hung Talk2M must not wedge a teardown that systemd is waiting on.
+RPC_TIMEOUT = float(os.environ.get("CATCHFREE_RPC_TIMEOUT", "30"))
+
 # Session.stop faults on a token that is already gone; that is not worth reporting.
 EXPECTED_LOGOUT_FAULTS = ("InvalidToken", "SessionExpired")
 
@@ -58,6 +61,11 @@ class _Transport(xmlrpc.client.SafeTransport):
 
     def __init__(self):
         super().__init__(context=make_ssl_context())
+
+    def make_connection(self, host):
+        connection = super().make_connection(host)
+        connection.timeout = RPC_TIMEOUT
+        return connection
 
     def send_headers(self, connection, headers):
         super().send_headers(connection, headers)

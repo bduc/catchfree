@@ -12,7 +12,7 @@ import time
 from typing import List, NamedTuple, Optional
 
 from . import dump as dump_module
-from .errors import Talk2MError
+from .errors import Fault, Talk2MError
 from .protocol import Talk2M
 from .session import ConnectSession, Event, State, STEPS
 
@@ -134,6 +134,17 @@ class DirectBackend(Backend):
     # -- session
 
     def login(self, account, user, password, sms_code=None, send_sms=False):
+        if self._session is not None and self._session.status()["state"] != State.IDLE:
+            if (account, user) == (self._account, self._user):
+                # Re-attach. Replacing the session would orphan the tunnel it holds:
+                # openvpn still running, routes still installed, and Talk2M never
+                # told to disconnect the device.
+                return LoginResult("ok", fleet_rows(self._api.startup), None,
+                                   self._api.user_id)
+            raise Talk2MError(
+                "a tunnel is already up as %s" % self._user,
+                fault=Fault(None, "SessionBusy", "a tunnel is already up as %s" % self._user,
+                            "disconnect it before logging in as someone else", ""))
         info = self._api.login(user, password, account, sms_code=sms_code, send_sms=send_sms)
         two_step = info.get("twoStepAuthenticationInfo")
         if two_step:
@@ -221,6 +232,8 @@ class FakeBackend(Backend):
         self._sms_sent = False
         self._connected = None
         self._status = idle_status()
+        self._account = None
+        self._user = None
 
     # -- events
 
@@ -238,6 +251,15 @@ class FakeBackend(Backend):
     # -- session
 
     def login(self, account, user, password, sms_code=None, send_sms=False):
+        if self._logged_in and self._status["state"] != State.IDLE:
+            if (account, user) == (self._account, self._user):
+                # Re-attach, mirroring DirectBackend: replacing what we're
+                # holding would orphan the simulated tunnel.
+                return LoginResult("ok", self.fleet(), user_id=77)
+            raise Talk2MError(
+                "a tunnel is already up as %s" % self._user,
+                fault=Fault(None, "SessionBusy", "a tunnel is already up as %s" % self._user,
+                            "disconnect it before logging in as someone else", ""))
         if self._fail_at == "login" and not sms_code and not self._sms_sent:
             self._sms_sent = True
             return LoginResult("two_step_required", [], {
@@ -246,6 +268,7 @@ class FakeBackend(Backend):
                 "isWrongTwoStepAuthenticationCode": False,
             })
         self._logged_in = True
+        self._account, self._user = account, user
         return LoginResult("ok", self.fleet(), user_id=77)
 
     def _require_login(self):

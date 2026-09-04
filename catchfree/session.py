@@ -99,6 +99,7 @@ class ConnectSession:
         self._route_mode = "none"
         self._conflict = None
         self._connected_device_id = None
+        self._tunnel_registered = False
         self._since = None
         # Teardown can be entered from the caller's thread (disconnect) or from
         # the log pump (openvpn died). Reentrant, because _connect's failure
@@ -200,6 +201,7 @@ class ConnectSession:
 
         self._emit("registered", "start", "Waiting for Talk2M to see the tunnel")
         self._wait_until_registered()
+        self._tunnel_registered = True
         self._emit("registered", "ok", "Talk2M sees the tunnel")
 
         self._emit("device", "start", "Connecting %s" % device["name"])
@@ -325,13 +327,17 @@ class ConnectSession:
 
         if self._connected_device_id is not None:
             device_id, self._connected_device_id = self._connected_device_id, None
-            # Separate try blocks on purpose: PROTOCOL.md section 3 step 8 needs
-            # both calls, and a device that is already gone must not cost us the
-            # user tunnel -- that would stay registered on the account.
             try:
                 self.api.disconnect_device(device_id)
             except Exception as exc:
                 self._emit("device", "fail", "teardown warning: %s" % exc)
+
+        if self._tunnel_registered:
+            # Tracked separately from _connected_device_id: _wait_until_registered
+            # succeeding means Talk2M already has our user tunnel even if
+            # connectDevice never did (an offline Ewon, say), and PROTOCOL.md
+            # section 3 step 8 lists closeUserTunnel as its own call.
+            self._tunnel_registered = False
             try:
                 self.api.close_user_tunnel()
             except Exception as exc:

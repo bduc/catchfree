@@ -61,6 +61,24 @@ class LoginTests(unittest.TestCase):
         other_client = daemon.Peer(pid=999, uid=ALICE.uid, gid=ALICE.gid)
         self.assertTrue(service.call("fleet", {}, other_client))
 
+    def test_a_second_login_does_not_orphan_a_live_tunnel(self):
+        # The CLI logs in on every invocation, so `catchfree status` in a second
+        # terminal must not replace the session holding the tunnel.
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        service.call("login", CREDS, ALICE)
+        self.assertEqual(service.call("status", {}, ALICE)["state"], "connected",
+                         "the second login dropped the live tunnel")
+
+    def test_a_login_under_different_credentials_is_refused_while_connected(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        with self.assertRaises(Talk2MError):
+            service.call("login", dict(CREDS, user="someone-else"), ALICE)
+        self.assertEqual(service.call("status", {}, ALICE)["state"], "connected")
+
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -85,6 +103,15 @@ class LifecycleTests(unittest.TestCase):
     def test_logout_clears_the_owner(self):
         self.service.call("logout", {}, ALICE)
         self.assertIsNone(self.service.owner)
+
+    def test_logout_forgets_the_previous_owners_event_log(self):
+        service = make_service()
+        service.call("login", CREDS, ALICE)
+        service.call("connect", {"device": "MACHINE-042"}, ALICE)
+        service.call("logout", {}, ALICE)
+        service.call("login", dict(CREDS, password="bobs"), BOB)
+        self.assertEqual(service.call("logs", {}, BOB), [],
+                         "the new owner can read the previous owner's events")
 
     def test_logs_come_back_as_frames_not_namedtuples(self):
         self.service.call("connect", {"device": "MACHINE-042"}, ALICE)

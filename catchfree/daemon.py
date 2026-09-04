@@ -116,6 +116,11 @@ class Service:
         with self._lock:
             return self._owner
 
+    def secrets(self):
+        """A snapshot of what must not leave the process."""
+        with self._lock:
+            return list(self._secrets)
+
     # -- subscribers
 
     def add_subscriber(self, maxsize=EVENT_QUEUE):
@@ -173,20 +178,20 @@ class Service:
     def _require_owner(self, peer):
         with self._lock:
             owner = self._owner
-        if owner is None:
-            raise Talk2MError(
-                "not logged in",
-                fault=Fault(None, "NotLoggedIn", "not logged in",
-                            "run `catchfree list` first, which logs the service in", ""))
-        if peer.uid != owner.uid:
-            raise Talk2MError(
-                "uid %d holds this session (pid %d)" % (owner.uid, owner.pid),
-                fault=Fault(None, "SessionHeld",
-                            "uid %d holds this session (pid %d)" % (owner.uid, owner.pid),
-                            "Talk2M allows one device per user, so a second person cannot "
-                            "take it over. Ask them to disconnect, or use another Talk2M user.",
-                            ""))
-        return self._backend
+            if owner is None:
+                raise Talk2MError(
+                    "not logged in",
+                    fault=Fault(None, "NotLoggedIn", "not logged in",
+                                "run `catchfree list` first, which logs the service in", ""))
+            if peer.uid != owner.uid:
+                raise Talk2MError(
+                    "uid %d holds this session (pid %d)" % (owner.uid, owner.pid),
+                    fault=Fault(None, "SessionHeld",
+                                "uid %d holds this session (pid %d)" % (owner.uid, owner.pid),
+                                "Talk2M allows one device per user, so a second person cannot "
+                                "take it over. Ask them to disconnect, or use another Talk2M user.",
+                                ""))
+            return self._backend
 
     def _forget(self, password):
         """Drop one password from the scrub list, if it is still there.
@@ -314,6 +319,11 @@ class Service:
             # this session ending -- otherwise a former owner who keeps the
             # connection open would go on receiving the next owner's stream.
             self._subscribers = []
+            # And the backend itself must not survive either: its _log deque
+            # holds up to LOG_LIMIT events from this session -- device names,
+            # VPN endpoints, LAN subnets -- and the next owner's logs() would
+            # otherwise return them, re-scrubbed against the wrong secrets.
+            self._backend = None
         return {"state": State.IDLE}
 
     # -- shutdown
@@ -376,6 +386,9 @@ class Service:
             # survive -- otherwise it would go on receiving the next owner's
             # device names, VPN endpoints and LAN subnets.
             self._subscribers = []
+            # Same reasoning as do_logout: the backend's own event log must not
+            # survive into the next owner's session either.
+            self._backend = None
         return True
 
 
@@ -490,6 +503,12 @@ class Handler(socketserver.StreamRequestHandler):
                 service.remove_subscriber(self._subscriber)
 
     def _send(self, frame):
+        # Nothing leaves the daemon without passing through scrub -- do_dump is
+        # the one method carrying the certificate structure, and this is the
+        # only place its "PRIVATE KEY" backstop is guaranteed to run. Events are
+        # scrubbed a second time here; harmless, and _on_event still needs its
+        # own pass to protect in-process subscribers.
+        frame = rpc.scrub(frame, self.server.service.secrets())
         try:
             line = rpc.encode(frame)
         except (TypeError, ValueError) as exc:
