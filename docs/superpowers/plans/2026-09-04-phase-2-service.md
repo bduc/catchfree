@@ -323,17 +323,27 @@ def scrub(value, secrets):
     process that holds the password and the OpenVPN private key, and its clients
     are unprivileged.
     """
-    live = [s for s in secrets if s]
+    # Longest first: when one secret is a prefix of another, replacing the short one
+    # first leaves the tail of the long one in the clear.
+    live = sorted({str(s) for s in secrets if s}, key=len, reverse=True)
+
+    def clean(text):
+        if "PRIVATE KEY" in text:
+            return REDACTED
+        for secret in live:
+            text = text.replace(secret, REDACTED)
+        return text
 
     def walk(node):
         if isinstance(node, str):
-            if "PRIVATE KEY" in node:
-                return REDACTED
-            for secret in live:
-                node = node.replace(secret, REDACTED)
-            return node
+            return clean(node)
+        if isinstance(node, (bytes, bytearray)):
+            # Not JSON-serialisable anyway, and bytes is how key material arrives
+            # from a subprocess read without text=True.
+            return clean(node.decode("utf-8", "replace"))
         if isinstance(node, dict):
-            return {key: walk(item) for key, item in node.items()}
+            return {(clean(key) if isinstance(key, str) else key): walk(item)
+                    for key, item in node.items()}
         if isinstance(node, (list, tuple)):
             return [walk(item) for item in node]
         return node
@@ -1025,7 +1035,18 @@ class Handler(socketserver.StreamRequestHandler):
         subscriber = None
         writer = None
         try:
-            for line in self.rfile:
+            while True:
+                # Bounded read: rpc.decode checks the cap, but only once the line
+                # is already in memory. An unprivileged client sending an endless
+                # line with no newline would make this root process buffer without
+                # limit before that check ever ran.
+                line = self.rfile.readline(rpc.MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > rpc.MAX_LINE:
+                    self._send(rpc.fail(None, "BadFrame", "frame too large",
+                                        "frames are one JSON object per line"))
+                    break
                 if not line.strip():
                     continue
                 try:
@@ -1421,7 +1442,10 @@ class ServiceBackend(Backend):
 
     def _read_forever(self):
         try:
-            for line in self._rfile:
+            while True:
+                line = self._rfile.readline(rpc.MAX_LINE + 1)
+                if not line:
+                    break
                 try:
                     frame = rpc.decode(line)
                 except rpc.FrameError:
