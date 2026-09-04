@@ -11,9 +11,11 @@ import time
 import xmlrpc.client
 
 from .backend import DirectBackend, FakeBackend
+from .daemon import DEFAULT_SOCKET
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
+from .service import ServiceBackend, service_available
 from .vpn import ECATCHER_TAP, IS_WINDOWS, is_admin
 
 DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".catchfree.json")
@@ -58,9 +60,11 @@ def build_parser():
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--server", default=os.environ.get("CATCHFREE_SERVER"),
                         help="account server (default %s)" % ACCOUNT_SERVER)
-    parser.add_argument("--backend", choices=("auto", "direct", "fake"),
+    parser.add_argument("--backend", choices=("auto", "service", "direct", "fake"),
                         default=os.environ.get("CATCHFREE_BACKEND", "auto"),
-                        help="auto is direct until the service lands (phase 2)")
+                        help="auto prefers the service, falls back to direct")
+    parser.add_argument("--socket", default=os.environ.get("CATCHFREE_SOCKET", DEFAULT_SOCKET),
+                        help="path to the service socket (default %s)" % DEFAULT_SOCKET)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
     sub.add_parser("status", help="show the current connection").set_defaults(func=cmd_status)
@@ -78,9 +82,28 @@ def build_parser():
     return parser
 
 
-def make_backend(name, server):
+def make_backend(name, server, socket_path=DEFAULT_SOCKET):
+    """Pick a backend.
+
+    auto prefers the service, because it does not need root and its tunnel
+    outlives this process. It falls back to direct so a bare box with no service
+    installed still works.
+    """
     if name == "fake":
         return FakeBackend()
+    if name == "service":
+        return ServiceBackend(socket_path)
+    if name == "auto":
+        return ServiceBackend(socket_path) if service_available(socket_path) \
+            else DirectBackend(server)
+    if service_available(socket_path):
+        # Talk2M has never been tested with two concurrent logins on one account,
+        # and the account has a session quota. Going behind the service's back is
+        # a deliberate act, not a default.
+        print("warning: the catchfree service is running, but --backend direct was\n"
+              "         asked for. This opens a second Talk2M session on the same\n"
+              "         account, which is untested against the session quota.",
+              file=sys.stderr)
     return DirectBackend(server)
 
 
@@ -179,11 +202,15 @@ def main(argv=None):
         parser.error("no credentials: set CATCHFREE_ACCOUNT/_USER/_PASSWORD, or write %s\n"
                      '       {"account": "...", "user": "...", "password": "..."}'
                      % args.credentials)
-    if args.cmd == "connect" and args.backend != "fake" and not is_admin():
-        parser.error("connect needs %s (TAP device and routes)"
+    if args.cmd == "connect" and args.backend == "direct" and not is_admin():
+        parser.error("connect needs %s (TAP device and routes), or a running service"
                      % ("an elevated shell (Run as Administrator)" if IS_WINDOWS else "root"))
+    if args.cmd == "connect" and args.backend == "auto" \
+            and not service_available(args.socket) and not is_admin():
+        parser.error("connect needs root, or the catchfree service running.\n"
+                     "       start it: sudo systemctl start catchfreed")
 
-    backend = make_backend(args.backend, args.server or ACCOUNT_SERVER)
+    backend = make_backend(args.backend, args.server or ACCOUNT_SERVER, args.socket)
     try:
         result = backend.login(account, user, password,
                                sms_code=args.sms_code, send_sms=args.send_sms)

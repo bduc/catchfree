@@ -153,7 +153,8 @@ class ListOutputTests(unittest.TestCase):
 
     def test_a_dropped_tunnel_exits_one(self):
         # systemd Restart=on-failure and `until ... do` retry loops key on this.
-        with mock.patch.object(cli, "make_backend", lambda name, server: DroppingBackend()):
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None: DroppingBackend()):
             code, _out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
@@ -161,7 +162,8 @@ class ListOutputTests(unittest.TestCase):
         self.assertIn("the tunnel went down", err)
 
     def test_ctrl_c_during_the_connect_sequence_is_not_a_traceback(self):
-        with mock.patch.object(cli, "make_backend", lambda name, server: InterruptingBackend()):
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None: InterruptingBackend()):
             code, _out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
@@ -176,7 +178,8 @@ class ListOutputTests(unittest.TestCase):
     def test_a_fault_prints_its_hint_and_code(self):
         # errors.py builds a hint for exactly this reason -- InvalidClient's
         # hint names the login trap. Nothing was printing it before this test.
-        with mock.patch.object(cli, "make_backend", lambda name, server: FaultyLoginBackend()):
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None: FaultyLoginBackend()):
             code, _out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 1)
@@ -186,7 +189,8 @@ class ListOutputTests(unittest.TestCase):
     def test_connect_prints_a_readiness_line_on_stdout(self):
         # A script doing `connect X | while read line` blocks forever on a pipe
         # that never produces a line -- this is that line.
-        with mock.patch.object(cli, "make_backend", lambda name, server: ImmediatelyIdleBackend()):
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None: ImmediatelyIdleBackend()):
             _code, out, err = self._run(
                 ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p",
                  "connect", "MACHINE-042"])
@@ -217,6 +221,63 @@ class StatusTests(unittest.TestCase):
                              "--password", "p", "status"])
         self.assertEqual(code, 0)
         self.assertIn("idle", out.getvalue())
+
+
+class BackendSelectionTests(unittest.TestCase):
+    def test_auto_uses_the_service_when_one_is_reachable(self):
+        with mock.patch.object(cli, "service_available", return_value=True), \
+             mock.patch.object(cli, "ServiceBackend") as service:
+            backend = cli.make_backend("auto", None, "/run/catchfree/sock")
+        service.assert_called_once_with("/run/catchfree/sock")
+        self.assertIs(backend, service.return_value)
+
+    def test_auto_falls_back_to_direct_when_no_service(self):
+        from catchfree.backend import DirectBackend
+        with mock.patch.object(cli, "service_available", return_value=False):
+            self.assertIsInstance(cli.make_backend("auto", None, "/nope"), DirectBackend)
+
+    def test_service_is_not_silently_downgraded(self):
+        # Asking for the service and getting root-requiring direct instead would be
+        # a surprising escalation.
+        with mock.patch.object(cli, "service_available", return_value=False), \
+             mock.patch.object(cli, "ServiceBackend") as service:
+            cli.make_backend("service", None, "/nope")
+        service.assert_called_once_with("/nope")
+
+    def test_forcing_direct_while_a_service_runs_warns(self):
+        # Two concurrent Talk2M logins on one account is untested against a live
+        # session quota; it must not happen silently.
+        err = io.StringIO()
+        with mock.patch.object(cli, "service_available", return_value=True), \
+             redirect_stderr(err):
+            cli.make_backend("direct", None, "/run/catchfree/sock")
+        self.assertIn("warning", err.getvalue())
+        self.assertIn("second", err.getvalue().lower())
+
+    def test_fake_never_consults_the_socket(self):
+        with mock.patch.object(cli, "service_available",
+                               side_effect=AssertionError("should not be called")):
+            cli.make_backend("fake", None, "/run/catchfree/sock")
+
+
+class RootRequirementTests(unittest.TestCase):
+    def _connect_args(self, backend):
+        return ["--backend", backend, "--account", "A", "--user", "u",
+                "--password", "p", "connect", "MACHINE-042"]
+
+    def test_connect_through_the_service_does_not_need_root(self):
+        with mock.patch.object(cli, "is_admin", return_value=False), \
+             mock.patch.object(cli, "make_backend", return_value=DroppingBackend()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(self._connect_args("service"))
+        self.assertEqual(code, 1, "should reach the tunnel, not the root check")
+
+    def test_connect_direct_still_needs_root(self):
+        with mock.patch.object(cli, "is_admin", return_value=False), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(self._connect_args("direct"))
+        self.assertEqual(caught.exception.code, 2)
 
 
 if __name__ == "__main__":
