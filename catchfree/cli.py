@@ -202,8 +202,14 @@ def cmd_connect(backend, args):
         print("%s %s" % (STEP_GLYPH.get(event.status, " "), event.message), file=sys.stderr)
 
     backend.subscribe(render)
+    # Only true once connect() has actually handed us a tunnel (or raised mid
+    # sequence via Ctrl-C, which is ours to cancel). A refusal -- another
+    # tunnel already up -- must not tear that other tunnel down through the
+    # daemon's do_disconnect on the way out.
+    ours = False
     try:
         status = backend.connect(args.device)
+        ours = True
         up["tunnel"] = True
         print("\nconnected. Ctrl-C to disconnect.", file=sys.stderr)
         device = status.get("device") or {}
@@ -216,9 +222,13 @@ def cmd_connect(backend, args):
         # Exit non-zero so a supervisor or a retry loop sees a failure.
         raise Talk2MError("the tunnel went down")
     except KeyboardInterrupt:
+        # An interrupt during connect() cancels the attempt in flight, which is
+        # ours to cancel even though connect() never returned.
+        ours = True
         print("\ndisconnecting...", file=sys.stderr)
     finally:
-        backend.disconnect()
+        if ours:
+            backend.disconnect()
 
 
 def main(argv=None):

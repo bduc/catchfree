@@ -189,14 +189,17 @@ class ServiceBackend(Backend):
     def _read_forever(self, rfile):
         try:
             while True:
-                line = rfile.readline(rpc.MAX_LINE + 1)
+                # This is the response side of the socket -- a `dump` reply needs
+                # the larger of the two caps, not the one that bounds what a
+                # client may send the daemon.
+                line = rfile.readline(rpc.MAX_FRAME + 1)
                 if not line:
                     break
-                if len(line) > rpc.MAX_LINE:
+                if len(line) > rpc.MAX_FRAME:
                     self._reader_error = "the service sent a frame larger than the protocol allows"
                     break
                 try:
-                    frame = rpc.decode(line)
+                    frame = rpc.decode(line, limit=rpc.MAX_FRAME)
                 except rpc.FrameError:
                     continue
                 if "event" in frame:

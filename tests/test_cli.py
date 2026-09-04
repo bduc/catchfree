@@ -198,6 +198,26 @@ class ListOutputTests(unittest.TestCase):
         self.assertIn("connected. Ctrl-C to disconnect.", err)
         self.assertNotIn("connected MACHINE-042", err)
 
+    def test_a_refused_connect_does_not_tear_down_the_existing_tunnel(self):
+        # `catchfree connect PUMP-7` while MACHINE-042 is up must not disconnect
+        # MACHINE-042 on its way out.
+        disconnects = []
+
+        class Busy(FakeBackend):
+            def connect(self, device_id):
+                raise Talk2MError("already connected to MACHINE-042")
+
+            def disconnect(self):
+                disconnects.append(True)
+                super().disconnect()
+
+        with mock.patch.object(cli, "make_backend", return_value=Busy()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                             "--password", "p", "connect", "PUMP-7"])
+        self.assertEqual(code, 1)
+        self.assertEqual(disconnects, [], "it disconnected a tunnel it never opened")
+
 
 class ListRenderingTests(unittest.TestCase):
     def test_unknown_status_renders_as_a_question_mark(self):

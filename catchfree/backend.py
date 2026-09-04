@@ -391,7 +391,15 @@ class FakeBackend(Backend):
         }
 
     def logout(self):
-        self.disconnect()
+        # Guarded rather than unconditional: main()'s `finally: backend.release()`
+        # runs after every command, connect included, so a connect() this backend
+        # itself refused (nothing here ever became CONNECTED) must not still
+        # produce a disconnect() call on the way out -- the same "only tear down
+        # what this invocation opened" rule Fix 1 applies to cmd_connect's own
+        # cleanup, applied here too since release() reaches disconnect() by a
+        # different path.
+        if self._status["state"] != State.IDLE:
+            self.disconnect()
         self._logged_in = False
 
     def release(self):

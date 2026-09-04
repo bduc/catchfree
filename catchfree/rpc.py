@@ -10,13 +10,15 @@ import re
 
 from .dump import json_default
 
-# The cap exists because an unprivileged client is on the other end of this socket
-# and must not be able to make the root daemon buffer without limit. 16 MiB is the
-# size, not an arbitrary round number: `dump` is the one call that gets close to
-# it -- a fleet of a few hundred devices, with everything the API exposes for
-# each, serialises to roughly 2 MB -- so this leaves headroom for that to grow
-# well past what any real account has without moving the cap again.
-MAX_LINE = 16 << 20
+# What a client may send us. An unprivileged process is on the other end, so this
+# bounds what it can make a root daemon buffer. Requests are a few hundred bytes;
+# 1 MiB is generous headroom, not a size any real request approaches.
+MAX_LINE = 1 << 20
+# What we may send back. `dump` is the one call that gets close to it -- a fleet
+# of a few hundred devices, with everything the API exposes for each, serialises
+# to roughly 2 MB -- so this leaves headroom for that to grow well past what any
+# real account has without moving the cap again.
+MAX_FRAME = 16 << 20
 
 
 class FrameError(Exception):
@@ -51,9 +53,9 @@ def event(payload):
     return {"event": payload}
 
 
-def decode(line):
+def decode(line, limit=MAX_LINE):
     """A line from the wire -> a dict. Raises FrameError on anything else."""
-    if len(line) > MAX_LINE:
+    if len(line) > limit:
         raise FrameError("frame too large (%d characters)" % len(line))
     try:
         frame = json.loads(line)
@@ -67,6 +69,13 @@ def decode(line):
 def decode_request(line):
     """-> (id, method, params). Raises FrameError if it is not a request."""
     frame = decode(line)
+    request_id = frame.get("id")
+    if request_id is not None and not isinstance(request_id, (int, str)):
+        # The id is echoed straight back into the response and walked by
+        # scrub, which has no depth guard -- a deeply nested id (or anything
+        # else that is not a plain scalar) would otherwise blow the stack on
+        # its way out rather than on its way in.
+        raise FrameError("id must be null, an integer or a string")
     if "method" not in frame:
         raise FrameError("no method")
     method = frame["method"]
@@ -75,7 +84,7 @@ def decode_request(line):
     params = frame.get("params", {})
     if not isinstance(params, dict):
         raise FrameError("params is not an object")
-    return frame.get("id"), method, params
+    return request_id, method, params
 
 
 REDACTED = "[redacted]"
@@ -130,6 +139,12 @@ def scrub(value, secrets):
                     for key, item in node.items()}
         if isinstance(node, (list, tuple)):
             return [walk(item) for item in node]
-        return node
+        if node is None or isinstance(node, (int, float, bool)):
+            return node
+        # Anything else is about to be stringified by the encoder's default=, so
+        # stringify it here, where the scrub still applies. Using the same
+        # json_default the encoder uses keeps things like datetime rendering in
+        # their ISO form rather than str()'s different one.
+        return clean(json_default(node))
 
     return walk(value)

@@ -26,8 +26,10 @@ class EncodeTests(unittest.TestCase):
         self.assertIn("2026-09-04", line)
 
     def test_the_frame_cap_fits_a_real_dump(self):
-        # A few hundred devices dump to roughly 2 MB.
-        self.assertGreater(rpc.MAX_LINE, 4 << 20)
+        # A few hundred devices dump to roughly 2 MB. This is the outbound cap --
+        # what the daemon may send back -- not the inbound one, which bounds what
+        # an unprivileged client may make the daemon buffer.
+        self.assertGreater(rpc.MAX_FRAME, 4 << 20)
 
 
 class DecodeTests(unittest.TestCase):
@@ -69,6 +71,17 @@ class RequestTests(unittest.TestCase):
     def test_params_must_be_an_object(self):
         with self.assertRaises(rpc.FrameError):
             rpc.decode_request(rpc.encode({"id": 1, "method": "status", "params": [1]}))
+
+    def test_a_request_id_must_be_a_scalar(self):
+        # A deeply nested id is echoed into the response and walked by scrub.
+        nested = {"id": [[[[["deep"]]]]], "method": "status"}
+        with self.assertRaises(rpc.FrameError):
+            rpc.decode_request(rpc.encode(nested))
+
+    def test_the_inbound_cap_is_smaller_than_the_outbound_one(self):
+        # One bounds what an unprivileged client can make us buffer; the other has
+        # to fit a real dump.
+        self.assertLess(rpc.MAX_LINE, rpc.MAX_FRAME)
 
 
 class ResponseTests(unittest.TestCase):
@@ -149,6 +162,13 @@ class ScrubTests(unittest.TestCase):
         # A password of "a.c" must not match "abc". Guards the hazard the re.sub switch introduced.
         self.assertEqual(rpc.scrub("p=abc", ["a.c"]), "p=abc")
         self.assertEqual(rpc.scrub("p=a.c", ["a.c"]), "p=%s" % rpc.REDACTED)
+
+    def test_a_non_native_value_is_scrubbed_rather_than_passed_through(self):
+        class Wrapper:
+            def __str__(self):
+                return "pw is hunter2"
+
+        self.assertNotIn("hunter2", rpc.scrub({"note": Wrapper()}, ["hunter2"])["note"])
 
 
 if __name__ == "__main__":

@@ -197,7 +197,12 @@ class Service:
                 # in the gap between them. Leaving _owner set would lock every other
                 # uid out (and reap_if_idle() returns early when backend is None
                 # too, so it would never heal on its own); clear it here instead.
+                # Same reasoning as do_logout and reap_if_idle: a subscription or a
+                # secret authorized against this dead session must not survive into
+                # the next owner's, so all three go together here too.
                 self._owner = None
+                self._secrets = []
+                self._subscribers = []
                 raise Talk2MError(
                     "not logged in",
                     fault=Fault(None, "NotLoggedIn", "not logged in",
@@ -519,9 +524,15 @@ class Handler(socketserver.StreamRequestHandler):
         # only place its "PRIVATE KEY" backstop is guaranteed to run. Events are
         # scrubbed a second time here; harmless, and _on_event still needs its
         # own pass to protect in-process subscribers.
-        frame = rpc.scrub(frame, self.server.service.secrets())
+        #
+        # scrub() itself can now raise TypeError/ValueError: a value that is
+        # neither JSON-native nor stringifiable fails inside scrub's own attempt
+        # to convert it the way the encoder would (see rpc.scrub), so it has to
+        # share encode()'s except below rather than run ahead of it unguarded --
+        # otherwise that exception would escape _send entirely and take the
+        # connection down instead of answering with InternalError.
         try:
-            line = rpc.encode(frame)
+            line = rpc.encode(rpc.scrub(frame, self.server.service.secrets()))
         except (TypeError, ValueError) as exc:
             # Always answer. A client blocked on an id we never reply to is
             # worse to diagnose than an error frame.
