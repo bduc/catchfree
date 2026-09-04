@@ -280,8 +280,34 @@ implementation plan rather than one plan spanning all five.
 3. **GUI.** pywebview shell and the screens above, built against `FakeBackend`; live-verified once at
    the end.
 4. **Packaging.** zipapp, PyInstaller, `.deb`, systemd unit, desktop entry.
-5. **Windows.** Named pipe with a restrictive DACL, service registration, installer. Deferred; the
-   interfaces are designed for it but nothing blocks on it.
+5. **Windows.** Deferred; the interfaces are designed for it but nothing blocks on it. Two options,
+   and the second is probably the right one:
+
+   a. *Our own service* — named pipe with a restrictive DACL, service registration, installer.
+      Symmetric with Linux, standalone, but it is the largest single chunk of Windows work and it
+      means shipping a TAP driver.
+
+   b. *Drive eCatcher's `Talk2mVpnService`* — it already runs as SYSTEM, already owns the
+      `Talk2m-eCatcher` TAP adapter, already spawns and manages openvpn, and already has stunnel for
+      the NAP/443 fallback we have never implemented. `OpenVpnManager.java` shows the whole
+      interface: a loopback TCP socket whose port is read as a URI from
+      `<install>/conf/portused.txt`, a version handshake, then `start`, `shutdown`, `route add|del`,
+      `route broadcast on|off`, `route postconnect`. Speaking it means **no privileged code of ours
+      on Windows at all** — stronger than the Linux rule that our privileged process merely avoids
+      third-party imports.
+
+   Option (b)'s costs, all real:
+   - **It requires eCatcher to be installed.** Defensible on Windows specifically, where eCatcher is
+     the incumbent and our value-add is the CLI it does not have — but catchfree stops being
+     standalone there.
+   - **Contention.** One adapter, one openvpn. Commanding the service while a colleague has eCatcher
+     connected either fails or knocks them off. `warn_if_adapter_busy` already anticipates this.
+   - **A second undocumented surface to track.** The XML-RPC layer has `list` as its canary; this
+     protocol would need its own, and the version handshake means an eCatcher update can break it.
+   - **No authentication on that socket** — any local user can drive it, and the proxy password is
+     passed in clear text within the `start` command. HMS's model, inherited rather than chosen.
+
+   Neither option helps Linux, so this does not affect phase 2.
 
 ## Rule changes this work makes to CLAUDE.md
 
