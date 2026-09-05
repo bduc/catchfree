@@ -398,8 +398,8 @@
         });
       }
       state.loggedIn = true;
-      state.account = account || "dyndaco";
-      state.user = user || "bduc";
+      state.account = account || "demo-account";
+      state.user = user || "demo-user";
       refresh();
       return Promise.resolve({
         ok: true, rows: fleetRows(), userId: 77,
@@ -435,8 +435,8 @@
 
   function signIn() {
     state.loggedIn = true;
-    state.account = state.account || "dyndaco";
-    state.user = state.user || "bduc";
+    state.account = state.account || "demo-account";
+    state.user = state.user || "demo-user";
   }
 
   function reset() {
@@ -489,8 +489,8 @@
       break;
     case "login-error":
       state.nextLogin = "error";
-      fill("account", "dyndaco");
-      fill("user", "bduc");
+      fill("account", "demo-account");
+      fill("user", "demo-user");
       var error = document.getElementById("login-error");
       if (error) {
         error.textContent = "Incorrect account, user or password. All three have to "
@@ -500,8 +500,8 @@
       break;
     case "login-2fa":
       state.nextLogin = "twoStep";
-      fill("account", "dyndaco");
-      fill("user", "bduc");
+      fill("account", "demo-account");
+      fill("user", "demo-user");
       var twoStep = document.getElementById("two-step");
       var hint = document.getElementById("two-step-hint");
       if (hint) { hint.textContent = "Enter the code we sent to the number ending 42. Three tries left."; }
