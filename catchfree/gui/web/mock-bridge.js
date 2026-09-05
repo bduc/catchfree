@@ -313,8 +313,18 @@
     }
     if (state.statsBase === null) { state.statsBase = now(); }
     var elapsed = Math.max(0, now() - state.statsBase);
-    var rx = Math.floor(4096 + elapsed * 2600);
-    var tx = Math.floor(1024 + elapsed * 700);
+
+    /* A real remote-maintenance link is not a flat line: an engineer's session
+     * is mostly idle, punctuated by bursts when a file transfers or an HMI page
+     * loads. A constant rate here would make the sparklines render as a
+     * straight line, which looks identical to a broken sparkline -- so the
+     * fixture has to have shape or it cannot be reviewed. Deterministic, not
+     * random, so two screenshots of the same moment match. */
+    var burst = Math.max(0, Math.sin(elapsed / 6) + Math.sin(elapsed / 2.3) * 0.6);
+    var rxRate = 900 + burst * 11000;
+    var txRate = 300 + burst * 2200;
+    var rx = Math.floor(4096 + elapsed * 900 + burst * 9000);
+    var tx = Math.floor(1024 + elapsed * 300 + burst * 1800);
     var haveBaseline = state.sampled;
     state.sampled = true;
     return {
@@ -331,9 +341,11 @@
       // DirectBackend and FakeBackend answer them on the very first call.
       // Nulling them here would make the UI build a loading state that the
       // real bridge never produces.
-      rxRate: haveBaseline ? 2600 : null,
-      txRate: haveBaseline ? 700 : null,
-      rtt: 38.5 + (elapsed % 7),
+      rxRate: haveBaseline ? Math.round(rxRate) : null,
+      txRate: haveBaseline ? Math.round(txRate) : null,
+      // Latency wanders the way a 4G-backed site's does, and crosses the
+      // 150ms threshold occasionally so the colouring is exercised.
+      rtt: 38.5 + burst * 130 + Math.sin(elapsed / 3.7) * 12,
       loss: 0
     };
   }
