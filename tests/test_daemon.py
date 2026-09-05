@@ -342,7 +342,8 @@ class ReadAccessTests(unittest.TestCase):
         self.assertIn("state", self.service.call("status", {}, BOB))
 
     def test_account_data_is_owner_only(self):
-        for method, params in (("fleet", {}), ("logs", {}), ("dump", {})):
+        for method, params in (("fleet", {}), ("logs", {}), ("dump", {}),
+                               ("stats", {})):
             with self.assertRaises(Talk2MError, msg="%s was readable by a non-owner" % method):
                 self.service.call(method, params, BOB)
 
