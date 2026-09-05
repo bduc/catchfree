@@ -29,8 +29,12 @@ var ui = {
   fleetKey: null    // what the rows were last built from; see renderFleet
 };
 
-var LOG_LIMIT = 500;   // matches backend.LOG_LIMIT
-var DASH = "—";   // what a null reads as
+var LOG_LIMIT = 500;      // matches backend.LOG_LIMIT
+// Escaped rather than written literally: these files are loaded from file://,
+// where a script's encoding is inherited rather than declared, and a mojibake
+// dash in every empty field is a bad way to find that out.
+var DASH = "\u2014";        // em dash: what a null reads as
+var MIDDOT = " \u00b7 ";    // separator inside one field
 
 // -- tiny DOM helpers ---------------------------------------------------
 
@@ -65,13 +69,21 @@ function fact(label, v) {
  * Bridge object over pywebview's js_api in the app. pywebview publishes its
  * api object asynchronously and announces it with "pywebviewready", so a page
  * that renders at DOMContentLoaded can be earlier than the bridge it needs. */
+function adopt() {
+  if (!window.catchfree && window.pywebview && window.pywebview.api) {
+    window.catchfree = window.pywebview.api;
+  }
+  return Boolean(window.catchfree);
+}
+
 function bridgeReady() {
-  if (window.catchfree) { return Promise.resolve(); }
+  // Checked before the listener goes on, not only inside it: pywebviewready
+  // can have fired already, and a listener added afterwards never hears it --
+  // which would leave an empty window waiting for an event that is past.
+  if (adopt()) { return Promise.resolve(); }
   return new Promise(function (resolve) {
     window.addEventListener("pywebviewready", function () {
-      if (!window.catchfree && window.pywebview && window.pywebview.api) {
-        window.catchfree = window.pywebview.api;
-      }
+      adopt();
       resolve();
     }, { once: true });
   });
@@ -248,7 +260,7 @@ function fleetRow(row) {
 
   var note = row.description || "";
   if (row.status !== "online" && row.status !== "offline") {
-    note = note ? row.status + " · " + note : row.status;
+    note = note ? row.status + MIDDOT + note : row.status;
   }
 
   button.appendChild(node("span", "dot"));
@@ -270,6 +282,10 @@ function sourceOf(step) {
 
 function renderLogs() {
   var body = el("log-body");
+  // Follow the tail only if the reader is already at it. Yanking someone back
+  // down mid-connect, while they are reading the line that just scrolled past,
+  // is the one thing a log pane must not do.
+  var atTail = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
   var frag = document.createDocumentFragment();
   for (var i = 0; i < ui.logs.length; i++) {
     var evt = ui.logs[i];
@@ -281,7 +297,7 @@ function renderLogs() {
   }
   body.textContent = "";
   body.appendChild(frag);
-  body.scrollTop = body.scrollHeight;
+  if (atTail) { body.scrollTop = body.scrollHeight; }
 }
 
 function logLine(evt) {
@@ -304,7 +320,10 @@ window.catchfreeEvent = function (evt) {
   } else if (evt.status === "start" && evt.step === ui.steps[0]) {
     ui.lastFail = null;   // a new attempt has begun; the old failure is history
   }
-  refresh();
+  // An event can land before the bridge is in hand (the mock's own hooks can
+  // push one at any time). Keep the line either way; just do not go asking a
+  // bridge that is not there yet for a snapshot.
+  if (window.catchfree) { refresh(); }
 };
 
 // -- wiring -------------------------------------------------------------
@@ -351,7 +370,9 @@ function wire() {
   /* An out-of-band "the world changed, re-read it" signal, for anything that
    * changes state without an Event to announce it. The browser mock uses it to
    * pose the UI for screenshots. */
-  window.addEventListener("catchfree:refresh", function () { refresh(); });
+  window.addEventListener("catchfree:refresh", function () {
+    if (window.catchfree) { refresh(); }
+  });
 }
 
 function start() {

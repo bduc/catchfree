@@ -134,7 +134,9 @@
         id: 4000 + i,
         name: name,
         sn: String(16 + (i % 8)) + pad(1 + ((i * 7) % 52), 2) + "-" + pad(i + 11, 4),
-        description: TOWNS[i % TOWNS.length] + " · " + DUTIES[i % DUTIES.length],
+        // "\u00b7" rather than a literal middle dot: loaded from file://,
+        // a script inherits its encoding instead of declaring one.
+        description: TOWNS[i % TOWNS.length] + " \u00b7 " + DUTIES[i % DUTIES.length],
         lanIp: lanIpFor(i),
         subnetMask: "255.255.255.0",
         vpnIp: null,
