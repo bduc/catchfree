@@ -66,7 +66,10 @@ def build_parser():
                         help="path to the service socket (default %s)" % DEFAULT_SOCKET)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
-    sub.add_parser("status", help="show the current connection").set_defaults(func=cmd_status)
+    status = sub.add_parser("status", help="show the current connection")
+    status.add_argument("--stats", action="store_true",
+                        help="also show traffic counters and latency")
+    status.set_defaults(func=cmd_status)
     sub.add_parser("disconnect", help="tear down the tunnel the service is holding") \
         .set_defaults(func=cmd_disconnect)
     sub.add_parser("logout", help="end the Talk2M session (the service keeps running)") \
@@ -134,7 +137,28 @@ def cmd_list(backend, _args):
               % (row["id"], row["name"], row.get("vpnIp") or "-", lan, status))
 
 
-def cmd_status(backend, _args):
+def format_bytes(value):
+    """Human-readable byte count. `None` (not measured) renders as "-", never "0".
+
+    The unit is chosen on the value rounded to the one decimal place actually
+    printed, not on the raw float -- 1048575 bytes is 1023.999... KiB, and
+    printing that unrounded would pick "KiB" and then display "1024.0 KiB",
+    a magnitude that has already spilled into the next unit up.
+    """
+    if value is None:
+        return "-"
+    scaled = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if unit == "TiB" or round(scaled, 1) < 1024:
+            return "%d B" % scaled if unit == "B" else "%.1f %s" % (scaled, unit)
+        scaled /= 1024.0
+
+
+def format_rate(value):
+    return "-" if value is None else "%s/s" % format_bytes(value)
+
+
+def cmd_status(backend, args):
     status = backend.status()
     device = status.get("device")
     if not device:
@@ -144,6 +168,14 @@ def cmd_status(backend, _args):
                                              status.get("ifname")))
     for net in status.get("routes") or []:
         print("  route %s" % net)
+    if args.stats:
+        st = backend.stats()
+        print("  traffic  in %s (%s)  out %s (%s)" % (
+            format_bytes(st["rxBytes"]), format_rate(st["rxRate"]),
+            format_bytes(st["txBytes"]), format_rate(st["txRate"])))
+        if st["rtt"] is not None:
+            loss = "-" if st["loss"] is None else "%.1f" % st["loss"]
+            print("  latency  %.1f ms  loss %s%%" % (st["rtt"], loss))
 
 
 def cmd_disconnect(backend, _args):

@@ -283,6 +283,101 @@ class StatusTests(unittest.TestCase):
         self.assertIn("idle", out.getvalue())
 
 
+class FormatBytesTests(unittest.TestCase):
+    """Pins format_bytes' unit boundaries.
+
+    The brief's version mislabels values that round up to the next unit at
+    one decimal place -- 1048575 bytes is 1023.999... KiB, which displays as
+    "1024.0 KiB" if the unit decision is made on the un-rounded value. That
+    is a lie: 1024.0 of any unit belongs to the next unit up.
+    """
+
+    def test_none_is_a_dash_not_zero(self):
+        self.assertEqual(cli.format_bytes(None), "-")
+
+    def test_zero_bytes(self):
+        self.assertEqual(cli.format_bytes(0), "0 B")
+
+    def test_just_under_a_kibibyte_stays_in_bytes(self):
+        self.assertEqual(cli.format_bytes(1023), "1023 B")
+
+    def test_exactly_a_kibibyte(self):
+        self.assertEqual(cli.format_bytes(1024), "1.0 KiB")
+
+    def test_exactly_a_mebibyte(self):
+        self.assertEqual(cli.format_bytes(1048576), "1.0 MiB")
+
+    def test_one_byte_short_of_a_mebibyte_does_not_misprint_the_unit(self):
+        # 1048575 bytes rounds to "1024.0" at one decimal place; the unit
+        # printed alongside it must be the one that magnitude actually
+        # belongs to (MiB), not the one it was dividing down from (KiB).
+        self.assertEqual(cli.format_bytes(1048575), "1.0 MiB")
+
+    def test_above_a_tebibyte(self):
+        self.assertEqual(cli.format_bytes(2 * 1024 ** 4), "2.0 TiB")
+
+
+class FormatRateTests(unittest.TestCase):
+    def test_none_is_a_dash_not_zero(self):
+        self.assertEqual(cli.format_rate(None), "-")
+
+    def test_appends_per_second(self):
+        self.assertEqual(cli.format_rate(1536), "1.5 KiB/s")
+
+
+class ConnectedStatsBackend(FakeBackend):
+    """A tunnel that is already up, with a fixed clock so stats() is exact."""
+
+    def __init__(self):
+        super().__init__(clock=lambda: 1000.0)
+
+    def status(self):
+        return dict(super().status(), state="connected",
+                    device={"name": "MACHINE-042", "id": 42},
+                    gateway="10.219.12.30", ifname="tap0",
+                    routes=["192.168.1.50/32"])
+
+
+class StatusStatsTests(unittest.TestCase):
+    def _run(self, backend, argv_tail):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "make_backend", return_value=backend), \
+             redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                             "--password", "p", "status"] + list(argv_tail))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_stats_is_off_by_default(self):
+        _code, out, _err = self._run(ConnectedStatsBackend(), [])
+        self.assertNotIn("traffic", out)
+        self.assertNotIn("latency", out)
+
+    def test_stats_adds_nothing_when_idle(self):
+        code, out, _err = self._run(FakeBackend(), ["--stats"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "idle")
+
+    def test_stats_prints_the_traffic_line_when_connected(self):
+        _code, out, _err = self._run(ConnectedStatsBackend(), ["--stats"])
+        lines = out.splitlines()
+        self.assertIn("connected to MACHINE-042 via 10.219.12.30 dev tap0", lines)
+        self.assertIn("  traffic  in 4.0 KiB (-)  out 1.0 KiB (-)", lines)
+
+    def test_a_fresh_sampler_renders_the_missing_baseline_rate_as_a_dash_not_zero(self):
+        # The first stats() call after connecting has totals but no elapsed
+        # baseline to difference a rate from -- exactly what a single
+        # `status --stats` invocation hits, since it builds a fresh backend.
+        _code, out, _err = self._run(ConnectedStatsBackend(), ["--stats"])
+        traffic_line = [l for l in out.splitlines() if "traffic" in l][0]
+        self.assertIn("(-)", traffic_line)
+        self.assertNotIn("0 B/s", traffic_line)
+        self.assertNotIn("0.0 B/s", traffic_line)
+
+    def test_stats_prints_latency_when_measured(self):
+        _code, out, _err = self._run(ConnectedStatsBackend(), ["--stats"])
+        self.assertIn("  latency  38.5 ms  loss 0.0%", out.splitlines())
+
+
 class DisconnectTests(unittest.TestCase):
     def test_disconnect_exits_zero_and_calls_through(self):
         # This FakeBackend is never connected, so there is nothing to disconnect --
