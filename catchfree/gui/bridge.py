@@ -51,7 +51,18 @@ _EVENT_QUEUE_SIZE = 256
 # will not wait for it either, at process exit.
 _PUMP_JOIN_TIMEOUT = 2.0
 
-# Sentinel telling _drain to stop, distinct from any real Event.
+# How often _drain's queue.get() gives up and re-checks the closed flag, when
+# the queue is otherwise idle. This is the fallback for a lost stop sentinel
+# (see _STOP and close()'s docstring): a producer can win the race for the
+# queue slot _stop_pump frees for _STOP, dropping the sentinel silently, so
+# shutdown cannot depend on it alone. Bounded well under _PUMP_JOIN_TIMEOUT so
+# a lost sentinel costs close() a short extra wait, never the full join
+# timeout, and small enough that it does not delay ordinary event delivery
+# (queue.get(timeout=...) still returns immediately once an item is queued).
+_DRAIN_POLL_INTERVAL = 0.1
+
+# Sentinel telling _drain to stop, distinct from any real Event. Best-effort
+# only -- see _DRAIN_POLL_INTERVAL above for what backs up its loss.
 _STOP = object()
 
 # The shape every failed write returns, documented as data rather than only
@@ -133,8 +144,19 @@ def _diagnostic(where, exc, *secrets):
     `secrets`, when given, are stripped first -- same contract as _error --
     so a backend bug that happens to echo a password or SMS code back in its
     exception text cannot put it on stderr either.
+
+    Built with str(exc), like _error(), NOT %r/repr(). repr() escapes
+    backslashes, quotes and control characters in the exception's message
+    before the redaction below ever runs, so a literal str.replace of the
+    raw secret silently fails to match its own escaped form -- a password
+    with a backslash, a newline, or a quote would reach stderr readable,
+    just backslash-escaped. str(exc) carries the message unescaped, exactly
+    like the text `secret` itself is in, so the same literal replace that
+    already works for the returned envelope works here too. The exception's
+    class name is still included, so a bug is still identifiable, just not
+    via repr().
     """
-    text = "%s: %r" % (where, exc)
+    text = "%s: %s: %s" % (where, type(exc).__name__, exc)
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[redacted]")
@@ -161,6 +183,21 @@ class Bridge(object):
     solves the same problem for the socket protocol -- and a single
     dedicated pump thread (_drain) is the only thing that ever calls
     on_event.
+
+    `_closed` (a threading.Event) is the one piece of state close() and
+    _push share, and it does double duty. First, once set, _push becomes a
+    no-op: there is no unsubscribe on the Backend interface (by design --
+    out of scope here), so the backend keeps calling _push for the rest of
+    this Bridge's life, including after close(); without this flag that
+    would keep filling a queue nobody drains any more, for no reason, and
+    keep this object reachable through the backend's own subscriber list.
+    Second, _drain's own wait loop polls it as a fallback: the normal
+    shutdown signal is the _STOP sentinel put on the queue, but that put is
+    itself a best-effort, non-blocking one (see _stop_pump), so a producer
+    can win the race for the freed slot and the sentinel can be dropped
+    silently. `_lock` guards only `_pump` and the close/idempotency
+    transition -- a plain, short critical section, never held across a call
+    into the backend or into on_event.
     """
 
     ERROR_ENVELOPE = ERROR_ENVELOPE
@@ -173,6 +210,8 @@ class Bridge(object):
         self._fleet = []
         self._queue = None
         self._pump = None
+        self._closed = threading.Event()
+        self._lock = threading.Lock()
         if on_event is not None:
             self._queue = queue.Queue(_EVENT_QUEUE_SIZE)
             self._pump = threading.Thread(target=self._drain,
@@ -187,6 +226,14 @@ class Bridge(object):
         class docstring -- so this has to return immediately no matter what
         on_event does downstream.
 
+        A no-op once closed: there is no unsubscribe (see the class
+        docstring), so this keeps getting called for the rest of the
+        process's life once a session has been released. Checked first, and
+        without the lock -- reading a threading.Event is already safe from
+        any thread, and this must add no cost to the hot path (this runs on
+        the thread draining openvpn's stdout, potentially once per log line)
+        for the overwhelmingly common case of "not closed".
+
         Overflow policy: when the queue is full, drop the OLDEST queued event
         to make room for this one, rather than drop this one. Mirrors
         daemon.py's Subscriber.put(). Rationale: the newest event is the
@@ -199,6 +246,8 @@ class Bridge(object):
         sequence; it exists for a wedged on_event holding the pump thread
         while more events keep arriving.
         """
+        if self._closed.is_set():
+            return
         try:
             self._queue.put_nowait(event)
             return
@@ -217,9 +266,23 @@ class Bridge(object):
             pass
 
     def _drain(self):
-        """The only thread that ever calls on_event. Runs until close()."""
+        """The only thread that ever calls on_event. Runs until close().
+
+        queue.get() is bounded by _DRAIN_POLL_INTERVAL rather than waiting
+        forever, so this loop notices _closed even if the _STOP sentinel
+        that would otherwise wake it never makes it into the queue (see the
+        class docstring and _stop_pump). Any event already queued before
+        close() still gets delivered -- this only re-checks _closed when the
+        queue actually runs dry, not on every item -- so a close() racing
+        with a real event does not throw that event away.
+        """
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=_DRAIN_POLL_INTERVAL)
+            except queue.Empty:
+                if self._closed.is_set():
+                    return
+                continue
             if item is _STOP:
                 return
             try:
@@ -368,7 +431,21 @@ class Bridge(object):
         (evaluate_js on a window that is, right now, closing), which by
         design may not return for an arbitrarily long time. _stop_pump()
         bounds the wait instead of joining forever.
+
+        Idempotent and safe to call from any thread, including the pump's
+        own (a GUI event handler reacting to an event by tearing its own
+        window down calls close() from inside on_event, i.e. from the pump
+        thread itself). `_lock` makes the "have we already started closing"
+        check-and-set atomic, so of two concurrent close() calls exactly one
+        runs the body below; the other returns immediately, having done and
+        raised nothing. Held only around that one flag flip -- never across
+        backend.release() or _stop_pump()'s own join, so this can never be
+        the lock a wedged on_event is waiting behind.
         """
+        with self._lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
         try:
             self._backend.release()
         except Talk2MError:
@@ -379,11 +456,34 @@ class Bridge(object):
             self._stop_pump()
 
     def _stop_pump(self):
-        if self._pump is None:
+        """Tell _drain to stop and wait for it -- except for itself.
+
+        `pump` is snapshotted out of `self._pump` under `_lock` and cleared
+        in the same critical section, so two threads can never both see a
+        non-None `self._pump` here: one gets the real thread object and
+        proceeds, the other gets None and returns immediately. Before this
+        lock, two concurrent close() calls could both pass the None-check,
+        then race on `.join()` -- the loser calling it on the winner's
+        already-cleared None.
+
+        If `pump` turns out to be the thread calling this (close() invoked
+        from inside on_event, on the pump thread itself), `.join()` is
+        skipped: a thread cannot join itself -- threading raises
+        RuntimeError('cannot join current thread') -- and there is nothing
+        to wait for anyway, since this frame will return, on_event will
+        return, and _drain's own loop will then see `_closed` set (already
+        true by the time _stop_pump runs, from close()) and exit on its own.
+        """
+        with self._lock:
+            pump = self._pump
+            self._pump = None
+        if pump is None:
             return
         # Best-effort: make room for the sentinel even if the queue is full
         # of undelivered events, so a wedged consumer still has something
         # telling it to exit once it eventually drains far enough to see it.
+        # Best-effort only -- see _DRAIN_POLL_INTERVAL for what happens if
+        # this loses the race and _STOP never lands.
         try:
             self._queue.put_nowait(_STOP)
         except queue.Full:
@@ -395,5 +495,6 @@ class Bridge(object):
                 self._queue.put_nowait(_STOP)
             except queue.Full:
                 pass
-        self._pump.join(_PUMP_JOIN_TIMEOUT)
-        self._pump = None
+        if pump is threading.current_thread():
+            return
+        pump.join(_PUMP_JOIN_TIMEOUT)

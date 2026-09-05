@@ -9,6 +9,7 @@ window, not a Python exception anywhere visible.
 
 import io
 import json
+import queue
 import threading
 import time
 import unittest
@@ -17,8 +18,9 @@ from contextlib import redirect_stderr
 from catchfree import stats
 from catchfree.backend import FakeBackend
 from catchfree.errors import Fault, Talk2MError
+from catchfree.gui import bridge as bridge_module
 from catchfree.gui.bridge import Bridge
-from catchfree.session import STEPS, State
+from catchfree.session import STEPS, Event, State
 
 DEVICE = "MACHINE-042"  # the one canned device this task is scoped to
 
@@ -91,6 +93,23 @@ class BuggyLoginBackend(FakeBackend):
 
     def login(self, account, user, password, sms_code=None, send_sms=False):
         raise RuntimeError("unexpected failure with password %r" % password)
+
+
+class RawPasswordLeakBackend(FakeBackend):
+    """Raises a bare Exception whose message embeds the password verbatim --
+    no %r from the backend itself -- so a leak test exercises _diagnostic's
+    OWN formatting rather than a repr the backend already applied.
+
+    Mirrors FINDING 1's exact reproduction: `RuntimeError("...password %s" %
+    pw)`. `_diagnostic` used to build its line with `"%s: %r" % (where, exc)`,
+    and %r calls repr() on the exception, which escapes backslashes, quotes
+    and control characters in the message -- so a literal `str.replace` of
+    the raw secret against that escaped text silently fails to match, and the
+    escaped-but-still-readable password reaches stderr uncensored.
+    """
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        raise RuntimeError("unexpected failure with password %s" % password)
 
 
 class BlockingCallback(object):
@@ -180,10 +199,16 @@ class BridgeTest(unittest.TestCase):
         # stats() raising something other than Talk2MError must not escape
         # snapshot() either -- "no exception may escape a bridge method" does
         # not have a carve-out for bugs versus expected faults.
-        bridge = Bridge(BuggyBackend())
-        snap = bridge.snapshot()
+        # Stderr captured (FINDING 5): BuggyBackend.stats() is a bare bug, so
+        # snapshot()'s own _diagnostic prints a "warning: bridge: ..." line --
+        # real, expected noise, but it must not pollute the suite's output.
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(BuggyBackend())
+            snap = bridge.snapshot()
         json.dumps(snap)
         self.assertEqual(snap["stats"], stats.idle_stats())
+        self.assertIn("boom", captured.getvalue())
 
     # -- faults become envelopes, not exceptions
 
@@ -198,11 +223,17 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(got["error"]["code"], "MaximumNumberOfConnectedUserReached")
 
     def test_a_non_talk2m_exception_also_becomes_an_envelope(self):
-        bridge = Bridge(BuggyBackend())
-        got = bridge.disconnect()
+        # Stderr captured (FINDING 5): disconnect()'s own _diagnostic prints a
+        # "warning: bridge: ..." line for this bare bug -- expected, but kept
+        # out of the suite's output.
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(BuggyBackend())
+            got = bridge.disconnect()
         json.dumps(got)
         self.assertFalse(got["ok"])
         self.assertIn("boom", got["error"]["message"])
+        self.assertIn("boom", captured.getvalue())
 
     # -- unexpected bugs are loud on stderr; expected faults are quiet
 
@@ -235,6 +266,43 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("hunter2", captured.getvalue())
         self.assertTrue(captured.getvalue())  # something was printed, just scrubbed
 
+    def test_diagnostic_does_not_leak_awkward_password_characters(self):
+        # FINDING 1: _diagnostic used to build its stderr line with
+        # "%s: %r" % (where, exc). %r calls repr() on the exception, which
+        # escapes backslashes, newlines and quotes in its message BEFORE the
+        # literal str.replace redaction runs -- so a password containing any
+        # of those characters no longer matches the literal being replaced,
+        # and reaches stderr in escaped-but-perfectly-readable form. On this
+        # project stderr goes to the systemd journal, so this is a real
+        # credential leak, not a cosmetic one.
+        #
+        # Each password below isolates one of the awkward character classes
+        # the finding names: a backslash, a newline, and a single quote
+        # together with a double quote (one password covers both quote
+        # marks, since %r's escaping of one is the same bug as the other).
+        awkward_passwords = [
+            "p\\ss",       # backslash
+            "line\nbreak",  # newline
+            "a'b\"c",      # single quote and double quote
+        ]
+        for pw in awkward_passwords:
+            with self.subTest(pw=pw):
+                captured = io.StringIO()
+                with redirect_stderr(captured):
+                    got = Bridge(RawPasswordLeakBackend()).login(
+                        "test-account", "test-user", pw)
+                stderr_text = captured.getvalue()
+                self.assertFalse(got["ok"])
+                # Neither the raw password nor its repr()-escaped form (what
+                # the old "%r" implementation let through) may appear.
+                self.assertNotIn(pw, stderr_text)
+                self.assertNotIn(repr(pw), stderr_text)
+                self.assertIn("[redacted]", stderr_text)
+                # And the envelope returned to the webview must stay clean
+                # too -- this test is about the stderr path specifically,
+                # but the invariant is absolute everywhere.
+                self.assertNotIn(pw, json.dumps(got))
+
     def test_close_never_raises_even_when_release_refuses(self):
         class RefusingBackend(FakeBackend):
             def release(self):
@@ -247,7 +315,136 @@ class BridgeTest(unittest.TestCase):
             def release(self):
                 raise RuntimeError("boom")
 
-        Bridge(BuggyRelease()).close()  # must not raise
+        # Stderr captured (FINDING 5): close()'s own _diagnostic prints a
+        # "warning: bridge: ..." line for this bare bug -- expected, but kept
+        # out of the suite's output.
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            Bridge(BuggyRelease()).close()  # must not raise
+        self.assertIn("boom", captured.getvalue())
+
+    # -- close() is safe from any thread, and idempotent (FINDING 2)
+
+    def test_close_called_from_inside_its_own_on_event_callback_does_not_raise(self):
+        # Reproduces FINDING 2(a): a GUI event handler that reacts to an
+        # event by tearing its own window down calls Bridge.close() from
+        # INSIDE on_event -- i.e. from the pump thread itself. The old
+        # _stop_pump() called self._pump.join() unconditionally, and a thread
+        # cannot join itself: threading raises RuntimeError('cannot join
+        # current thread'). _drain's own try/except around the on_event call
+        # swallows that as a diagnostic instead of letting it surface here,
+        # which is exactly the bug: close()'s remaining teardown (setting
+        # self._pump back to None) never runs, and the exception is hidden
+        # rather than visible.
+        holder = {}
+
+        def callback(event):
+            # STEPS has no "connect" step (it's endpoint/tunnel/registered/
+            # device/route) -- the last "ok" in the sequence is the one that
+            # means the tunnel is up, which is the moment a real GUI handler
+            # would plausibly react by closing its window.
+            if event["step"] == STEPS[-1] and event["status"] == "ok":
+                holder["bridge"].close()
+
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(FakeBackend(), on_event=callback)
+            holder["bridge"] = bridge
+            bridge.login("test-account", "test-user", "test-password")
+            bridge.connect(DEVICE)
+            # Teardown happens asynchronously on the pump thread; bounded
+            # wait rather than a fixed sleep.
+            self.assertTrue(_wait_until(lambda: bridge._pump is None),
+                            "close() from inside on_event never finished tearing down")
+        # A close() that raised internally would have shown up here as a
+        # "warning: bridge: event callback: ..." diagnostic from _drain's
+        # except clause -- proving close() itself never raised.
+        self.assertNotIn("warning: bridge:", captured.getvalue())
+
+    def test_concurrent_close_calls_never_raise(self):
+        # Reproduces FINDING 2(b): two threads calling close() at the same
+        # time both read self._pump for the None-check and then again for
+        # .join() with no synchronisation, so the loser can find self._pump
+        # already set to None by the winner and raise
+        # AttributeError: 'NoneType' object has no attribute 'join'.
+        release_calls = []
+        backend = FakeBackend()
+        backend.release = lambda: release_calls.append(1)
+        bridge = Bridge(backend, on_event=lambda event: None)
+
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def call_close():
+            barrier.wait(timeout=2)
+            try:
+                bridge.close()
+            except Exception as exc:  # pragma: no cover - the bug this guards
+                errors.append(exc)
+
+        threads = [threading.Thread(target=call_close) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+
+        self.assertFalse(any(t.is_alive() for t in threads), "a close() call hung")
+        self.assertEqual(errors, [])
+        self.assertIsNone(bridge._pump)
+        # Idempotent: only the first close() should actually release.
+        self.assertEqual(len(release_calls), 1)
+
+    def test_close_before_any_event_is_delivered_still_stops_the_pump(self):
+        bridge = Bridge(FakeBackend(), on_event=lambda event: None)
+        bridge.close()
+        self.assertIsNone(bridge._pump)
+
+    def test_double_close_is_a_safe_no_op(self):
+        release_calls = []
+        backend = FakeBackend()
+        backend.release = lambda: release_calls.append(1)
+        bridge = Bridge(backend, on_event=lambda event: None)
+        bridge.close()
+        bridge.close()  # must not raise
+        self.assertIsNone(bridge._pump)
+        self.assertEqual(len(release_calls), 1)
+
+    def test_close_does_not_wait_out_the_full_join_timeout_when_the_stop_sentinel_is_lost(self):
+        # FINDING 3: if a producer wins the queue slot _stop_pump frees for
+        # the sentinel, put_nowait(_STOP) hits Full and the sentinel is
+        # dropped silently. Shutdown must not depend solely on the sentinel
+        # surviving the queue -- forced here by making every attempt to
+        # enqueue _STOP fail, simulating "always loses the race."
+        bridge = Bridge(FakeBackend(), on_event=lambda event: None)
+        real_put_nowait = bridge._queue.put_nowait
+
+        def put_nowait_that_always_drops_stop(item):
+            if item is bridge_module._STOP:
+                raise queue.Full()
+            real_put_nowait(item)
+
+        bridge._queue.put_nowait = put_nowait_that_always_drops_stop
+
+        started = time.monotonic()
+        bridge.close()
+        elapsed = time.monotonic() - started
+
+        # Well under _PUMP_JOIN_TIMEOUT: proves shutdown did not fall back to
+        # burning the full join timeout with the pump still alive.
+        self.assertLess(elapsed, bridge_module._PUMP_JOIN_TIMEOUT / 2)
+        self.assertIsNone(bridge._pump)
+
+    # -- _push is inert once closed (FINDING 4)
+
+    def test_push_is_a_no_op_after_close(self):
+        # There is no unsubscribe API (deliberately out of scope), so the
+        # backend still holds a reference to _push after close(). A post-close
+        # emit must cost nothing and retain nothing rather than silently
+        # filling a queue nobody is left to drain.
+        bridge = Bridge(FakeBackend(), on_event=lambda event: None)
+        bridge.close()
+        bridge._push(Event("log", "ok", "late event", ""))
+        self.assertTrue(bridge._queue.empty())
 
     # -- credentials never leak
 
@@ -280,18 +477,24 @@ class BridgeTest(unittest.TestCase):
         json.dumps(got)
 
     def test_every_ok_false_response_has_an_error_key(self):
-        responses = [
-            Bridge(FakeBackend(fail_at="login")).login(
-                "test-account", "test-user", "test-password"),
-            Bridge(LeakyBackend()).login("test-account", "test-user", "hunter2"),
-            Bridge(BuggyBackend()).disconnect(),
-        ]
-        exploding = Bridge(ExplodingBackend())
-        exploding.login("test-account", "test-user", "test-password")
-        responses.append(exploding.connect(DEVICE))
+        # Stderr captured (FINDING 5): BuggyBackend.disconnect() is a bare
+        # bug, so its _diagnostic prints a "warning: bridge: ..." line --
+        # expected, but kept out of the suite's output.
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            responses = [
+                Bridge(FakeBackend(fail_at="login")).login(
+                    "test-account", "test-user", "test-password"),
+                Bridge(LeakyBackend()).login("test-account", "test-user", "hunter2"),
+                Bridge(BuggyBackend()).disconnect(),
+            ]
+            exploding = Bridge(ExplodingBackend())
+            exploding.login("test-account", "test-user", "test-password")
+            responses.append(exploding.connect(DEVICE))
         for got in responses:
             self.assertFalse(got["ok"])
             self.assertIn("error", got, "missing 'error' key in %r" % (got,))
+        self.assertIn("boom", captured.getvalue())
 
     # -- the connect checklist step list, straight from session.STEPS
 
@@ -331,15 +534,29 @@ class BridgeTest(unittest.TestCase):
         # (previously the thread draining openvpn's stdout directly); a
         # callback that raises or blocks must never take that thread down, or
         # the tunnel's event pump freezes with it.
+        #
+        # Stderr captured (FINDING 5): this callback raises on every single
+        # event, so _drain's own diagnostic fires once per event -- real,
+        # expected noise that must not pollute the suite's output. Bounded
+        # wait (not a fixed sleep) for every diagnostic to land before
+        # asserting on the captured text, since delivery runs on the pump
+        # thread asynchronously from connect() returning.
         def exploding_callback(event):
             raise RuntimeError("the GUI's JS bridge blew up")
 
-        bridge = Bridge(FakeBackend(), on_event=exploding_callback)
-        self.addCleanup(bridge.close)
-        bridge.login("test-account", "test-user", "test-password")
-        got = bridge.connect(DEVICE)
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(FakeBackend(), on_event=exploding_callback)
+            self.addCleanup(bridge.close)
+            bridge.login("test-account", "test-user", "test-password")
+            got = bridge.connect(DEVICE)
+            expected = len(STEPS) * 2  # a "start" and an "ok" per step
+            self.assertTrue(
+                _wait_until(lambda: captured.getvalue().count("event callback") >= expected),
+                "not every event callback failure was diagnosed: %r" % captured.getvalue())
         self.assertTrue(got["ok"])
         self.assertEqual(got["result"]["state"], State.CONNECTED)
+        self.assertIn("the GUI's JS bridge blew up", captured.getvalue())
 
     def test_a_blocking_on_event_callback_does_not_block_the_caller(self):
         # DirectBackend calls _push synchronously from whichever thread is
