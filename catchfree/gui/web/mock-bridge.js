@@ -252,7 +252,7 @@
     var device = findDevice(deviceId);
     if (!state.loggedIn) { return Promise.resolve(fault("Error", "not logged in", "")); }
     if (!device) {
-      return Promise.resolve(fault("Error", "no device " + deviceId + " in account Dyndaco", ""));
+      return Promise.resolve(fault("Error", "no device " + deviceId + " in this account", ""));
     }
     if (state.status.state !== "idle") {
       return Promise.resolve(fault("SessionBusy",
@@ -325,10 +325,16 @@
       txPackets: Math.floor(tx / 256),
       rxDropped: 0,
       txDropped: 0,
+      // Only the RATES lack a baseline on the first sample -- they are a
+      // difference between two counter reads, and there has only been one.
+      // rtt/loss come from a ping, which needs no baseline: both the real
+      // DirectBackend and FakeBackend answer them on the very first call.
+      // Nulling them here would make the UI build a loading state that the
+      // real bridge never produces.
       rxRate: haveBaseline ? 2600 : null,
       txRate: haveBaseline ? 700 : null,
-      rtt: haveBaseline ? 38.5 + (elapsed % 7) : null,
-      loss: haveBaseline ? 0 : null
+      rtt: 38.5 + (elapsed % 7),
+      loss: 0
     };
   }
 
