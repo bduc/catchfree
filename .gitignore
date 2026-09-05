@@ -23,3 +23,6 @@ catchfree.json
 
 # Brainstorming mockups
 .superpowers/
+
+# Browser scratch from visual review
+.playwright-mcp/
