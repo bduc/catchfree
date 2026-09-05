@@ -338,6 +338,38 @@ class ConnectedStatsBackend(FakeBackend):
                     routes=["192.168.1.50/32"])
 
 
+class ConnectedStatsBackendNoRtt(ConnectedStatsBackend):
+    """A tunnel that is up, but the ping probe never came back at all --
+
+    no `ping` binary, no permission to raise a raw socket, or the Ewon gateway
+    simply not answering ICMP. rtt and loss are both None: not a hypothetical,
+    just the common case that the fixed-clock ConnectedStatsBackend never
+    exercises because it always fakes a reading.
+    """
+
+    def stats(self):
+        sample = super().stats()
+        sample["rtt"] = None
+        sample["loss"] = None
+        return sample
+
+
+class ConnectedStatsBackendTotalLoss(ConnectedStatsBackend):
+    """A tunnel that is up and the gateway is reachable, but every echo was
+
+    dropped -- what stats.parse_ping() actually returns for a `ping` run that
+    ends "100% packet loss": no rtt line is printed for a probe with zero
+    replies, so rtt is None while loss is 100.0. This is arguably the most
+    useful thing --stats can report.
+    """
+
+    def stats(self):
+        sample = super().stats()
+        sample["rtt"] = None
+        sample["loss"] = 100.0
+        return sample
+
+
 class StatusStatsTests(unittest.TestCase):
     def _run(self, backend, argv_tail):
         out, err = io.StringIO(), io.StringIO()
@@ -376,6 +408,26 @@ class StatusStatsTests(unittest.TestCase):
     def test_stats_prints_latency_when_measured(self):
         _code, out, _err = self._run(ConnectedStatsBackend(), ["--stats"])
         self.assertIn("  latency  38.5 ms  loss 0.0%", out.splitlines())
+
+    def test_stats_with_no_rtt_reading_still_prints_traffic_and_exits_zero(self):
+        # No ping binary, no permission, or a gateway that never answers ICMP
+        # at all -- rtt and loss both come back None. That must not crash
+        # "%.1f" % None, and the traffic line -- which was measured fine --
+        # must still be there.
+        code, out, _err = self._run(ConnectedStatsBackendNoRtt(), ["--stats"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertIn("  traffic  in 4.0 KiB (-)  out 1.0 KiB (-)", lines)
+        self.assertFalse(any("latency" in line for line in lines))
+
+    def test_stats_reports_total_loss_even_without_an_rtt_reading(self):
+        # A reachable-but-silent gateway: ping's own output has a loss
+        # percentage but no rtt line, because zero packets came back to time.
+        # "100% loss" is exactly the diagnosis --stats is run to get, so it
+        # must survive to the printout even though rtt is None.
+        code, out, _err = self._run(ConnectedStatsBackendTotalLoss(), ["--stats"])
+        self.assertEqual(code, 0)
+        self.assertIn("  latency  - ms  loss 100.0%", out.splitlines())
 
 
 class DisconnectTests(unittest.TestCase):

@@ -173,9 +173,14 @@ def cmd_status(backend, args):
         print("  traffic  in %s (%s)  out %s (%s)" % (
             format_bytes(st["rxBytes"]), format_rate(st["rxRate"]),
             format_bytes(st["txBytes"]), format_rate(st["txRate"])))
-        if st["rtt"] is not None:
+        if st["rtt"] is not None or st["loss"] is not None:
+            # A reachable-but-silent gateway (every echo lost) has no rtt to
+            # report but the loss percentage is exactly the diagnosis --stats
+            # exists to give; gating the whole line on rtt alone would throw
+            # that away.
+            rtt = "-" if st["rtt"] is None else "%.1f" % st["rtt"]
             loss = "-" if st["loss"] is None else "%.1f" % st["loss"]
-            print("  latency  %.1f ms  loss %s%%" % (st["rtt"], loss))
+            print("  latency  %s ms  loss %s%%" % (rtt, loss))
 
 
 def cmd_disconnect(backend, _args):
