@@ -428,11 +428,10 @@
   // -- the screenshot driver's hooks -------------------------------------
 
   /* Browser only. tools/screenshot.py poses the UI through these; nothing in
-   * app.js may call them. setState() reaches into the DOM for the two states
-   * whose behaviour belongs to a task that has not been written yet (the
-   * login form's own error and two-step handling): it is dressing a surface
-   * for review, exactly as a human would by typing. Delete those two branches
-   * once the login form wires them for real.
+   * app.js may call them. login-error and login-2fa fill the form fields and
+   * submit them (submitLoginForm(), above) exactly as a person typing would,
+   * so those two poses exercise app.js's real attemptLogin() and this file's
+   * own login() rather than writing #login-error/#two-step directly.
    */
 
   var STATE_NAMES = ["login", "login-error", "login-2fa", "idle", "connecting",
@@ -470,6 +469,28 @@
     if (input) { input.value = text; }
   }
 
+  /* Drives the real login form exactly as a person would: fill the fields,
+   * then dispatch the same "submit" event app.js listens for, so login-error
+   * and login-2fa exercise app.js's own attemptLogin() -- and this file's own
+   * login() below -- instead of posing #login-error/#two-step directly.
+   * sleep(0) is a real setTimeout, so it runs after the microtask chain
+   * attemptLogin kicks off (window.catchfree.login().then().catch()) has had
+   * a turn to finish and paint its result, before the caller (setState's own
+   * promise, which tools/screenshot.py awaits) looks at the DOM. */
+  function submitLoginForm() {
+    var form = document.getElementById("login-form");
+    if (!form) { return Promise.resolve(); }
+    var submitted;
+    try {
+      submitted = new Event("submit", { bubbles: true, cancelable: true });
+    } catch (e) {
+      submitted = document.createEvent("Event");
+      submitted.initEvent("submit", true, true);
+    }
+    form.dispatchEvent(submitted);
+    return sleep(0);
+  }
+
   // The first site on a colliding LAN, for the route-conflict pose.
   function conflictDevice() {
     for (var i = 0; i < state.devices.length; i++) {
@@ -497,22 +518,14 @@
       state.nextLogin = "error";
       fill("account", "demo-account");
       fill("user", "demo-user");
-      var error = document.getElementById("login-error");
-      if (error) {
-        error.textContent = "Incorrect account, user or password. All three have to "
-          + "match -- check the account name as well as the username.";
-        error.hidden = false;
-      }
-      break;
+      fill("password", "wrong-password");
+      return submitLoginForm();
     case "login-2fa":
       state.nextLogin = "twoStep";
       fill("account", "demo-account");
       fill("user", "demo-user");
-      var twoStep = document.getElementById("two-step");
-      var hint = document.getElementById("two-step-hint");
-      if (hint) { hint.textContent = "Enter the code we sent to the number ending 42. Three tries left."; }
-      if (twoStep) { twoStep.hidden = false; }
-      break;
+      fill("password", "correct-password");
+      return submitLoginForm();
     case "idle":
       signIn();
       break;

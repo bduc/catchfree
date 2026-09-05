@@ -207,6 +207,13 @@ button {
 button:hover { border-color: var(--text-dim); }
 button:active { background: var(--border); }
 
+/* The one in-flight state in this file, and it is restrained on purpose --
+ * see --speed's own comment: transitions only, never a spinner. A dimmed,
+ * unclickable button while a login() round trip is outstanding is enough to
+ * say "this is happening" without inventing new motion. */
+button:disabled { opacity: 0.55; cursor: default; }
+button:disabled:hover { border-color: var(--border); }
+
 /* The one filled control per surface: inverted, not coloured. */
 #login-submit {
   background: var(--text);
@@ -319,6 +326,21 @@ body[data-surface="main"] #main {
   border-left: var(--rail) solid var(--bad);
   border-radius: 0 var(--radius-s) var(--radius-s) 0;
   padding: var(--gap-s) var(--gap);
+}
+
+/* The hint sits under the sentence, dimmer -- it is context, not the refusal
+ * itself. The fault code trails the sentence on the same line instead, in
+ * small monospace: it is for searching, never the headline. */
+.error-hint {
+  display: block;
+  margin-top: var(--gap-s);
+  color: var(--text-dim);
+}
+
+.error-code {
+  margin-left: var(--gap-s);
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
 }
 
 /* Two-step is a "we need something more from you" state, so it is amber.

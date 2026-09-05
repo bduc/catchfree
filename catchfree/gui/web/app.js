@@ -306,6 +306,134 @@ function logLine(evt) {
   return head + evt.message + tail;
 }
 
+// -- login ---------------------------------------------------------------
+
+/* bridge.Bridge.login() answers one of three shapes -- see its own docstring:
+ *   {ok: true, rows, userId, account, user}
+ *   {ok: false, error: {code, message, hint}}
+ *   {ok: false, twoStep: {...}, error: null}
+ * "error" is always present on an ok:false response, deliberately null in the
+ * twoStep case, so this file can always branch on `result.twoStep` first and
+ * fall through to `result.error` without ever dereferencing an absent key. */
+
+var LOGIN_LABEL = "Log in";
+var LOGIN_BUSY_LABEL = "Logging in…";
+
+var login = {
+  pending: false   // true for the life of one outstanding login() call
+};
+
+/* Disables both buttons that can start a call -- submit and "Send a code" --
+ * for as long as one is outstanding. `login.pending` is checked again at the
+ * top of attemptLogin(), so a submit that reaches the handler despite a
+ * disabled button (Enter, in some engines, can still fire "submit") is still
+ * a no-op: it is impossible to have two login() calls in flight together. */
+function setLoginBusy(busy) {
+  login.pending = busy;
+  el("login-submit").disabled = busy;
+  el("login-submit").textContent = busy ? LOGIN_BUSY_LABEL : LOGIN_LABEL;
+  el("send-sms").disabled = busy;
+}
+
+/* error is {code, message, hint} (any of the three can be missing or falsy),
+ * or null/undefined to clear the box. Built with createElement/textContent
+ * only: this renders text a Talk2M fault chose, which must never be trusted
+ * with innerHTML. The sentence is the primary text; the fault code (if any)
+ * trails it in small monospace, for searching, never as the headline; the
+ * hint (if any) sits on its own line beneath. */
+function showLoginError(error) {
+  var box = el("login-error");
+  box.textContent = "";
+  if (!error) {
+    box.hidden = true;
+    return;
+  }
+  box.appendChild(node("span", null, error.message || "Login failed."));
+  if (error.code) {
+    box.appendChild(document.createTextNode(" "));
+    box.appendChild(node("span", "mono error-code", error.code));
+  }
+  if (error.hint) {
+    box.appendChild(node("span", "error-hint", error.hint));
+  }
+  box.hidden = false;
+}
+
+/* twoStep is bridge.login()'s "twoStep" payload -- possibly {} (Bridge.login
+ * sends "result.two_step or {}"), so every field is read defensively.
+ * primaryPhoneNumberTail, remainingAttemptCount and isWrongTwoStepAuthentic-
+ * ationCode can each be absent; this degrades to a plain sentence rather than
+ * printing "undefined" or "null" into a field a person has to read. Pass
+ * null/undefined to hide the fieldset again. */
+function showTwoStep(twoStep) {
+  var fieldset = el("two-step");
+  if (!twoStep) {
+    fieldset.hidden = true;
+    el("two-step-hint").textContent = "";
+    return;
+  }
+  var parts = [];
+  parts.push(twoStep.primaryPhoneNumberTail
+    ? "the number ending " + twoStep.primaryPhoneNumberTail
+    : "your phone on file");
+  if (twoStep.remainingAttemptCount !== null && twoStep.remainingAttemptCount !== undefined) {
+    var n = twoStep.remainingAttemptCount;
+    parts.push(n + (n === 1 ? " attempt" : " attempts") + " left");
+  }
+  var sentence = (twoStep.isWrongTwoStepAuthenticationCode ? "That code was wrong. " : "")
+    + "Enter the code sent to " + parts.join(", ") + ".";
+  el("two-step-hint").textContent = sentence;
+  fieldset.hidden = false;
+}
+
+/* One login() round trip, applied to the form and the two panels above.
+ * smsCode is whatever the code field holds (or null); sendSms asks Talk2M to
+ * actually deliver a fresh code, mirroring cli.py's own --send-sms flag.
+ * Never logs, never puts the password anywhere but the request itself:
+ * `account`, `user` and `password` live only in these three local variables
+ * and the arguments to window.catchfree.login. */
+function attemptLogin(smsCode, sendSms) {
+  if (login.pending) { return Promise.resolve(); }
+  var form = el("login-form");
+  var account = form.elements.account.value.trim();
+  var user = form.elements.user.value.trim();
+  var password = form.elements.password.value;
+  setLoginBusy(true);
+  showLoginError(null);
+  return Promise.resolve(window.catchfree.login(account, user, password, smsCode || null, Boolean(sendSms)))
+    .then(function (result) {
+      setLoginBusy(false);
+      if (result && result.ok) {
+        showTwoStep(null);
+        form.elements.password.value = "";
+        form.elements.smsCode.value = "";
+        return refresh();
+      }
+      if (result && result.twoStep) {
+        showTwoStep(result.twoStep);
+        return undefined;
+      }
+      // A hard error -- as opposed to twoStep -- means the attempt was
+      // refused before 2FA even came into it (bad credentials, a locked
+      // account, ...): backend.py's own DirectBackend.login raises instead
+      // of returning a two_step_required LoginResult whenever that happens.
+      // A code prompt left over from an earlier attempt would misdescribe
+      // that state, so it closes here too.
+      showTwoStep(null);
+      showLoginError(result && result.error);
+      return undefined;
+    })
+    .catch(function () {
+      // window.catchfree.login rejecting outright, rather than answering with
+      // one of its three shapes, is not a documented path -- bridge.py's own
+      // module docstring says a Bridge method must never raise across the
+      // webview boundary. Handled anyway, defensively: a rejected promise
+      // here must still leave the form usable, not stuck disabled forever.
+      setLoginBusy(false);
+      showLoginError({ message: "Could not reach the catchfree service." });
+    });
+}
+
 // -- the push channel ---------------------------------------------------
 
 /* Python calls this through evaluate_js for every Event the backend emits.
@@ -329,6 +457,16 @@ window.catchfreeEvent = function (evt) {
 // -- wiring -------------------------------------------------------------
 
 function wire() {
+  el("login-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var smsCode = event.target.elements.smsCode.value.trim();
+    attemptLogin(smsCode, false);
+  });
+
+  el("send-sms").addEventListener("click", function () {
+    attemptLogin(null, true);
+  });
+
   el("search").addEventListener("input", function (event) {
     ui.filter = event.target.value.trim().toLowerCase();
     if (ui.snapshot) { renderFleet(ui.snapshot); }
