@@ -1,6 +1,9 @@
 import copy
+import threading
 import unittest
+from unittest import mock
 
+from catchfree import stats
 from catchfree.backend import DirectBackend, LoginResult, fleet_rows
 
 STARTUP = {
@@ -220,6 +223,158 @@ class LogoutTests(unittest.TestCase):
         backend.logout()
         self.assertTrue(sessions[0].disconnected)
         self.assertTrue(api.logged_out)
+
+
+CONNECTED_STATUS = {"state": "connected", "ifname": "tap0", "gateway": "1.2.3.4"}
+COUNTERS = {"rxBytes": 1000, "txBytes": 500, "rxPackets": 10, "txPackets": 5,
+            "rxDropped": 0, "txDropped": 0}
+
+
+class StatsTests(unittest.TestCase):
+    """DirectBackend.stats() had no coverage at all before this.
+
+    FakeSession's status() only ever reported {"state": ...}; these tests
+    override it per-scenario to also carry "ifname"/"gateway", which is all
+    DirectBackend.stats() reads off it.
+    """
+
+    def _connected_backend(self):
+        backend, _api, sessions = make_backend()
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        session = sessions[0]
+        session.status = lambda: dict(CONNECTED_STATUS)
+        return backend, session
+
+    def test_not_connected_returns_idle_stats(self):
+        backend, _api, _sessions = make_backend()
+        self.assertEqual(backend.stats(), stats.idle_stats())
+
+    def test_connected_stats_have_exactly_the_declared_keys(self):
+        backend, _session = self._connected_backend()
+        with mock.patch("catchfree.stats.read_counters", return_value=dict(COUNTERS)), \
+             mock.patch("catchfree.stats.probe_rtt", return_value=(1.2, 0.0)):
+            got = backend.stats()
+        self.assertEqual(set(got), set(stats.STATS_KEYS))
+
+    def test_probe_rtt_is_not_called_when_not_connected(self):
+        backend, _api, _sessions = make_backend()
+        with mock.patch("catchfree.stats.probe_rtt") as probe:
+            backend.stats()
+        probe.assert_not_called()
+
+    def test_the_sampler_baseline_is_reset_when_the_tunnel_goes_down(self):
+        # Without the reset, a reconnect that recycles the same interface name
+        # (tap0 torn down, a fresh tap0 built with the same name) would
+        # difference its first real sample against the previous connection's
+        # stale counters and could report a huge fabricated rate instead of
+        # "no baseline yet". Proven to discriminate below by removing the
+        # reset and watching this fail.
+        backend, session = self._connected_backend()
+        with mock.patch("catchfree.stats.read_counters", return_value=dict(COUNTERS)), \
+             mock.patch("catchfree.stats.probe_rtt", return_value=(None, None)):
+            backend.stats()  # establishes a baseline for tap0
+
+        session.status = lambda: {"state": "idle"}
+        backend.stats()  # tunnel down -- the baseline must be dropped here
+
+        session.status = lambda: dict(CONNECTED_STATUS)
+        recycled_counters = {"rxBytes": 10_000_000, "txBytes": 5_000_000, "rxPackets": 20,
+                              "txPackets": 20, "rxDropped": 0, "txDropped": 0}
+        with mock.patch("catchfree.stats.read_counters", return_value=recycled_counters), \
+             mock.patch("catchfree.stats.probe_rtt", return_value=(None, None)):
+            sample = backend.stats()
+
+        self.assertIsNone(sample["rxRate"],
+                          "a recycled interface name fabricated a rate against a stale baseline")
+        self.assertIsNone(sample["txRate"])
+
+
+class StatsConcurrencyTests(unittest.TestCase):
+    """The daemon shares one DirectBackend across every client thread."""
+
+    def _connected_backend(self):
+        backend, _api, sessions = make_backend()
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        session = sessions[0]
+        session.status = lambda: dict(CONNECTED_STATUS)
+        return backend, session
+
+    def test_the_sampler_lock_serializes_concurrent_callers(self):
+        backend, _session = self._connected_backend()
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        real_sample = backend._sampler.sample
+
+        def blocking_sample(ifname, root=stats.SYS_NET):
+            calls.append("start")
+            entered.set()
+            release.wait(5)
+            result = real_sample(ifname, root=root)
+            calls.append("end")
+            return result
+
+        backend._sampler.sample = blocking_sample
+        with mock.patch("catchfree.stats.read_counters", return_value=dict(COUNTERS)), \
+             mock.patch("catchfree.stats.probe_rtt", return_value=(None, None)):
+            first = threading.Thread(target=backend.stats, daemon=True)
+            first.start()
+            self.assertTrue(entered.wait(2), "the first caller never reached the sampler")
+            entered.clear()
+
+            second = threading.Thread(target=backend.stats, daemon=True)
+            second.start()
+            # The lock is still held by the first call (blocked inside
+            # blocking_sample), so the second must not have entered it yet.
+            self.assertFalse(entered.wait(0.3),
+                             "a second caller entered the sampler while the lock was held")
+
+            release.set()
+            first.join(5)
+            self.assertTrue(entered.wait(2), "the second caller never got the lock")
+            second.join(5)
+
+        self.assertEqual(calls, ["start", "end", "start", "end"])
+
+    def test_the_sampler_lock_is_not_held_across_probe_rtt(self):
+        # A hard-won invariant elsewhere in this project: never hold a lock
+        # across a blocking backend call. probe_rtt shells out to `ping` and
+        # can block for up to a second; holding the sampler lock across it
+        # would serialize every stats() caller behind that subprocess.
+        backend, _session = self._connected_backend()
+        entered_probe = threading.Event()
+        release_probe = threading.Event()
+
+        def slow_probe_rtt(address, **kwargs):
+            # Only the first call blocks. If the sampler lock wrongly wrapped
+            # this call, the second thread would never even reach here until
+            # the first returned -- it would still be waiting to acquire the
+            # lock, not waiting on this event. Making every call block would
+            # not tell the two cases apart.
+            if not entered_probe.is_set():
+                entered_probe.set()
+                release_probe.wait(5)
+            return (12.0, 0.0)
+
+        results = []
+        with mock.patch("catchfree.stats.read_counters", return_value=dict(COUNTERS)), \
+             mock.patch("catchfree.stats.probe_rtt", side_effect=slow_probe_rtt):
+            first = threading.Thread(target=backend.stats, daemon=True)
+            first.start()
+            self.assertTrue(entered_probe.wait(2), "probe_rtt never started")
+
+            second = threading.Thread(target=lambda: results.append(backend.stats()),
+                                      daemon=True)
+            second.start()
+            second.join(1.0)
+            self.assertFalse(second.is_alive(),
+                             "a second caller blocked behind the first call's probe_rtt")
+            self.assertTrue(results and results[0]["ifname"] == "tap0")
+
+            release_probe.set()
+            first.join(5)
 
 
 if __name__ == "__main__":

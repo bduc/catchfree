@@ -32,7 +32,7 @@ IDLE_TIMEOUT = 1800          # 30 minutes with no tunnel and no activity
 EVENT_QUEUE = 256            # per connection
 
 METHODS = ("hello", "login", "fleet", "connect", "disconnect",
-           "status", "logs", "dump", "logout")
+           "status", "stats", "logs", "dump", "logout")
 
 
 class Peer(NamedTuple):
@@ -310,6 +310,19 @@ class Service:
             # every backend reports one status shape and front-ends rely on it.
             return dict(idle_status(), state=status["state"])
         return status
+
+    def do_stats(self, params, peer):
+        # Owner-only, like do_logs and do_fleet -- statistics describe the
+        # tunnel this session holds, not something a stranger polling the
+        # socket is entitled to see. Unlike do_status, there is no redacted
+        # answer for a non-owner: withholding the numbers means refusing the
+        # call, not handing back a same-shaped dict of Nones.
+        # backend.stats() itself already degrades to stats.idle_stats() when
+        # the owner is logged in but no tunnel is up, so nothing extra is
+        # needed here for that case -- only _require_owner's usual failure
+        # (no owner yet, or a stale owner with no backend behind it) raises.
+        backend = self._require_owner(peer)
+        return backend.stats()
 
     def do_logs(self, params, peer):
         backend = self._require_owner(peer)

@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest import mock
 
-from catchfree import daemon
+from catchfree import daemon, stats
 from catchfree.backend import FakeBackend, idle_status
 from catchfree.errors import Talk2MError
 from catchfree.service import ServiceBackend, service_available, service_probe
@@ -261,6 +261,27 @@ class ConcurrencyTests(ServiceBackendTestCase):
         self.assertEqual(self.backend.status()["state"], "idle")
         readers = [t for t in threading.enumerate() if t.name == "catchfree-rpc"]
         self.assertLessEqual(len(readers), 1, "the race left extra reader threads")
+
+
+class StatsTests(ServiceBackendTestCase):
+    def test_idle_stats_before_connecting(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(self.backend.stats(), stats.idle_stats())
+
+    def test_connected_stats_have_the_declared_shape(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect("MACHINE-042")
+        got = self.backend.stats()
+        self.assertEqual(set(got), set(stats.STATS_KEYS))
+
+    def test_a_stranger_cannot_read_stats(self):
+        # Statistics describe the tunnel this session holds, so they get the
+        # same owner-only gate as fleet/logs/dump, not status's redact-and-allow
+        # treatment.
+        self.backend.login("Acme", "bob", "hunter2")
+        self.service._owner = daemon.Peer(pid=1, uid=os.getuid() + 1, gid=0)
+        with self.assertRaises(Talk2MError):
+            self.backend.stats()
 
 
 class TunnelSurvivalTests(ServiceBackendTestCase):

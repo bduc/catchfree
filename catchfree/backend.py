@@ -8,6 +8,7 @@ touching production Talk2M.
 
 import abc
 import collections
+import threading
 import time
 from typing import List, NamedTuple, Optional
 
@@ -142,6 +143,15 @@ class DirectBackend(Backend):
         self._account = None
         self._user = None
         self._sampler = stats_module.Sampler()
+        # The daemon shares one DirectBackend across every client thread, and
+        # Sampler.sample() mutates its baseline (self._last) without any
+        # locking of its own. Guards only the sampler call itself -- never
+        # probe_rtt, which shells out to `ping` and can block for up to a
+        # second; holding a lock across that would serialize every stats()
+        # caller behind one subprocess, the same invariant already hard-won
+        # elsewhere in this codebase (never hold a lock across a blocking
+        # backend call).
+        self._sampler_lock = threading.Lock()
 
     # -- events
 
@@ -206,9 +216,11 @@ class DirectBackend(Backend):
     def stats(self):
         status = self.status()
         if status["state"] != State.CONNECTED:
-            self._sampler.reset()
+            with self._sampler_lock:
+                self._sampler.reset()
             return stats_module.idle_stats()
-        sample = self._sampler.sample(status["ifname"])
+        with self._sampler_lock:
+            sample = self._sampler.sample(status["ifname"])
         if sample["ifname"] is not None:
             sample["rtt"], sample["loss"] = stats_module.probe_rtt(status["gateway"])
         return sample
@@ -271,7 +283,7 @@ class FakeBackend(Backend):
 
     owns_tunnel = True  # simulates one in this process
 
-    def __init__(self, delay=0.0, fail_at=None, devices=None):
+    def __init__(self, delay=0.0, fail_at=None, devices=None, clock=time.time):
         self._delay = delay
         self._fail_at = fail_at
         self._devices = [dict(device) for device in (devices or FAKE_DEVICES)]
@@ -283,7 +295,15 @@ class FakeBackend(Backend):
         self._status = idle_status()
         self._account = None
         self._user = None
+        self._clock = clock
         self._stats_base = None
+        # Mirrors stats.Sampler's real contract: the first sample after a
+        # connect has totals but no rate, because there is no baseline to
+        # difference against yet. Tracked separately from _stats_base (which
+        # only says "a connection is in progress") so a GUI built and tested
+        # only against fake mode is still forced to handle the None case
+        # before it ever touches a real tunnel.
+        self._stats_sampled = False
 
     # -- events
 
@@ -412,14 +432,16 @@ class FakeBackend(Backend):
         status = self.status()
         if status["state"] != State.CONNECTED:
             self._stats_base = None
+            self._stats_sampled = False
             return stats_module.idle_stats()
         if self._stats_base is None:
-            self._stats_base = time.time()
+            self._stats_base = self._clock()
         # A plausible idle-ish industrial link, so the GUI has something with
         # shape to render: steady trickle, occasional burst, 4G-ish latency.
-        elapsed = max(0.0, time.time() - self._stats_base)
+        elapsed = max(0.0, self._clock() - self._stats_base)
         rx = int(4096 + elapsed * 2600)
         tx = int(1024 + elapsed * 700)
+        have_baseline = self._stats_sampled
         sample = stats_module.idle_stats()
         sample.update({
             "ifname": status["ifname"],
@@ -429,11 +451,12 @@ class FakeBackend(Backend):
             "txPackets": int(tx / 256),
             "rxDropped": 0,
             "txDropped": 0,
-            "rxRate": 2600.0,
-            "txRate": 700.0,
+            "rxRate": 2600.0 if have_baseline else None,
+            "txRate": 700.0 if have_baseline else None,
             "rtt": 38.5 + (elapsed % 7),
             "loss": 0.0,
         })
+        self._stats_sampled = True
         return sample
 
     def dump(self, **kwargs):
