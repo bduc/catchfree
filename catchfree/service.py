@@ -307,6 +307,9 @@ class ServiceBackend(Backend):
     def status(self):
         return self._call("status")
 
+    def stats(self):
+        return self._call("stats")
+
     def logs(self, limit=200):
         return [Event(e.get("step", ""), e.get("status", ""),
                       e.get("message", ""), e.get("detail", ""))
