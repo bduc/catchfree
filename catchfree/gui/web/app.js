@@ -45,6 +45,8 @@ var LOG_LIMIT = 500;      // matches backend.LOG_LIMIT
 // dash in every empty field is a bad way to find that out.
 var DASH = "\u2014";        // em dash: what a null reads as
 var MIDDOT = " \u00b7 ";    // separator inside one field
+var ARROW_DOWN = "\u2193";  // down arrow: the receive-rate label
+var ARROW_UP = "\u2191";    // up arrow: the transmit-rate label
 
 // -- tiny DOM helpers ---------------------------------------------------
 
@@ -237,6 +239,10 @@ function renderCard(s) {
   }
 
   runClock(kind === "connected" || kind === "conflict");
+  // The stats poll runs under exactly the same condition as the uptime
+  // clock -- both are "a live tunnel is up" -- and both start/stop here,
+  // the one place that condition is computed.
+  runStatsPoll(kind === "connected" || kind === "conflict");
   refocusAction(card, focused);
 }
 
@@ -335,11 +341,19 @@ function renderConnectedCard(shell, status, conflicted) {
     }
   }
   shell.more.appendChild(connectionFacts(status, conflicted));
-  // Task 9 fills this with the live statistics strip. Empty until then, and
-  // display:none while it is empty, so it costs no space in the meantime.
+  // The live statistics strip -- rates, totals, latency, uptime, sparklines.
+  // display:none while it is empty (see .card-stats:empty), so it costs no
+  // space before the first sample is in hand. Painted from lastStats rather
+  // than left blank: renderCard() can run again for reasons that have
+  // nothing to do with the stats poll (an unrelated event while connected),
+  // and this box must not go dark for up to a second just because it was
+  // rebuilt. runStatsPoll(), called after this by renderCard(), does the
+  // one-time seed-and-paint from this render's own snapshot the moment the
+  // card first becomes connected; every second after that is pollStats().
   var stats = node("div", "card-stats");
   stats.id = "card-stats";
   shell.more.appendChild(stats);
+  paintStats(lastStats);
   shell.more.appendChild(cardActions(cardButton("disconnect", "Disconnect")));
 }
 
@@ -581,6 +595,313 @@ function runClock(on) {
   } else if (!on && uptimeTimer !== null) {
     clearInterval(uptimeTimer);
     uptimeTimer = null;
+  }
+}
+
+// -- live statistics -------------------------------------------------------
+
+/* catchfree.stats() -> {ifname, rxBytes, txBytes, rxPackets, txPackets,
+ * rxDropped, txDropped, rxRate, txRate, rtt, loss}. Every value can be null
+ * -- stats.idle_stats()'s own shape, reused here as the safe fallback for a
+ * poll that came back refused rather than as a genuine reading. rxRate/txRate
+ * are null on the very first sample after connecting (a rate is a difference
+ * between two counter reads, and there has only been one); rtt/loss are not
+ * -- they come from a ping, which needs no baseline -- until ping itself is
+ * unavailable or the probe fails, at which point they go null too. */
+function nullStats() {
+  return {
+    ifname: null, rxBytes: null, txBytes: null, rxPackets: null, txPackets: null,
+    rxDropped: null, txDropped: null, rxRate: null, txRate: null, rtt: null, loss: null
+  };
+}
+
+var BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
+
+/* Mirrors cli.py's format_bytes() exactly -- same unit ladder, same rule
+ * (the unit is chosen on the value already rounded to the one decimal place
+ * actually printed, so 1048575 B reads "1023.999 KiB" -> "1024.0 KiB" -- a
+ * magnitude that has already spilled into the next unit -- is never shown;
+ * it becomes "1.0 MiB" instead). The one deliberate difference: a null is
+ * DASH here, not the CLI's "-". Every other null in this file is an em dash;
+ * the GUI and the CLI must agree on what "1.2 MiB" means, not on which glyph
+ * marks its absence. */
+function formatBytes(v) {
+  if (v === null || v === undefined) { return DASH; }
+  var scaled = Number(v);
+  if (isNaN(scaled)) { return DASH; }
+  for (var i = 0; i < BYTE_UNITS.length; i++) {
+    var unit = BYTE_UNITS[i];
+    if (unit === "TiB" || Math.round(scaled * 10) / 10 < 1024) {
+      return unit === "B" ? Math.floor(scaled) + " B" : scaled.toFixed(1) + " " + unit;
+    }
+    scaled /= 1024;
+  }
+}
+
+function formatRate(v) {
+  return (v === null || v === undefined) ? DASH : formatBytes(v) + "/s";
+}
+
+function formatLatency(rtt) {
+  return (rtt === null || rtt === undefined) ? DASH : rtt.toFixed(1) + " ms";
+}
+
+/* The one threshold in this file that is justified: --ok under 150 ms, --warn
+ * under 400, --bad above. Advice, not a verdict -- a 4G-connected Ewon at
+ * 300 ms is normal, which is exactly why the number stays visible next to the
+ * colour rather than being replaced by a verdict word. null (no reading) gets
+ * no colour at all -- an unmeasured latency is not "bad", it is unknown. */
+function latencyLevel(rtt) {
+  if (rtt === null || rtt === undefined) { return null; }
+  if (rtt < 150) { return "ok"; }
+  if (rtt < 400) { return "warn"; }
+  return "bad";
+}
+
+/* Every colour a sparkline draws with has to be the same token the rest of
+ * the chrome uses, in whichever theme is actually loaded -- a canvas has no
+ * stylesheet of its own, so the only way to honour that is to read the
+ * *computed* custom property off the real DOM at draw time, never to guess or
+ * hardcode a hex. "currentColor" (a keyword, not a colour) is the fallback
+ * for the one case that should never happen outside this test harness: a
+ * document with no :root rules loaded at all. */
+function cssVar(name, fallback) {
+  if (typeof getComputedStyle !== "function") { return fallback || "currentColor"; }
+  var read = getComputedStyle(document.documentElement).getPropertyValue(name);
+  read = read && String(read).trim();
+  return read || fallback || "currentColor";
+}
+
+var STATS_HISTORY = 60;     // samples per direction -- about a minute at 1 Hz
+
+var statsTimer = null;
+var statsGeneration = 0;    // bumped on every start/stop; guards a stats()
+                             // reply that lands after polling has already
+                             // moved on (stopped, or restarted for a new
+                             // connection) from writing into this one's data
+var statsHistory = { rx: [], tx: [] };   // ring buffers, oldest first
+var lastStats = null;       // the most recent reading, or null before the first
+
+function resetStatsHistory() {
+  statsHistory.rx = [];
+  statsHistory.tx = [];
+}
+
+function pushHistory(buffer, value) {
+  // value can be null -- a gap the sparkline draws as a break in the line,
+  // never as a dip to zero, which would be a lie about a rate nobody read.
+  buffer.push(value === null || value === undefined ? null : value);
+  if (buffer.length > STATS_HISTORY) { buffer.shift(); }
+}
+
+function recordSample(stats) {
+  var s = stats || nullStats();
+  pushHistory(statsHistory.rx, s.rxRate);
+  pushHistory(statsHistory.tx, s.txRate);
+}
+
+/* One dt/dd row, coloured by latency's own threshold. Loss is appended only
+ * when it is actually non-zero -- a reachable-but-perfect link has nothing to
+ * say about loss, and printing "0.0%" next to every rtt would bury the one
+ * time it matters under noise. */
+function latencyFact(stats) {
+  var wrap = document.createElement("div");
+  wrap.appendChild(node("dt", null, "Latency"));
+  var text = formatLatency(stats.rtt);
+  if (stats.loss !== null && stats.loss !== undefined && stats.loss > 0) {
+    text += MIDDOT + "loss " + stats.loss.toFixed(1) + "%";
+  }
+  var dd = node("dd", "stat-latency", text);
+  var level = latencyLevel(stats.rtt);
+  if (level) { dd.dataset.level = level; }
+  wrap.appendChild(dd);
+  return wrap;
+}
+
+/* Dropped packets: shown only when there actually are some, in --warn -- a
+ * healthy tunnel has zero, every time, and a permanent "rx 0 / tx 0" line
+ * would be exactly the kind of noise the rest of this card avoids. */
+function droppedFact(stats) {
+  var rx = stats.rxDropped || 0;
+  var tx = stats.txDropped || 0;
+  if (!rx && !tx) { return null; }
+  var wrap = document.createElement("div");
+  wrap.appendChild(node("dt", null, "Dropped"));
+  wrap.appendChild(node("dd", "stat-dropped", "rx " + rx + MIDDOT + "tx " + tx));
+  return wrap;
+}
+
+function peakOf(samples) {
+  var max = null;
+  for (var i = 0; i < samples.length; i++) {
+    var v = samples[i];
+    if (v !== null && v !== undefined && (max === null || v > max)) { max = v; }
+  }
+  return max;
+}
+
+/* devicePixelRatio-scaled so the line is crisp on a HiDPI screen: the canvas'
+ * backing store is sized in device pixels, then scaled back down by the same
+ * factor so drawing coordinates stay in ordinary CSS pixels. Auto-scaling y
+ * axis -- the peak is whatever the current 60-sample window actually saw, not
+ * a fixed ceiling -- with the peak labelled in the header next to it (spark-
+ * peak), not on the canvas itself: a number set in the page's own type is
+ * legible at any zoom; text baked into a bitmap is not. */
+function drawSparkline(canvas, samples) {
+  var rect = canvas.getBoundingClientRect();
+  var cssWidth = Math.max(1, Math.round(rect.width || canvas.clientWidth || 0));
+  var cssHeight = Math.max(1, Math.round(rect.height || canvas.clientHeight || 0));
+  var dpr = window.devicePixelRatio || 1;
+  canvas.width = cssWidth * dpr;
+  canvas.height = cssHeight * dpr;
+  var ctx = canvas.getContext && canvas.getContext("2d");
+  if (!ctx) { return; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+  var max = 0;
+  var any = false;
+  for (var i = 0; i < samples.length; i++) {
+    var sample = samples[i];
+    if (sample === null || sample === undefined) { continue; }
+    any = true;
+    if (sample > max) { max = sample; }
+  }
+  if (!any) { return; }             // nothing sampled yet: a blank canvas, not a lie
+  if (max <= 0) { max = 1; }        // every sample so far is exactly 0 B/s
+
+  var pad = 2;
+  var span = Math.max(1, STATS_HISTORY - 1);
+  var stepX = (cssWidth - pad * 2) / span;
+  var offset = STATS_HISTORY - samples.length;   // right-align: newest at the right edge
+
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = cssVar("--text-dim");
+  ctx.beginPath();
+  var drawing = false;
+  for (var j = 0; j < samples.length; j++) {
+    var value = samples[j];
+    var x = pad + (offset + j) * stepX;
+    if (value === null || value === undefined) { drawing = false; continue; }
+    var y = cssHeight - pad - (value / max) * (cssHeight - pad * 2);
+    if (!drawing) { ctx.moveTo(x, y); drawing = true; } else { ctx.lineTo(x, y); }
+  }
+  ctx.stroke();
+}
+
+/* The label, the peak, and the canvas -- built and returned without being
+ * drawn into yet. Sizing a canvas from getBoundingClientRect() only means
+ * something once it is actually in the document, so the caller attaches the
+ * box first and calls drawSparkline() after; see paintStats(). */
+function sparklineBox(label, samples) {
+  var box = node("div", "spark");
+  var head = node("div", "spark-head");
+  head.appendChild(node("span", "eyebrow", label));
+  var peak = peakOf(samples);
+  head.appendChild(node("span", "spark-peak mono", peak === null ? DASH : formatRate(peak)));
+  box.appendChild(head);
+  var canvas = document.createElement("canvas");
+  canvas.className = "spark-canvas";
+  box.appendChild(canvas);
+  return { box: box, canvas: canvas };
+}
+
+/* The whole strip, repainted from scratch every time -- once a second from
+ * the poll, and once more from any unrelated renderCard() in between (see
+ * renderConnectedCard's own comment). Never called with a bare stats object
+ * that skips a key: pollStats() and runStatsPoll() always pass nullStats()
+ * instead of null for a reading that failed, so every field below can assume
+ * the full shape and lean on value()/formatRate()/formatBytes() for nulls
+ * rather than re-deriving "nothing here" state by hand.
+ *
+ * The two canvases are rebuilt every tick too, rather than kept and redrawn
+ * in place -- deliberately: setting a canvas's width/height (drawSparkline's
+ * own devicePixelRatio scaling) clears and reallocates its backing store
+ * regardless of whether the value actually changed, so reuse would not have
+ * avoided the one real cost here anyway. At ~220x36 CSS pixels, once a
+ * second, that churn is immaterial -- nothing like the 280-row fleet table,
+ * which is why renderFleet() earns a cache key and this does not. */
+function paintStats(stats) {
+  var container = el("card-stats");
+  if (!container || !stats) { return; }
+  container.textContent = "";
+
+  var grid = node("dl", "facts stats-grid");
+  grid.appendChild(fact(ARROW_DOWN + " rate", formatRate(stats.rxRate)));
+  grid.appendChild(fact(ARROW_UP + " rate", formatRate(stats.txRate)));
+  grid.appendChild(fact("Total in", formatBytes(stats.rxBytes)));
+  grid.appendChild(fact("Total out", formatBytes(stats.txBytes)));
+  grid.appendChild(latencyFact(stats));
+  var status = (ui.snapshot && ui.snapshot.status) || {};
+  grid.appendChild(fact("Uptime", uptimeText(status.since)));
+  var dropped = droppedFact(stats);
+  if (dropped) { grid.appendChild(dropped); }
+  container.appendChild(grid);
+
+  var row = node("div", "spark-row");
+  var rx = sparklineBox(ARROW_DOWN + " " + STATS_HISTORY + "s", statsHistory.rx);
+  var tx = sparklineBox(ARROW_UP + " " + STATS_HISTORY + "s", statsHistory.tx);
+  row.appendChild(rx.box);
+  row.appendChild(tx.box);
+  container.appendChild(row);   // attached to #card-stats, in the document --
+                                 // only now can the canvases measure themselves
+  drawSparkline(rx.canvas, statsHistory.rx);
+  drawSparkline(tx.canvas, statsHistory.tx);
+}
+
+/* The one poll in this app, and the only place anything here calls
+ * catchfree.stats() outside of the one-time seed in runStatsPoll(). Guarded
+ * by statsGeneration rather than by the timer handle: stopping the timer does
+ * not cancel a stats() call already in flight, and without this guard that
+ * reply could land after a disconnect (or a reconnect's fresh history) and
+ * write a stale sample into a ring buffer that has already moved on. */
+function pollStats() {
+  if (!window.catchfree || typeof window.catchfree.stats !== "function") { return; }
+  var generation = statsGeneration;
+  Promise.resolve(window.catchfree.stats()).then(function (result) {
+    if (generation !== statsGeneration) { return; }   // stopped or restarted meanwhile
+    var stats = (result && result.ok) ? result.result : nullStats();
+    lastStats = stats;
+    recordSample(stats);
+    paintStats(stats);
+  });
+}
+
+/* Starts or stops the 1 Hz poll, and ONLY the poll -- counters have no event
+ * to push, so this is the one place in the app that asks instead of being
+ * told. Called every render with the same "is a live tunnel up" condition
+ * runClock() uses (see renderCard()), which is what makes both idempotent:
+ * the guards below mean a render that keeps saying "still connected" is a
+ * no-op here, so the timer can never be started twice, and a render that
+ * says "not connected any more" always stops it -- on a clean disconnect, on
+ * the tunnel dying on its own (a "connected" card losing its footing lands
+ * back in "failed", which is not one of the two kinds this is called with),
+ * and while tearing down (kind "disconnecting", likewise excluded). A failed
+ * *connect* never starts this at all -- the card never reaches "connected"
+ * kind on the way to "failed", so there is nothing here to stop. */
+function runStatsPoll(on) {
+  if (on) {
+    if (statsTimer !== null) { return; }
+    statsGeneration++;
+    resetStatsHistory();
+    // Seeded from this render's own snapshot rather than an extra stats()
+    // round trip: bridge.snapshot() already reads the backend's stats as
+    // part of building it, and for the very first render of a new
+    // connection that IS the first sample -- the one with a real rtt but no
+    // rate yet (see nullStats()'s own comment). Spending a second stats()
+    // call here would just consume that same first sample a second time,
+    // for no gain.
+    var seed = (ui.snapshot && ui.snapshot.stats) || nullStats();
+    lastStats = seed;
+    recordSample(seed);
+    paintStats(seed);
+    statsTimer = setInterval(pollStats, 1000);
+  } else if (statsTimer !== null) {
+    clearInterval(statsTimer);
+    statsTimer = null;
+    statsGeneration++;
+    resetStatsHistory();
+    lastStats = null;
   }
 }
 

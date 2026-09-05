@@ -541,9 +541,55 @@ body[data-surface="main"] #main {
   gap: var(--gap);
 }
 
-/* Task 9 fills this with the live statistics strip; until it does, it must
- * not cost a grid gap. */
+/* The live statistics strip: the instrument-readout facts row, then the two
+ * sparklines, stacked with the same rhythm as the rest of the card. Empty
+ * (before the first sample, and for the instant between a render that wipes
+ * it and the poll or seed that refills it) it must not cost a grid gap --
+ * :empty wins on specificity over the plain rule regardless of source order. */
+.card-stats {
+  display: grid;
+  gap: var(--gap);
+}
+
 .card-stats:empty { display: none; }
+
+/* Latency is the one field in this strip a colour threshold applies to (see
+ * app.js's own latencyLevel()) -- the number stays visible either way; the
+ * colour is advice, not a verdict. */
+.stat-latency[data-level="ok"] { color: var(--ok); }
+.stat-latency[data-level="warn"] { color: var(--warn); }
+.stat-latency[data-level="bad"] { color: var(--bad); }
+
+/* Dropped packets: only ever rendered when non-zero (see droppedFact()), so
+ * this rule has nothing to hide behind -- every time it is visible, it means
+ * something. */
+.stat-dropped { color: var(--warn); }
+
+.spark-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--gap-l);
+}
+
+.spark-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--gap-s);
+}
+
+.spark-peak { color: var(--text-dim); }
+
+/* Sized in CSS, not in the canvas's own width/height attributes -- app.js
+ * reads the rendered size back out via getBoundingClientRect() and scales
+ * the backing store for devicePixelRatio from that, so this rule is the only
+ * place the sparkline's size is decided. Data, not decoration: no border, no
+ * fill, just the line app.js draws in --text-dim. */
+.spark-canvas {
+  display: block;
+  width: 100%;
+  height: 36px;
+}
 
 /* -- the connecting checklist ------------------------------------------ */
 
