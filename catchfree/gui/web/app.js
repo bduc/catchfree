@@ -1653,15 +1653,28 @@ function wire() {
 
   el("open-settings").addEventListener("click", openSettings);
 
-  /* method="dialog" means every submitter in the form (Save, and the X
-   * button) closes the dialog and sets its returnValue to that button's
-   * value -- "save" or "close" -- with no listener of ours needed for the
-   * closing itself. This is the one place that matters: only a "save" close
-   * actually writes anything, via set_settings(); an X, or Escape (the
-   * platform's own default action on a modal <dialog>, untouched here),
-   * discard whatever is in the form. openSettings() resets returnValue to ""
-   * on every open specifically so Escape -- which does not set returnValue
-   * itself -- cannot read as a leftover "save" from an earlier visit. */
+  /* Save (type="submit", value="save") is deliberately the ONLY submitter
+   * left in #settings-form. It used to share that role with the X button,
+   * and a browser submits a form on Enter-in-a-text-field via the first
+   * submit button in DOM order -- which was the X, sitting first in the
+   * header -- so typing an API host override and hitting Enter silently
+   * discarded it instead of saving. The X now closes imperatively (see the
+   * click listener right below) instead of being a second submitter, which
+   * both fixes that and means Enter anywhere in the form does what a person
+   * typing into a settings dialog expects: save. */
+  el("settings-close").addEventListener("click", function () {
+    el("settings").close("close");
+  });
+
+  /* method="dialog" means Save's submit closes the dialog and sets
+   * returnValue to its own value ("save"), with no listener of ours needed
+   * for the closing itself. This is the one place that matters: only a
+   * "save" close actually writes anything, via set_settings(); the X
+   * button's close("close") above, or Escape (the platform's own default
+   * action on a modal <dialog>, untouched here), discard whatever is in the
+   * form. openSettings() resets returnValue to "" on every open specifically
+   * so Escape -- which does not set returnValue itself -- cannot read as a
+   * leftover "save" from an earlier visit. */
   el("settings").addEventListener("close", function () {
     var dialog = el("settings");
     if (dialog.returnValue !== "save") { return; }
