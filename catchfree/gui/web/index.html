@@ -58,12 +58,12 @@
     <section class="fleet">
       <div class="fleet-head">
         <h2 class="eyebrow">Fleet</h2>
-        <input id="search" type="search" placeholder="Search devices" autocomplete="off"
+        <input id="search" type="search" placeholder="Search devices (/)" autocomplete="off"
                aria-label="Search devices">
-        <span id="fleet-count" class="mono"></span>
+        <span id="fleet-count" class="mono" aria-live="polite"></span>
       </div>
-      <ul id="fleet-rows" class="rows"></ul>
-      <p id="fleet-empty" class="empty" hidden>No device matches.</p>
+      <ul id="fleet-rows" class="rows" aria-label="Fleet"></ul>
+      <p id="fleet-empty" class="empty" role="status" hidden>No device matches.</p>
     </section>
 
     <details id="logs" class="logs">

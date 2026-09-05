@@ -509,14 +509,30 @@ body[data-surface="main"] #main {
 }
 
 .rows li:last-child .row { border-bottom: 0; }
+.rows li:last-child .row-detail { border-bottom: 0; }
 /* Inset, because rows sit edge to edge: an outset ring would sit on top of
  * the row above and below it. */
 .row:focus-visible { outline-offset: -2px; }
 .row:hover { background: var(--surface-2); }
-.row[aria-current="true"] { background: var(--surface-2); }
+/* The row showing its inline detail: a background wash. The row the
+ * keyboard cursor is on: a colourless ring, like --focus's own comment says
+ * a focus ring should be -- this is not a connection state, so it earns no
+ * colour. The two are deliberately different treatments (not just "which
+ * one wins"): they are often two different rows at once, and both need to
+ * read at a glance. */
+.row[aria-expanded="true"] { background: var(--surface-2); }
+.row[aria-current="true"] { box-shadow: inset 0 0 0 2px var(--focus); }
 /* The one site with a tunnel to it, findable in a 280-row list without
- * scrolling for a label: it is the only tinted row on the screen. */
+ * scrolling for a label: it is the only tinted row on the screen, and it
+ * wins over the two states above -- a live tunnel outranks either cursor. */
 .row[data-connected="true"] { background: var(--ok-soft); }
+
+/* Offline and disabled devices cannot be connected (see the Connect button
+ * in .row-detail): dimming the name here says so before a click finds out
+ * the hard way. row-note and row-ip are already --text-dim unconditionally,
+ * so this only visibly changes row-name. */
+.row[data-status="offline"],
+.row[data-status="disabled"] { color: var(--text-dim); }
 
 .row-name {
   overflow: hidden;
@@ -551,7 +567,32 @@ body[data-surface="main"] #main {
 .row[data-status="online"] .dot { background: var(--ok); border-color: var(--ok); }
 .row[data-status="waking"] .dot { background: var(--warn); border-color: var(--warn); }
 .row[data-status="approval"] .dot { background: transparent; border-color: var(--warn); }
-.row[data-status="disabled"] { color: var(--text-dim); }
+/* offline, disabled and unknown are not called out here: the base .dot rule
+ * above (hollow, --text-dim border) already reads as "not reachable now",
+ * which is exactly right for all three -- no override needed. */
+
+/* Exactly one of these exists at a time (see renderFleet's own comment): the
+ * inline detail a row click reveals. Sits inside the same <li>, under the
+ * row it belongs to. */
+.row-detail {
+  display: grid;
+  gap: var(--gap);
+  padding: var(--gap) var(--pad) var(--pad);
+  border-bottom: var(--hair) solid var(--border);
+}
+
+.connect-btn {
+  /* The one filled control on this surface, same idiom as #login-submit:
+   * inverted, not coloured -- connecting is this table's primary action. */
+  justify-self: start;
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  font-size: var(--fs-body);
+  padding: var(--gap-s) var(--gap-l);
+}
+
+.connect-btn:hover { background: var(--text-dim); border-color: var(--text-dim); }
 
 .empty {
   padding: var(--gap-l);

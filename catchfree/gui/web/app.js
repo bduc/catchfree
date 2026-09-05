@@ -24,7 +24,16 @@ var ui = {
   filter: "",       // the search box, lowercased
   logs: [],         // events, oldest first, capped
   logSource: "all",
-  selected: null,   // the highlighted fleet row (no protocol effect yet)
+  // Two different things, deliberately kept apart: `selected` is the
+  // keyboard cursor (Up/Down move it, Enter connects it), `expanded` is
+  // which row's inline detail panel is open (a mouse click sets it). A
+  // click sets both -- clicking a row is also a reasonable place for the
+  // keyboard cursor to continue from -- but arrow keys move only the
+  // first, so a row can be the keyboard cursor without being the one
+  // showing detail, or vice versa. Each is a single id (or null): only
+  // one row is ever selected, and only one is ever expanded.
+  selected: null,
+  expanded: null,
   lastFail: null,   // the last "fail" event, until the next attempt starts
   fleetKey: null    // what the rows were last built from; see renderFleet
 };
@@ -201,75 +210,268 @@ function lastStepMessage() {
   return "";
 }
 
+/* Name, description, serial, LAN IP -- exactly the four fields a person
+ * scanning 280 customer sites would type a fragment of. vpnIp and status
+ * are deliberately excluded: vpnIp is empty for 279 of 280 rows, and status
+ * already has its own dot plus the accessible label built in rowLabel(). */
 function matches(row, filter) {
   if (!filter) { return true; }
-  var hay = [row.name, row.description, row.sn, row.lanIp, row.vpnIp, row.status];
+  var hay = [row.name, row.description, row.sn, row.lanIp];
   for (var i = 0; i < hay.length; i++) {
     if (hay[i] && String(hay[i]).toLowerCase().indexOf(filter) !== -1) { return true; }
   }
   return false;
 }
 
-/* The skeleton of the fleet list. Task 7 owns the real table; this exists so
- * the shell is judged against 280 real-looking rows rather than an empty box.
- *
- * Rebuilding 280 rows on every event would be wasteful during a connect (the
- * openvpn pump emits a line at a time), so the list is rebuilt only when
- * something it actually depends on changed. The key has to include the state
- * as well as the device: a row's vpnIp is filled in only once the tunnel is
- * actually up, and the device id is already set while it is still coming up,
- * so the id alone would leave the connected row unmarked. */
+/* The filtered view every render, keyboard move and the perf harness all
+ * share -- one definition of "what's on screen right now", so a selection
+ * index computed here can never disagree with what renderFleet() drew. */
+function shownRows(s) {
+  var rows = (s && s.fleet) || [];
+  return ui.filter ? rows.filter(function (row) { return matches(row, ui.filter); }) : rows;
+}
+
+// Talk2M has to reach the Ewon before a tunnel can open; an offline or
+// disabled device fails that every time. Refusing here says so before the
+// round trip, not after -- see the Connect button and its title below.
+function connectBlocked(status) {
+  return status === "offline" || status === "disabled";
+}
+
+function connectReason(row) {
+  if (row.status === "offline") {
+    return row.name + " is offline. Connecting would fail at Talk2M after a round trip.";
+  }
+  if (row.status === "disabled") {
+    return row.name + " is disabled in Talk2M and cannot be reached.";
+  }
+  return "";
+}
+
+// What a screen reader says for one row: the dot and the monospace subnet
+// are the only things sighted users get for status, so status has to be in
+// here explicitly rather than assumed from colour alone. Also doubles as the
+// mouse tooltip -- one string, not two to keep in sync.
+function rowLabel(row) {
+  var parts = [row.name, row.status];
+  if (row.sn) { parts.push(row.sn); }
+  if (row.description) { parts.push(row.description); }
+  return parts.join(MIDDOT);
+}
+
+// A dotted mask ("255.255.255.0") as a bit count (24). Defensive rather than
+// exact: this only ever feeds a label, never a routing decision (that is
+// vpn.py's job, in Python, against the real mask), so malformed input
+// degrades to "no prefix" instead of throwing.
+function maskPrefix(mask) {
+  if (!mask) { return null; }
+  var octets = String(mask).split(".");
+  if (octets.length !== 4) { return null; }
+  var bits = 0;
+  for (var i = 0; i < 4; i++) {
+    var n = Number(octets[i]);
+    if (isNaN(n) || n < 0 || n > 255) { return null; }
+    while (n) { bits += n & 1; n >>= 1; }
+  }
+  return bits;
+}
+
+// lanIp AND subnetMask, octet by octet -- the network the Ewon sits on, not
+// the Ewon's own address on it. Same shape a route already takes (see
+// vpn.py's planning and mock-bridge.js's own routeFields()).
+function networkAddress(ip, mask) {
+  if (!ip || !mask) { return null; }
+  var ipParts = String(ip).split(".");
+  var maskParts = String(mask).split(".");
+  if (ipParts.length !== 4 || maskParts.length !== 4) { return null; }
+  var out = [];
+  for (var i = 0; i < 4; i++) {
+    var a = Number(ipParts[i]);
+    var b = Number(maskParts[i]);
+    if (isNaN(a) || isNaN(b)) { return null; }
+    out.push(a & b);
+  }
+  return out.join(".");
+}
+
+function subnetOf(row) {
+  var network = networkAddress(row.lanIp, row.subnetMask);
+  var prefix = maskPrefix(row.subnetMask);
+  if (network === null || prefix === null) { return value(row.lanIp); }
+  return network + "/" + prefix;
+}
+
+/* The fleet list: searchable, one row expandable at a time, a keyboard
+ * cursor independent of which row is expanded. Rebuilding on every event
+ * would be wasteful during a connect (the openvpn pump emits a line at a
+ * time), so the list is rebuilt only when something it actually depends on
+ * changed -- the key covers the row set, the filter, both cursors, and the
+ * connected device (a row's vpnIp fills in once the tunnel is up, and the
+ * device id is already set while it is still coming up, so the id alone
+ * would leave the connected row unmarked). Rows are built in one pass into a
+ * DocumentFragment and swapped in with a single textContent clear plus one
+ * append -- never 280 individual appendChild calls into a live list, which
+ * would force a layout read between every one of them. */
 function renderFleet(s) {
   var rows = s.fleet || [];
   var filter = ui.filter;
-  var shown = filter ? rows.filter(function (row) { return matches(row, filter); }) : rows;
+  var shown = shownRows(s);
   var connected = (s.status && s.status.device) ? s.status.device.id : "";
 
-  el("fleet-count").textContent = filter
-    ? shown.length + " / " + rows.length
-    : rows.length + " devices, " + rows.filter(function (row) {
-        return row.status === "online";
-      }).length + " online";
+  el("fleet-count").textContent = filter ? shown.length + " / " + rows.length : String(rows.length);
   el("fleet-empty").hidden = shown.length !== 0;
 
-  var key = [rows.length, s.deviceCount, filter, ui.selected, s.state, connected,
+  // A selection or an expanded row that just filtered off-screen points at
+  // nothing on screen to scroll to or connect -- drop it rather than leave
+  // it a ghost until it happens to reappear.
+  if (ui.selected !== null && !shown.some(function (row) { return String(row.id) === String(ui.selected); })) {
+    ui.selected = null;
+  }
+  if (ui.expanded !== null && !rows.some(function (row) { return String(row.id) === String(ui.expanded); })) {
+    ui.expanded = null;
+  }
+
+  var key = [rows.length, s.deviceCount, filter, ui.selected, ui.expanded, s.state, connected,
              rows.length ? rows[0].id : "", rows.length ? rows[rows.length - 1].id : ""].join("|");
   if (key === ui.fleetKey) { return; }
   ui.fleetKey = key;
 
   var list = el("fleet-rows");
   var frag = document.createDocumentFragment();
+  var selectedNode = null;
   for (var i = 0; i < shown.length; i++) {
-    frag.appendChild(fleetRow(shown[i]));
+    var item = fleetRow(shown[i]);
+    frag.appendChild(item);
+    if (selectedNode === null && String(shown[i].id) === String(ui.selected)) {
+      selectedNode = item;
+    }
   }
   list.textContent = "";
   list.appendChild(frag);
+  // block: "nearest" -- the least motion that still guarantees visibility:
+  // a row already on screen does not jump to the top or bottom of it.
+  if (selectedNode) { selectedNode.scrollIntoView({ block: "nearest" }); }
 }
 
 function fleetRow(row) {
   var item = document.createElement("li");
+  var expanded = String(ui.expanded) === String(row.id);
+  var selected = String(ui.selected) === String(row.id);
+  var label = rowLabel(row);
+
   var button = node("button", "row");
   button.type = "button";
   button.dataset.id = row.id;
   button.dataset.status = row.status;
-  button.title = row.sn ? row.name + "  " + row.sn : row.name;
-  if (String(ui.selected) === String(row.id)) { button.setAttribute("aria-current", "true"); }
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-expanded", expanded ? "true" : "false");
+  if (expanded) { button.setAttribute("aria-controls", "fleet-detail-" + row.id); }
+  // aria-current, not aria-selected: this is a roving keyboard cursor over a
+  // plain list of buttons, not an ARIA listbox with managed option focus.
+  if (selected) { button.setAttribute("aria-current", "true"); }
   // vpnIp is filled in for the connected device and nothing else, so it is
   // also the answer to "which of these 280 do I have a tunnel to".
   if (row.vpnIp) { button.dataset.connected = "true"; }
 
-  var note = row.description || "";
-  if (row.status !== "online" && row.status !== "offline") {
-    note = note ? row.status + MIDDOT + note : row.status;
-  }
-
   button.appendChild(node("span", "dot"));
   button.appendChild(node("span", "row-name", row.name));
-  button.appendChild(node("span", "row-note", note));
-  button.appendChild(node("span", "row-ip mono", value(row.vpnIp || row.lanIp)));
+  button.appendChild(node("span", "row-note", row.description || ""));
+  button.appendChild(node("span", "row-ip mono", subnetOf(row)));
   item.appendChild(button);
+
+  if (expanded) { item.appendChild(fleetDetail(row)); }
   return item;
 }
+
+function fleetDetail(row) {
+  var wrap = document.createElement("div");
+  wrap.className = "row-detail";
+  wrap.id = "fleet-detail-" + row.id;
+  wrap.setAttribute("role", "group");
+  wrap.setAttribute("aria-label", row.name + " details");
+
+  var facts = node("dl", "facts");
+  facts.appendChild(fact("Description", row.description));
+  facts.appendChild(fact("Serial", row.sn));
+  facts.appendChild(fact("LAN IP", row.lanIp));
+  facts.appendChild(fact("Subnet mask", row.subnetMask));
+  facts.appendChild(fact("VPN address", row.vpnIp));
+  wrap.appendChild(facts);
+
+  var blocked = connectBlocked(row.status);
+  var connect = node("button", "connect-btn", "Connect");
+  connect.type = "button";
+  connect.dataset.id = row.id;
+  if (blocked) {
+    connect.disabled = true;
+    connect.title = connectReason(row);
+  }
+  wrap.appendChild(connect);
+  return wrap;
+}
+
+function findRow(id) {
+  var rows = (ui.snapshot && ui.snapshot.fleet) || [];
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i].id) === String(id)) { return rows[i]; }
+  }
+  return null;
+}
+
+/* One connect() round trip. Talk2M acts on real hardware, so this is the
+ * only path that may call it -- never a bare row click, only the explicit
+ * Connect button (or Enter on the keyboard-selected row, which calls this
+ * too). The offline/disabled guard is checked again here even though the
+ * button that reaches this is already disabled for those rows: Enter goes
+ * through moveSelection's own state, not the button's disabled attribute. */
+function requestConnect(id) {
+  var row = findRow(id);
+  if (row && connectBlocked(row.status)) { return Promise.resolve(); }
+  if (!window.catchfree || typeof window.catchfree.connect !== "function") { return Promise.resolve(); }
+  return Promise.resolve(window.catchfree.connect(id)).then(function (result) {
+    if (result && !result.ok && result.error) {
+      // Task 8 owns a proper surface for a refused connect; until then, do
+      // not let it disappear silently.
+      console.error("catchfree: connect failed:", result.error);   // eslint-disable-line no-console
+    }
+    return refresh();
+  });
+}
+
+/* Up/Down: moves ui.selected by one row within the currently filtered list.
+ * Starting from no selection, Down lands on the first row and Up on the
+ * last -- the same "wherever you'd naturally start reading" rule a person
+ * hitting the arrow key with nothing selected would expect. Clamped, not
+ * wrapped, at either end. */
+function moveSelection(delta) {
+  var rows = shownRows(ui.snapshot);
+  if (!rows.length) { return; }
+  var index = -1;
+  if (ui.selected !== null) {
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].id) === String(ui.selected)) { index = i; break; }
+    }
+  }
+  var next = index === -1 ? (delta > 0 ? 0 : rows.length - 1) : index + delta;
+  if (next < 0) { next = 0; }
+  if (next > rows.length - 1) { next = rows.length - 1; }
+  ui.selected = rows[next].id;
+  renderFleet(ui.snapshot);
+}
+
+/* The search box's own filter, factored out so the "input" listener below
+ * and the performance harness's window.__setFilter share one definition. */
+function setFilter(raw) {
+  ui.filter = String(raw || "").trim().toLowerCase();
+  if (ui.snapshot) { renderFleet(ui.snapshot); }
+}
+
+// Test/perf hook only. Mirrors the search box's own "input" handler exactly
+// (see setFilter above and wire()'s listener) so a harness -- or a human at
+// the console -- can drive the filter without simulating a keystroke event.
+// Nothing in this file calls it.
+window.__setFilter = setFilter;
 
 /* An Event is (step, status, message, detail) and carries no source field, so
  * the filter buttons derive one: the openvpn pump is the only thing that emits
@@ -471,17 +673,82 @@ function wire() {
   });
 
   el("search").addEventListener("input", function (event) {
-    ui.filter = event.target.value.trim().toLowerCase();
-    if (ui.snapshot) { renderFleet(ui.snapshot); }
+    setFilter(event.target.value);
   });
 
   el("fleet-rows").addEventListener("click", function (event) {
+    var connectBtn = event.target.closest(".connect-btn");
+    if (connectBtn) {
+      requestConnect(connectBtn.dataset.id);
+      return;
+    }
     var button = event.target.closest(".row");
     if (!button) { return; }
-    // Selection only. Opening a tunnel acts on real hardware at a customer
-    // site, so it stays unwired until the task that owns the fleet table.
-    ui.selected = button.dataset.id;
+    var id = button.dataset.id;
+    // A click sets both cursors: it is also a reasonable place for the
+    // keyboard cursor to continue from. Clicking the row that is already
+    // expanded collapses it -- an accordion, not a one-way switch.
+    ui.selected = id;
+    ui.expanded = (String(ui.expanded) === String(id)) ? null : id;
     if (ui.snapshot) { renderFleet(ui.snapshot); }
+  });
+
+  /* / focuses search, Escape clears it (or, once it is already empty,
+   * collapses whatever row is expanded), Up/Down move the keyboard cursor,
+   * Enter connects the row it is on. Fleet-only: none of this means
+   * anything on the login or blocked surface, and the settings sheet has
+   * its own focus while open. */
+  document.addEventListener("keydown", function (event) {
+    if (document.body.dataset.surface !== "main") { return; }
+    var settings = el("settings");
+    if (settings && settings.open) { return; }
+
+    if (event.key === "/") {
+      var target = event.target;
+      var editing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA"
+        || target.isContentEditable);
+      if (editing) { return; }
+      event.preventDefault();
+      el("search").focus();
+      return;
+    }
+
+    if (event.key === "Escape") {
+      var search = el("search");
+      if (search.value) {
+        event.preventDefault();
+        search.value = "";
+        setFilter("");
+        return;
+      }
+      if (ui.expanded !== null) {
+        event.preventDefault();
+        ui.expanded = null;
+        if (ui.snapshot) { renderFleet(ui.snapshot); }
+      }
+      return;
+    }
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      moveSelection(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+
+    if (event.key === "Enter") {
+      // A focused button (the row itself, or its own Connect button) already
+      // answers Enter on its own -- the browser turns it into a click before
+      // this bubbles here. Acting on it too would connect twice for one
+      // keypress. This shortcut is for the rest of the time: focus in the
+      // search box, or nowhere in particular.
+      var focused = event.target;
+      if (focused && (focused.tagName === "BUTTON" || focused.tagName === "A")) { return; }
+      if (ui.selected === null) { return; }
+      var row = findRow(ui.selected);
+      if (!row || connectBlocked(row.status)) { return; }
+      event.preventDefault();
+      requestConnect(ui.selected);
+    }
   });
 
   var filters = document.querySelectorAll(".log-filters button[data-source]");
