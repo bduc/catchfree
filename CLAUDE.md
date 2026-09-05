@@ -47,6 +47,11 @@ Verified the hard way; do not re-derive:
 5. **The VPN is `dev tap`**, layer 2, hardcoded in eCatcher. Not tun.
 6. **Keep `comp-lzo`.** The server pushes `comp-lzo no`, meaning framing present, compression off.
    Dropping the directive causes a silent framing mismatch, not a clean error.
+7. **Chromium caches the GUI's web assets across screenshot reviews.** Reopening `tools/screenshot.py`
+   output, or the raw `index.html`, in an already-running or default-profile Chromium can silently
+   serve a stale copy of `catchfree/gui/web/` instead of what's on disk now — you review old files and
+   draw the wrong conclusion. Force a fresh `--user-data-dir` (or a brand-new profile) for every
+   review pass; this cost real time during phase 3.
 
 ## Layout
 
@@ -57,6 +62,7 @@ Verified the hard way; do not re-derive:
 | `catchfree/vpn.py` | ovpn config, openvpn process, route planning |
 | `catchfree/session.py` | `ConnectSession`: the connect state machine, emits events |
 | `catchfree/dump.py` | `collect()`: everything the read-only API exposes |
+| `catchfree/stats.py` | interface counters from `/sys/class/net`, rates by differencing samples, latency/loss via `ping` |
 | `catchfree/backend.py` | `Backend` interface + `DirectBackend` + `FakeBackend` |
 | `catchfree/rpc.py` | wire format (newline-delimited JSON) and `scrub`, the redaction every frame leaving the daemon passes through |
 | `catchfree/daemon.py` | `catchfreed`: the privileged service — owns the `Backend`, the socket, the idle reaper |
@@ -64,6 +70,11 @@ Verified the hard way; do not re-derive:
 | `catchfree/cli.py` | argparse, commands, credentials, `main()` |
 | `catchfree/__main__.py` | `python3 -m catchfree` entry point |
 | `catchfree.py` | executable entry point; the CLI lives in `catchfree/cli.py` |
+| `catchfree/gui/bridge.py` | all GUI logic, stdlib-only, no webview import; also settings persistence (`~/.config/catchfree/config.json`) |
+| `catchfree/gui/app.py` | the pywebview shell — the only module in the project allowed a third-party import |
+| `catchfree/gui/web/` | `index.html`, `style.css`, `app.js`, `mock-bridge.js` — no build step, no npm |
+| `tools/screenshot.py` | dev-only visual-review harness; needs `playwright` (not installed by default) in its own venv |
+| `requirements-gui.txt` | the GUI's one third-party dependency (`pywebview`), installed only in the GUI's own venv |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
@@ -83,6 +94,12 @@ from a Windows eCatcher install.
   entry point. The privileged process stays standard-library only and ships as readable
   source — no third-party code runs as root. Third-party dependencies are allowed only in the
   unprivileged GUI (`catchfree/gui/`). The CLI stays stdlib-only so it can ship as a single zipapp.
+- **GUI dependencies live in their own venv, never the system interpreter**: `sudo apt install
+  gir1.2-webkit2-4.1` (system package, GTK WebKit runtime pywebview drives), then
+  `python3 -m venv --system-site-packages .venv-gui && .venv-gui/bin/pip install -r
+  requirements-gui.txt`. `--system-site-packages` is required — PyGObject comes from apt, not pip, and
+  has to be visible inside the venv. `catchfree gui --check` reports which of the two is missing
+  without needing either installed to run.
 - `%`-formatting and plain `subprocess`, matching what is there.
 - Platform-dependent behaviour goes behind `IS_WINDOWS` (`is_admin`, `find_openvpn`, `route`,
   the openvpn log regexes). Linux is the target; Windows support exists for testing next to eCatcher.

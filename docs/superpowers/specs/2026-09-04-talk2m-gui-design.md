@@ -163,8 +163,15 @@ Three classes, surfaced differently:
 
 ## The GUI
 
-Layout is connection-first: the tunnel's state is the headline, the fleet is a table underneath.
-Three surfaces, no navigation chrome — login, main window, settings sheet.
+Layout is adaptive, not connection-first. When idle the status card collapses to a single line, so
+the fleet search is the front door; in every other state (connecting, connected, conflict, failed) the
+card expands and becomes the headline. Three surfaces, no navigation chrome — login, main window,
+settings sheet.
+
+> 2026-09-05: layout revised from connection-first to adaptive; a ~280-device fleet makes search the
+> right front door when idle. Connection-first was decided when the fleet was assumed small; it is
+> not. A later session must not read the old "connection-first" sentence above and revert this — the
+> adaptive rule is the design, on purpose.
 
 ### Startup
 
@@ -220,8 +227,15 @@ unchanged and are read as defaults, so a box already set up for the CLI needs no
 
 ### Log pane
 
-The service's ring buffer, unified: API calls, state transitions, raw openvpn lines, with filter chips
-for those three sources and a copy button producing a paste-ready report.
+The service's ring buffer, unified: state transitions and raw openvpn lines, with filter chips and a
+copy button producing a paste-ready report.
+
+> 2026-09-05: the three-way `api / session / openvpn` filter chip could not be built as specced.
+> `session.Event` (`catchfree/session.py`) carries `step`, `status`, `message`, `detail` — no source
+> field — so the log stream only distinguishes two buckets in practice: `step == "log"` is openvpn's
+> own stdout, forwarded verbatim, and everything else is a session-machine transition. There is no
+> third value in the data an "API" chip could filter on, so it was dropped rather than shipped
+> matching nothing; `catchfree/gui/web/app.js` documents this at the function that buckets log rows.
 
 ### Settings
 
