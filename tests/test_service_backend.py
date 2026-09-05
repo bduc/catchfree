@@ -27,6 +27,9 @@ class ServiceBackendTestCase(unittest.TestCase):
 
 
 class ParityTests(ServiceBackendTestCase):
+    def test_it_does_not_own_the_tunnel(self):
+        self.assertFalse(self.backend.owns_tunnel)
+
     def test_login_matches_a_direct_fake(self):
         result = self.backend.login("Acme", "bob", "hunter2")
         direct = FakeBackend().login("Acme", "bob", "hunter2")

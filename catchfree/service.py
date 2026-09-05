@@ -75,6 +75,8 @@ class _Slot:
 
 
 class ServiceBackend(Backend):
+    owns_tunnel = False  # the daemon holds it and outlives us
+
     def __init__(self, socket_path=DEFAULT_SOCKET, timeout=90.0):
         self._path = socket_path
         self._timeout = timeout

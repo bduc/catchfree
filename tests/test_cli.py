@@ -198,6 +198,46 @@ class ListOutputTests(unittest.TestCase):
         self.assertIn("connected. Ctrl-C to disconnect.", err)
         self.assertNotIn("connected MACHINE-042", err)
 
+    def test_connect_returns_once_the_daemon_holds_the_tunnel(self):
+        # The daemon outlives us, so there is nothing to wait for -- and we must
+        # not tear down the tunnel we just made on the way out.
+        disconnects = []
+
+        class Detached(FakeBackend):
+            owns_tunnel = False
+
+            def disconnect(self):
+                disconnects.append(True)
+                super().disconnect()
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "make_backend", return_value=Detached()), \
+             redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                             "--password", "p", "connect", "MACHINE-042"])
+        self.assertEqual(code, 0)
+        self.assertEqual(disconnects, [], "it tore down the tunnel it had just made")
+        self.assertIn("connected MACHINE-042", out.getvalue())
+        self.assertIn("catchfree disconnect", err.getvalue())
+
+    def test_wait_stays_attached_even_when_the_daemon_holds_it(self):
+        class DetachedDropping(DroppingBackend):
+            owns_tunnel = False
+
+        with mock.patch.object(cli, "make_backend", return_value=DetachedDropping()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                             "--password", "p", "connect", "MACHINE-042", "--wait"])
+        self.assertEqual(code, 1, "--wait should have waited and seen the tunnel drop")
+
+    def test_a_backend_that_owns_the_tunnel_still_blocks(self):
+        # DroppingBackend owns its tunnel, so connect must wait and report the drop.
+        with mock.patch.object(cli, "make_backend", return_value=DroppingBackend()), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                             "--password", "p", "connect", "MACHINE-042"])
+        self.assertEqual(code, 1)
+
     def test_a_refused_connect_does_not_tear_down_the_existing_tunnel(self):
         # `catchfree connect PUMP-7` while MACHINE-042 is up must not disconnect
         # MACHINE-042 on its way out.

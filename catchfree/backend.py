@@ -68,6 +68,11 @@ def idle_status():
 
 
 class Backend(abc.ABC):
+    # True when a tunnel this backend opens is held in this process, and so is
+    # gone the moment this process exits -- governs whether `connect` must
+    # block until told to stop, or can simply return once the tunnel is up.
+    owns_tunnel = True
+
     @abc.abstractmethod
     def login(self, account, user, password, sms_code=None, send_sms=False):
         """-> LoginResult."""
@@ -119,6 +124,8 @@ class Backend(abc.ABC):
 
 class DirectBackend(Backend):
     """Everything in this process. Needs root to connect."""
+
+    owns_tunnel = True  # holds the openvpn child itself
 
     def __init__(self, server=None, api_factory=None, session_factory=None):
         factory = api_factory or (lambda srv: Talk2M(srv) if srv else Talk2M())
@@ -245,6 +252,8 @@ class FakeBackend(Backend):
     account -- and so failure states can be looked at on demand instead of
     waiting for production to produce one.
     """
+
+    owns_tunnel = True  # simulates one in this process
 
     def __init__(self, delay=0.0, fail_at=None, devices=None):
         self._delay = delay
@@ -403,6 +412,11 @@ class FakeBackend(Backend):
         self._logged_in = False
 
     def release(self):
-        # Mirrors DirectBackend: this fake stands in for a session that lives
-        # only in this process, so releasing it and ending it are the same thing.
-        self.logout()
+        # Mirrors DirectBackend only while this fake stands in for a session that
+        # lives in this process (owns_tunnel), where releasing it and ending it
+        # are the same thing. A test double that flips owns_tunnel off to stand
+        # in for something like ServiceBackend must mirror *that* instead: the
+        # session, and any tunnel it holds, belong to someone else and outlive
+        # this call, so there is nothing here to end.
+        if self.owns_tunnel:
+            self.logout()

@@ -81,6 +81,10 @@ def build_parser():
     dump.set_defaults(func=cmd_dump)
     connect = sub.add_parser("connect", help="open the tunnel to one device")
     connect.add_argument("device", help="device name or id")
+    connect.add_argument("--wait", action="store_true",
+                         help="stay attached and stream events until Ctrl-C, instead of "
+                              "returning once the tunnel is up. No effect when the backend "
+                              "owns the tunnel (--backend direct): that case blocks regardless.")
     connect.set_defaults(func=cmd_connect)
     return parser
 
@@ -211,10 +215,19 @@ def cmd_connect(backend, args):
         status = backend.connect(args.device)
         ours = True
         up["tunnel"] = True
-        print("\nconnected. Ctrl-C to disconnect.", file=sys.stderr)
         device = status.get("device") or {}
+        attached = args.wait or backend.owns_tunnel
+        print("\nconnected. %s" % ("Ctrl-C to disconnect." if attached
+                                   else "`catchfree disconnect` to tear it down."),
+              file=sys.stderr)
         print("connected %s %s %s" % (device.get("name"), status.get("gateway"),
                                       status.get("ifname")), flush=True)
+        if not attached:
+            # The daemon holds the tunnel and outlives us, so there is nothing to
+            # wait for -- and tearing it down on the way out is the opposite of
+            # what the caller asked for.
+            ours = False
+            return
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         while backend.status().get("state") == "connected":
             time.sleep(1)

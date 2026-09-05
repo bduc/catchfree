@@ -38,11 +38,25 @@ tunnel online, connects the device, and routes the Ewon's LAN subnet via the dev
 subnet overlaps a network the host is already on (typical laptop LAN, `192.168.1.0/24` and friends),
 it falls back to host routes for the Ewon plus its known LAN devices instead, the same fallback
 eCatcher uses (see PROTOCOL.md §3 step 7) -- so `ip route` will show one `/32` per host rather than
-the Ewon's subnet, depending on what network you're running from. On exit it removes the route, disconnects the device, closes the
-user tunnel and ends the session. Once the tunnel is up, `connect` prints exactly one line to stdout,
-flushed immediately, of the form `connected <device name> <gateway ip> <interface>` -- everything else
-goes to stderr, so a script can block on that line to know when the tunnel is ready without scraping
-narration.
+the Ewon's subnet, depending on what network you're running from. Once the tunnel is up, `connect`
+prints exactly one line to stdout, flushed immediately, of the form
+`connected <device name> <gateway ip> <interface>` -- everything else goes to stderr, so a script can
+block on that line to know when the tunnel is ready without scraping narration.
+
+Through a running service, `connect` returns right after that line: the daemon holds the tunnel and
+outlives the command, so there is nothing left to wait for, and blocking would just tie up a terminal.
+That makes the obvious script work:
+
+```bash
+catchfree connect MACHINE-042
+ssh 192.168.77.5
+catchfree disconnect
+```
+
+Pass `--wait` to get the old attached behaviour back — stream events and hold the terminal until
+Ctrl-C, which then tears the tunnel down (removes the route, disconnects the device, closes the user
+tunnel). `--backend direct` stays attached regardless of `--wait`: there the process itself is the
+tunnel, so once it exits there is nothing left to return to.
 
 Two-factor accounts: `--send-sms` requests a code, then pass it with `--sms-code`. Unattended use
 needs a user without 2FA.
