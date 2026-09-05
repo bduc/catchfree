@@ -12,6 +12,7 @@ import time
 from typing import List, NamedTuple, Optional
 
 from . import dump as dump_module
+from . import stats as stats_module
 from .errors import Fault, Talk2MError
 from .protocol import Talk2M
 from .session import ConnectSession, Event, State, STEPS
@@ -94,6 +95,10 @@ class Backend(abc.ABC):
         """-> status dict."""
 
     @abc.abstractmethod
+    def stats(self):
+        """-> connection statistics dict. Same keys in every state."""
+
+    @abc.abstractmethod
     def logs(self, limit=200):
         """-> recent Events, oldest first."""
 
@@ -136,6 +141,7 @@ class DirectBackend(Backend):
         self._log = collections.deque(maxlen=LOG_LIMIT)
         self._account = None
         self._user = None
+        self._sampler = stats_module.Sampler()
 
     # -- events
 
@@ -196,6 +202,16 @@ class DirectBackend(Backend):
 
     def status(self):
         return self._session.status() if self._session is not None else idle_status()
+
+    def stats(self):
+        status = self.status()
+        if status["state"] != State.CONNECTED:
+            self._sampler.reset()
+            return stats_module.idle_stats()
+        sample = self._sampler.sample(status["ifname"])
+        if sample["ifname"] is not None:
+            sample["rtt"], sample["loss"] = stats_module.probe_rtt(status["gateway"])
+        return sample
 
     def dump(self, **kwargs):
         self._require_session()
@@ -267,6 +283,7 @@ class FakeBackend(Backend):
         self._status = idle_status()
         self._account = None
         self._user = None
+        self._stats_base = None
 
     # -- events
 
@@ -390,6 +407,34 @@ class FakeBackend(Backend):
 
     def status(self):
         return dict(self._status)
+
+    def stats(self):
+        status = self.status()
+        if status["state"] != State.CONNECTED:
+            self._stats_base = None
+            return stats_module.idle_stats()
+        if self._stats_base is None:
+            self._stats_base = time.time()
+        # A plausible idle-ish industrial link, so the GUI has something with
+        # shape to render: steady trickle, occasional burst, 4G-ish latency.
+        elapsed = max(0.0, time.time() - self._stats_base)
+        rx = int(4096 + elapsed * 2600)
+        tx = int(1024 + elapsed * 700)
+        sample = stats_module.idle_stats()
+        sample.update({
+            "ifname": status["ifname"],
+            "rxBytes": rx,
+            "txBytes": tx,
+            "rxPackets": int(rx / 512),
+            "txPackets": int(tx / 256),
+            "rxDropped": 0,
+            "txDropped": 0,
+            "rxRate": 2600.0,
+            "txRate": 700.0,
+            "rtt": 38.5 + (elapsed % 7),
+            "loss": 0.0,
+        })
+        return sample
 
     def dump(self, **kwargs):
         return {
