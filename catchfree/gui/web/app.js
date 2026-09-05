@@ -10,10 +10,8 @@
  * rewrites the surfaces from it, so there is exactly one path from state to
  * pixels and no incremental DOM patching to get out of step with the truth.
  *
- * The connection card, the fleet table, the stats panel, the log pane and the
- * settings sheet are each their own task. What is here is the skeleton they
- * replace: enough to prove the shell, the surface switching and the design
- * tokens work against a real 280-row fleet.
+ * The stats panel and the settings sheet are still their own tasks; what is
+ * here for them is the skeleton they replace.
  */
 
 "use strict";
@@ -35,6 +33,9 @@ var ui = {
   selected: null,
   expanded: null,
   lastFail: null,   // the last "fail" event, until the next attempt starts
+  lastError: null,  // the last refused connect()/disconnect(), same lifetime
+  lastDevice: null, // the device of the current or most recent attempt
+  attempt: 0,       // bumped by every connect/disconnect request; see requestConnect
   fleetKey: null    // what the rows were last built from; see renderFleet
 };
 
@@ -70,6 +71,43 @@ function fact(label, v) {
   wrap.appendChild(node("dt", null, label));
   wrap.appendChild(node("dd", null, value(v)));
   return wrap;
+}
+
+/* One label over however many values there are -- a <dl> is allowed several
+ * <dd> per <dt>, and a route conflict installs one host route per LAN device
+ * it knows about. An empty list is a dash, not a blank. */
+function factList(label, values) {
+  var wrap = document.createElement("div");
+  wrap.appendChild(node("dt", null, label));
+  if (!values || !values.length) {
+    wrap.appendChild(node("dd", null, DASH));
+    return wrap;
+  }
+  for (var i = 0; i < values.length; i++) {
+    wrap.appendChild(node("dd", null, value(values[i])));
+  }
+  return wrap;
+}
+
+/* The one way a refusal is written down, shared by the login panel and the
+ * connection card. error is {code, message, hint}, any of which can be missing.
+ * The sentence is the primary text; the fault code (if any) trails it in small
+ * monospace, for searching, never as the headline; the hint (if any) sits on
+ * its own line beneath.
+ *
+ * Built with createElement/textContent only. This is text a Talk2M fault
+ * chose, in a webview with a Python bridge attached, and innerHTML here would
+ * be an escalation path, not a formatting shortcut. */
+function fillFault(box, error, fallback) {
+  box.textContent = "";
+  box.appendChild(node("span", null, (error && error.message) || fallback));
+  if (error && error.code) {
+    box.appendChild(document.createTextNode(" "));
+    box.appendChild(node("span", "mono error-code", error.code));
+  }
+  if (error && error.hint) {
+    box.appendChild(node("span", "error-hint", error.hint));
+  }
 }
 
 // -- the bridge ---------------------------------------------------------
@@ -144,70 +182,440 @@ function render() {
   renderLogs();
 }
 
-/* The skeleton of the connection card. Task 8 owns the real one -- the staged
- * checklist, the disconnect control, the elapsed time. What matters here is
- * that data-card is the single word the whole chrome colours itself from, and
- * that it is also mirrored onto <body> so the topbar rail can read it. */
+// -- the connection card -------------------------------------------------
+
+/* The card is adaptive, and that is the layout decision this window turns on.
+ * With ~280 customer sites the fleet is the front door when nothing is
+ * connected, so an idle card COLLAPSES to a single line -- a hollow dot, "Not
+ * connected", and who you are, dimmed -- and the search box directly beneath
+ * it is what the eye lands on. In every other state the card EXPANDS and
+ * becomes the headline; search stays reachable below but yields the space.
+ *
+ * Both shapes are the same two boxes: a one-line summary (.card-line) that is
+ * always there, and a detail block (.card-more) that CSS collapses to zero
+ * height whenever data-card is "idle". Those two boxes are created once and
+ * reused on every render -- see cardShell() -- because a height transition
+ * cannot run on an element that was just replaced. Only their contents are
+ * rebuilt, which keeps the one-path-from-state-to-pixels rule intact.
+ *
+ * data-card is the single word the whole chrome colours itself from: it is set
+ * here on the card and mirrored onto <body> for the topbar rail. It carries
+ * the four session states plus two the state machine has no name for --
+ * "conflict" (connected, but the Ewon's LAN collided with a network this
+ * machine is already on, so catchfree routed by host instead) and "failed".
+ */
 function renderCard(s) {
   var card = el("card");
   var status = s.status || {};
-  var device = status.device || null;
-  var failed = s.state === "idle" && ui.lastFail;
-  var kind = failed ? "failed" : s.state;
+  var kind = cardKind(s, status);
+  var shell = cardShell(card);
+  var focused = focusedAction();
+
+  /* Remembered while we are being told: by the time the failed card has to
+   * name the device, the session has landed back in idle and status.device is
+   * null again. Only the failed card reads it -- every other state takes the
+   * device from the status it was handed, because a remembered name next to a
+   * live tunnel would be a lie the moment the two disagreed. */
+  if (status.device) { ui.lastDevice = status.device; }
 
   card.dataset.card = kind;
   document.body.dataset.card = kind;
-  card.textContent = "";
-  card.appendChild(node("p", "eyebrow", "Connection"));
 
-  var headline = "Not connected";
-  var note = "Choose a device to open a tunnel.";
-  var noteKind = "";
-  if (kind === "connecting") {
-    headline = device ? "Connecting " + device.name : "Connecting";
-    note = lastStepMessage();
-    noteKind = "warn";
-  } else if (kind === "connected") {
-    headline = device ? "Connected to " + device.name : "Connected";
-    note = status.conflict
-      ? status.conflict + " overlaps a network you are already on; routed by host instead."
-      : "";
-    noteKind = status.conflict ? "warn" : "";
+  if (kind === "idle") {
+    renderIdleCard(shell, s);
+  } else if (kind === "connecting") {
+    renderConnectingCard(shell, status);
   } else if (kind === "disconnecting") {
-    headline = "Disconnecting";
-    note = "";
-    noteKind = "warn";
+    renderDisconnectingCard(shell, status);
   } else if (kind === "failed") {
-    headline = "Connection failed";
-    note = ui.lastFail.message || "";
-    noteKind = "bad";
+    renderFailedCard(shell);
+  } else {
+    renderConnectedCard(shell, status, kind === "conflict");
   }
 
-  card.appendChild(node("p", "card-headline", headline));
-  if (note) {
-    var noteEl = node("p", "card-note", note);
-    if (noteKind) { noteEl.dataset.note = noteKind; }
-    card.appendChild(noteEl);
-  }
+  runClock(kind === "connected" || kind === "conflict");
+  refocusAction(card, focused);
+}
 
-  if (kind === "connected" || kind === "connecting") {
-    var facts = node("dl", "facts");
-    facts.appendChild(fact("Interface", status.ifname));
-    facts.appendChild(fact("VPN address", status.vpnIp));
-    facts.appendChild(fact("Gateway", status.gateway));
-    facts.appendChild(fact("Routes", (status.routes || []).join("  ") || null));
-    card.appendChild(facts);
+/* "conflict" and "failed" are the two words data-card adds to session.State.
+ * A conflict is a live tunnel, so it is amber rather than red: everything
+ * works, one subnet went to host routes instead. A failure is only a failure
+ * once the session has landed back in idle -- while it is still unwinding,
+ * the state machine's own word for where it is is the truer one. */
+function cardKind(s, status) {
+  if (s.state === "idle") { return failure() ? "failed" : "idle"; }
+  if (s.state === "connected" && status.conflict) { return "conflict"; }
+  return s.state;
+}
+
+/* The two boxes every state is built from, made once and kept. line is the
+ * summary row that is the whole card when it is collapsed; more is the detail
+ * block CSS animates to nothing in the idle state. Both are returned emptied,
+ * ready to be filled. */
+function cardShell(card) {
+  var line = card.querySelector(".card-line");
+  var inner = card.querySelector(".card-more-inner");
+  if (!line || !inner) {
+    card.textContent = "";
+    line = node("div", "card-line");
+    var more = node("div", "card-more");
+    inner = node("div", "card-more-inner");
+    more.appendChild(inner);
+    card.appendChild(line);
+    card.appendChild(more);
+  }
+  line.textContent = "";
+  inner.textContent = "";
+  return { line: line, more: inner };
+}
+
+/* The summary line: a state dot (coloured by data-card in style.css, never
+ * here), the headline, and one dim value out at the right edge. */
+function cardLine(shell, headline, meta) {
+  shell.line.appendChild(node("span", "dot"));
+  shell.line.appendChild(node("span", "card-headline", headline));
+  if (meta) { shell.line.appendChild(meta); }
+}
+
+function metaText(text, mono) {
+  return node("span", mono ? "card-meta mono" : "card-meta", text);
+}
+
+// 1. idle -- and this is the one that has to be a single line.
+function renderIdleCard(shell, s) {
+  cardLine(shell, "Not connected", metaText(identity(s)));
+}
+
+/* account · user · N devices: the answer to "am I looking at the right
+ * account", which is the only thing worth carrying on a collapsed line. An
+ * unknown count is a dash -- 0 devices is a real answer, and this is not it. */
+function identity(s) {
+  var count = s.deviceCount;
+  var known = count !== null && count !== undefined;
+  return [value(s.account), value(s.user),
+          (known ? String(count) : DASH)
+            + (Number(count) === 1 ? " device" : " devices")].join(MIDDOT);
+}
+
+// 2. connecting -- the staged checklist, and a way out of it.
+function renderConnectingCard(shell, status) {
+  var progress = stepProgress();
+  var device = status.device;
+  cardLine(shell, device && device.name ? "Connecting " + device.name : "Connecting",
+           metaText(stepCount(progress), true));
+  refusalNote(shell.more);
+  shell.more.appendChild(stepList(progress));
+  shell.more.appendChild(cardActions(cardButton("disconnect", "Cancel")));
+}
+
+/* Tearing down. Not one of the five, but the session has a fourth state and
+ * a card that went blank for the second or two it takes would be a worse
+ * answer than saying so. */
+function renderDisconnectingCard(shell, status) {
+  var device = status.device;
+  cardLine(shell, device && device.name ? "Disconnecting " + device.name : "Disconnecting", null);
+  refusalNote(shell.more);
+  shell.more.appendChild(connectionFacts(status, false));
+}
+
+// 3 and 4. connected, and connected-but-degraded.
+function renderConnectedCard(shell, status, conflicted) {
+  var device = status.device;
+  cardLine(shell, device && device.name ? device.name : "Connected", uptimeMeta(status.since));
+  refusalNote(shell.more);
+  if (conflicted) {
+    var said = routeMessage();
+    if (said) {
+      var note = node("p", "card-note", said);
+      note.dataset.note = "warn";
+      shell.more.appendChild(note);
+    }
+  }
+  shell.more.appendChild(connectionFacts(status, conflicted));
+  // Task 9 fills this with the live statistics strip. Empty until then, and
+  // display:none while it is empty, so it costs no space in the meantime.
+  var stats = node("div", "card-stats");
+  stats.id = "card-stats";
+  shell.more.appendChild(stats);
+  shell.more.appendChild(cardActions(cardButton("disconnect", "Disconnect")));
+}
+
+/* The instrument readout. In the conflict case it also names the network that
+ * overlapped and every host route installed in place of the subnet -- the
+ * facts the backend reported, verbatim, next to the sentence it wrote about
+ * them. routeMode is shown as the backend's own word ("hosts", "subnet",
+ * "none") rather than translated: it is a field, and fields read as data. */
+function connectionFacts(status, conflicted) {
+  var facts = node("dl", "facts");
+  facts.appendChild(fact("Gateway", status.gateway));
+  facts.appendChild(fact("Interface", status.ifname));
+  facts.appendChild(fact("VPN address", status.vpnIp));
+  facts.appendChild(factList("Routes", status.routes));
+  if (conflicted) {
+    facts.appendChild(fact("Overlaps", status.conflict));
+    facts.appendChild(fact("Route mode", status.routeMode));
+  }
+  return facts;
+}
+
+// 5. failed.
+function renderFailedCard(shell) {
+  var fault = failure() || {};
+  var device = ui.lastDevice;
+  var progress = stepProgress();
+  cardLine(shell, device && device.name ? "Could not connect " + device.name : "Connection failed",
+           null);
+
+  var box = node("p", "error");
+  fillFault(box, fault, "The connection failed.");
+  shell.more.appendChild(box);
+  // Where it got to before it stopped: "Talk2M has not seen my tunnel yet" and
+  // "the Ewon never answered" are different problems with the same red box.
+  if (stepCount(progress) !== null) { shell.more.appendChild(stepList(progress)); }
+  shell.more.appendChild(cardActions(retryButton(device)));
+}
+
+/* Retry goes back to the device the attempt was for. Disabled -- with the
+ * reason on it -- under exactly the rule the fleet's own Connect button uses,
+ * so the two can never disagree about whether a device is reachable. */
+function retryButton(device) {
+  var button = cardButton("retry", "Retry");
+  var row = device ? findRow(device.id) : null;
+  if (!row) {
+    button.disabled = true;
+    button.title = "Pick a device below to try again.";
+  } else if (connectBlocked(row.status)) {
+    button.disabled = true;
+    button.title = connectReason(row);
+  }
+  return button;
+}
+
+/* A connect() or disconnect() that was refused outright answers with a fault
+ * and pushes no Event at all, so there is nothing in the checklist to see. In
+ * idle that refusal IS the failed card; in every other state it is this: the
+ * same fault box, above whatever the card was already showing. */
+function refusalNote(more) {
+  if (!ui.lastError) { return; }
+  var box = node("p", "error");
+  fillFault(box, ui.lastError, "That did not work.");
+  more.appendChild(box);
+}
+
+function cardActions(button) {
+  var wrap = node("div", "card-actions");
+  wrap.appendChild(button);
+  return wrap;
+}
+
+function cardButton(action, label) {
+  var button = node("button", null, label);
+  button.type = "button";
+  button.dataset.action = action;
+  return button;
+}
+
+// -- the checklist -------------------------------------------------------
+
+/* The ORDER and the MEMBERSHIP of the checklist come from ui.steps, which is
+ * session.STEPS over the bridge. This is only the wording, and any step it
+ * has no word for renders under its own id rather than disappearing -- so a
+ * step added in Python shows up here the day it is added, unnamed but never
+ * missing. */
+var STEP_LABELS = {
+  endpoint: "Endpoint chosen",
+  tunnel: "Tunnel up",
+  registered: "Talk2M sees the tunnel",
+  device: "Device connected",
+  route: "LAN routed"
+};
+
+// The dot is coloured, and colour alone is never a status: this is what a
+// screen reader gets instead, one word per row.
+var STEP_WORDS = {
+  done: "done",
+  active: "in progress",
+  failed: "failed",
+  pending: "pending"
+};
+
+/* The events belonging to the attempt in progress -- or to the one that just
+ * failed. ui.logs is a rolling buffer of everything, several attempts deep,
+ * so the slice starts at the last time the first step said "start". */
+function attemptEvents() {
+  var first = ui.steps[0];
+  if (!first) { return []; }
+  for (var i = ui.logs.length - 1; i >= 0; i--) {
+    if (ui.logs[i].step === first && ui.logs[i].status === "start") {
+      return ui.logs.slice(i);
+    }
+  }
+  return [];
+}
+
+/* Where the sequence has got to, as {step: {state, message}}. Derived from the
+ * event stream every time rather than accumulated as events arrive, so it is
+ * the same answer whether they came in live or were replayed by logs() into a
+ * window that opened halfway through. */
+function stepProgress() {
+  var progress = {};
+  var events = attemptEvents();
+  for (var i = 0; i < events.length; i++) {
+    var evt = events[i];
+    // "log" is openvpn's own stdout, which belongs in the log pane.
+    if (evt.step === "log" || ui.steps.indexOf(evt.step) === -1) { continue; }
+    progress[evt.step] = {
+      state: evt.status === "ok" ? "done" : (evt.status === "fail" ? "failed" : "active"),
+      message: evt.message
+    };
+  }
+  return progress;
+}
+
+/* One row per step: the state dot, the label, and what that step actually
+ * said. The message is the point of the whole element -- a connect takes 5 to
+ * 20 seconds and can stall at any of the five, and "Waiting for Talk2M to see
+ * the tunnel" for fifteen seconds is a different problem from "Connecting
+ * Boulangerie Lambert" for fifteen seconds. Done steps keep their result
+ * (the endpoint, the interface, the route), which is the same line the log
+ * pane has, at a glance and without opening it. */
+function stepList(progress) {
+  var list = node("ol", "steps");
+  for (var i = 0; i < ui.steps.length; i++) {
+    var step = ui.steps[i];
+    var at = progress[step] || null;
+    var state = at ? at.state : "pending";
+    var item = node("li", "step");
+    item.dataset.step = state;
+    item.appendChild(node("span", "dot"));
+    item.appendChild(node("span", "step-label", STEP_LABELS[step] || step));
+    var message = (at && at.message) || "";
+    var said = node("span", "step-msg mono", message);
+    if (message) { said.title = message; }   // truncated on screen; whole on hover
+    item.appendChild(said);
+    item.appendChild(node("span", "sr-only", STEP_WORDS[state] || state));
+    list.appendChild(item);
+  }
+  return list;
+}
+
+/* "2 / 5" -- how far in, without inventing a progress bar for a sequence
+ * whose steps take wildly different times. null when the attempt has left no
+ * trace at all, which is how the failed card knows there is no list to draw. */
+function stepCount(progress) {
+  var done = 0;
+  var seen = 0;
+  for (var i = 0; i < ui.steps.length; i++) {
+    var at = progress[ui.steps[i]];
+    if (at) { seen++; }
+    if (at && at.state === "done") { done++; }
+  }
+  return seen ? done + " / " + ui.steps.length : null;
+}
+
+/* The route step's own words for what it did about a conflict. The wording is
+ * the backend's, never ours: vpn.plan_routes made the decision and session.py
+ * wrote the sentence, and a second sentence composed here would be a second
+ * source of truth for it. If the event is not in the buffer -- the window can
+ * open long after the connect -- there is no sentence, and the facts below it
+ * still name the overlapping network and every host route installed. */
+function routeMessage() {
+  var events = attemptEvents();
+  for (var i = events.length - 1; i >= 0; i--) {
+    if (events[i].step === "route" && events[i].status === "ok") { return events[i].message; }
+  }
+  return "";
+}
+
+// -- uptime --------------------------------------------------------------
+
+function pad2(n) {
+  return (n < 10 ? "0" : "") + n;
+}
+
+/* RECOMPUTED FROM since, never incremented. A counter ticked in JS drifts
+ * against the clock, and after the laptop has slept and resumed it reports how
+ * long this page has been awake rather than how old the tunnel is -- which is
+ * exactly the moment someone is looking at it to decide whether the tunnel
+ * survived. since is a Unix time in seconds, as time.time() gave it. */
+function uptimeText(since) {
+  if (since === null || since === undefined || since === "") { return DASH; }
+  var seconds = Math.floor(Date.now() / 1000 - Number(since));
+  if (isNaN(seconds)) { return DASH; }
+  if (seconds < 0) { seconds = 0; }   // a clock that stepped backwards
+  var hours = Math.floor(seconds / 3600);
+  var minutes = Math.floor((seconds % 3600) / 60);
+  if (hours) { return hours + ":" + pad2(minutes) + ":" + pad2(seconds % 60); }
+  return minutes + ":" + pad2(seconds % 60);
+}
+
+function uptimeMeta(since) {
+  var meta = node("span", "card-meta");
+  meta.appendChild(node("span", "card-meta-label", "up"));
+  meta.appendChild(document.createTextNode(" "));
+  var cell = node("span", "mono", uptimeText(since));
+  cell.id = "card-uptime";
+  meta.appendChild(cell);
+  return meta;
+}
+
+var uptimeTimer = null;
+
+/* One second is the coarsest tick that still looks alive, and the cheapest
+ * thing it could possibly do: write one string into one span. It does not
+ * re-render the card (that would replace the button under someone's finger
+ * once a second) and it does not ask the bridge for anything. */
+function tickUptime() {
+  var cell = el("card-uptime");
+  var status = (ui.snapshot && ui.snapshot.status) || null;
+  if (!cell || !status) { runClock(false); return; }
+  cell.textContent = uptimeText(status.since);
+}
+
+function runClock(on) {
+  if (on && uptimeTimer === null) {
+    uptimeTimer = setInterval(tickUptime, 1000);
+  } else if (!on && uptimeTimer !== null) {
+    clearInterval(uptimeTimer);
+    uptimeTimer = null;
   }
 }
 
-/* What the connect sequence last said about itself. Step "log" is skipped:
- * that is openvpn's own stdout, which belongs in the log pane -- the card
- * should be showing which stage we are at, not the newest line of noise. */
-function lastStepMessage() {
-  for (var i = ui.logs.length - 1; i >= 0; i--) {
-    if (ui.logs[i].step !== "log") { return ui.logs[i].message; }
-  }
-  return "";
+// -- failures ------------------------------------------------------------
+
+/* What went wrong, out of the two places it can arrive from. connect() and
+ * disconnect() answer {ok:false, error:{code, message, hint}} -- the only
+ * place the fault NAME exists. A "fail" Event carries a message and a detail
+ * and no code, and is all there is when the tunnel dies on its own, long
+ * after connect() returned. Either can be missing; both being missing means
+ * nothing has failed. */
+function failure() {
+  var refusal = ui.lastError;
+  var evt = ui.lastFail;
+  if (!refusal && !evt) { return null; }
+  return {
+    code: (refusal && refusal.code) || "",
+    message: (refusal && refusal.message) || (evt && evt.message) || "",
+    hint: (refusal && refusal.hint) || (evt && evt.detail) || ""
+  };
+}
+
+// -- focus ---------------------------------------------------------------
+
+/* A card render replaces its own buttons, and during a connect that happens
+ * for every line openvpn writes. Whoever had Cancel focused would lose it
+ * several times a second, so the action under the focus is put back onto the
+ * button that replaced it. */
+function focusedAction() {
+  var active = document.activeElement;
+  if (!active || !active.closest || !active.closest("#card")) { return null; }
+  return (active.dataset && active.dataset.action) || null;
+}
+
+function refocusAction(card, action) {
+  if (!action) { return; }
+  var again = card.querySelector('[data-action="' + action + '"]');
+  if (again && !again.disabled && typeof again.focus === "function") { again.focus(); }
 }
 
 /* Name, description, serial, LAN IP -- exactly the four fields a person
@@ -447,14 +855,45 @@ function requestConnect(id) {
   var row = findRow(id);
   if (row && connectBlocked(row.status)) { return Promise.resolve(); }
   if (!window.catchfree || typeof window.catchfree.connect !== "function") { return Promise.resolve(); }
+  if (row) { ui.lastDevice = { id: row.id, name: row.name }; }
+  var attempt = ++ui.attempt;
   return Promise.resolve(window.catchfree.connect(id)).then(function (result) {
-    if (result && !result.ok && result.error) {
-      // Task 8 owns a proper surface for a refused connect; until then, do
-      // not let it disappear silently.
-      console.error("catchfree: connect failed:", result.error);   // eslint-disable-line no-console
+    // A connect that was cancelled -- or superseded by another request -- has
+    // already been answered by whatever came after it. Its refusal describes a
+    // sequence nobody is waiting on any more, so it is not news.
+    if (ui.attempt !== attempt) { return refresh(); }
+    // The refusal is the only place the fault NAME exists: an Event carries a
+    // message and a hint and never a code. The card reads it from here, and
+    // for a connect refused before it began (no device, not logged in) it is
+    // the only trace of the failure at all. See failure().
+    ui.lastError = (result && !result.ok && result.error) ? result.error : null;
+    return refresh();
+  });
+}
+
+/* Cancel and Disconnect are the same call: ConnectSession.disconnect() tears
+ * down whatever stage the sequence had reached. Like requestConnect, this only
+ * ever runs from an explicit click -- it acts on real hardware. */
+function requestDisconnect() {
+  if (!window.catchfree || typeof window.catchfree.disconnect !== "function") { return Promise.resolve(); }
+  ui.attempt++;
+  return Promise.resolve(window.catchfree.disconnect()).then(function (result) {
+    if (result && result.ok === false && result.error) {
+      ui.lastError = result.error;
+    } else {
+      // Asked for and got: this is not a failure, and the card must land on
+      // the collapsed idle line rather than on a red box nobody asked for.
+      ui.lastError = null;
+      ui.lastFail = null;
     }
     return refresh();
   });
+}
+
+function requestRetry() {
+  var device = ui.lastDevice;
+  if (!device || device.id === null || device.id === undefined) { return Promise.resolve(); }
+  return requestConnect(device.id);
 }
 
 /* Up/Down: moves ui.selected by one row within the currently filtered list.
@@ -559,11 +998,9 @@ function setLoginBusy(busy) {
 }
 
 /* error is {code, message, hint} (any of the three can be missing or falsy),
- * or null/undefined to clear the box. Built with createElement/textContent
- * only: this renders text a Talk2M fault chose, which must never be trusted
- * with innerHTML. The sentence is the primary text; the fault code (if any)
- * trails it in small monospace, for searching, never as the headline; the
- * hint (if any) sits on its own line beneath. */
+ * or null/undefined to clear the box. Shares fillFault with the connection
+ * card: a refused login and a refused connect are the same shape and deserve
+ * the same reading. */
 function showLoginError(error) {
   var box = el("login-error");
   box.textContent = "";
@@ -571,14 +1008,7 @@ function showLoginError(error) {
     box.hidden = true;
     return;
   }
-  box.appendChild(node("span", null, error.message || "Login failed."));
-  if (error.code) {
-    box.appendChild(document.createTextNode(" "));
-    box.appendChild(node("span", "mono error-code", error.code));
-  }
-  if (error.hint) {
-    box.appendChild(node("span", "error-hint", error.hint));
-  }
+  fillFault(box, error, "Login failed.");
   box.hidden = false;
 }
 
@@ -677,7 +1107,9 @@ window.catchfreeEvent = function (evt) {
   if (evt.status === "fail") {
     ui.lastFail = evt;
   } else if (evt.status === "start" && evt.step === ui.steps[0]) {
-    ui.lastFail = null;   // a new attempt has begun; the old failure is history
+    // A new attempt has begun; the old failure is history.
+    ui.lastFail = null;
+    ui.lastError = null;
   }
   // An event can land before the bridge is in hand (the mock's own hooks can
   // push one at any time). Keep the line either way; just do not go asking a
@@ -700,6 +1132,17 @@ function wire() {
 
   el("search").addEventListener("input", function (event) {
     setFilter(event.target.value);
+  });
+
+  /* One delegated listener for the card's controls, because renderCard
+   * replaces them on every event it draws. data-action is the whole
+   * vocabulary: "disconnect" (Cancel and Disconnect are the same call) and
+   * "retry". */
+  el("card").addEventListener("click", function (event) {
+    var button = event.target.closest("[data-action]");
+    if (!button || button.disabled) { return; }
+    if (button.dataset.action === "disconnect") { requestDisconnect(); }
+    if (button.dataset.action === "retry") { requestRetry(); }
   });
 
   el("fleet-rows").addEventListener("click", function (event) {

@@ -106,6 +106,11 @@ body { --state: var(--border); }
 body[data-state="connecting"],
 body[data-state="disconnecting"] { --state: var(--warn); }
 body[data-state="connected"] { --state: var(--ok); }
+/* Both of these are data-card values the session state machine has no name
+ * for, and both must win over the data-state rules above -- same specificity,
+ * so they are here, last. A conflict is a working tunnel with one subnet
+ * routed by host instead, which is degraded, not broken: amber, not red. */
+body[data-card="conflict"] { --state: var(--warn); }
 body[data-card="failed"] { --state: var(--bad); }
 
 /* -- base -------------------------------------------------------------- */
@@ -400,19 +405,35 @@ body[data-surface="main"] #main {
 
 /* -- the connection card ----------------------------------------------- */
 
+/* The card is adaptive, and that is the layout decision this window turns on.
+ * Idle, with ~280 sites in the list below, it collapses to a single line --
+ * the same height as a fleet row -- and the search box under it becomes what
+ * the eye lands on. In every other state it expands and is the headline.
+ *
+ * The shape is always the same two boxes: .card-line, one row, always
+ * visible; and .card-more, which collapses to nothing when data-card is
+ * "idle". app.js keeps both boxes and rewrites only their contents, because a
+ * transition cannot run on an element that was just replaced.
+ */
+
 .card {
   position: relative;
   overflow: hidden;
   width: min(var(--column), 100%);
   justify-self: center;
   margin-top: var(--gap-l);
-  display: grid;
-  gap: var(--gap-s);
   background: var(--surface);
   border: var(--hair) solid var(--border);
   border-radius: var(--radius);
   padding: var(--pad) var(--gap-l);
-  transition: border-color var(--speed);
+  transition: border-color var(--speed), padding var(--speed);
+}
+
+/* Collapsed: --gap-s above and below one line of body text is exactly a .row,
+ * which is the point -- it has to read as a line, not as a shrunken box. */
+.card[data-card="idle"] {
+  padding-top: var(--gap-s);
+  padding-bottom: var(--gap-s);
 }
 
 .card::before {
@@ -424,11 +445,83 @@ body[data-surface="main"] #main {
   transition: background var(--speed-slow);
 }
 
+.card-line {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+  min-width: 0;
+}
+
+.card-line .dot { flex: none; }
+
+/* Device names are free text from Talk2M and some of them are long: the
+ * headline takes the room that is left and ellipsises rather than wrapping
+ * the one-line card onto two. */
 .card-headline {
   font-size: var(--fs-lead);
   line-height: var(--lh-tight);
   letter-spacing: var(--track-tight);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+
+/* Collapsed, the headline is a line of the list it sits above, not a title. */
+.card[data-card="idle"] .card-headline {
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+}
+
+.card-meta {
+  margin-left: auto;
+  flex: none;
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.card-meta-label {
+  font-size: var(--fs-micro);
+  letter-spacing: var(--track-wide);
+  text-transform: uppercase;
+}
+
+/* The dot on the summary line is the card's state in one glyph, and it is
+ * coloured HERE, from data-card, never in app.js. Idle keeps the hollow grey
+ * from the base .dot rule: not connected, nothing wrong. */
+.card[data-card="connecting"] .card-line .dot,
+.card[data-card="disconnecting"] .card-line .dot { border-color: var(--warn); }
+.card[data-card="connected"] .card-line .dot { background: var(--ok); border-color: var(--ok); }
+.card[data-card="conflict"] .card-line .dot { background: var(--warn); border-color: var(--warn); }
+.card[data-card="failed"] .card-line .dot { background: var(--bad); border-color: var(--bad); }
+
+/* The collapse itself: a 0fr -> 1fr grid row, which is the one way to animate
+ * to and from a height nobody has measured. The inner box is what clips, so
+ * its own top spacing disappears with it -- a padding on the outer box would
+ * survive the collapse and leave a gap under the line. An engine that cannot
+ * interpolate grid-template-rows snaps between the two instead of easing,
+ * which is a lesser answer, not a broken one. */
+.card-more {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows var(--speed), opacity var(--speed);
+}
+
+.card[data-card="idle"] .card-more {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+.card-more-inner {
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+  gap: var(--gap);
+}
+
+.card-more-inner > :first-child { margin-top: var(--gap); }
 
 .card-note {
   font-size: var(--fs-small);
@@ -437,6 +530,74 @@ body[data-surface="main"] #main {
 
 .card-note[data-note="warn"] { color: var(--warn); }
 .card-note[data-note="bad"] { color: var(--bad); }
+
+/* One control, left-aligned under the facts. Deliberately the plain button
+ * idiom and not the filled one #login-submit and .connect-btn use: connecting
+ * is a primary action, hanging up is not. */
+.card-actions {
+  display: flex;
+  gap: var(--gap);
+}
+
+/* Task 9 fills this with the live statistics strip; until it does, it must
+ * not cost a grid gap. */
+.card-stats:empty { display: none; }
+
+/* -- the connecting checklist ------------------------------------------ */
+
+/* Five rows, one per session.STEPS entry, each carrying what that step said:
+ * the endpoint chosen, the interface and address, the route installed. The
+ * message is truncated to one line -- the whole of it is in the title, and in
+ * the log pane below. */
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--gap-s);
+}
+
+.step {
+  display: grid;
+  grid-template-columns: 10px auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--gap);
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+}
+
+/* Done is settled and reads as ordinary text; the step in flight is the one
+ * line the eye should land on, and it is the only amber thing in the card. */
+.step[data-step="done"] .step-label { color: var(--text); }
+.step[data-step="active"] .step-label { color: var(--warn); }
+.step[data-step="failed"] .step-label { color: var(--bad); }
+
+.step[data-step="done"] .dot { background: var(--ok); border-color: var(--ok); }
+.step[data-step="active"] .dot { background: transparent; border-color: var(--warn); }
+.step[data-step="failed"] .dot { background: var(--bad); border-color: var(--bad); }
+
+.step-msg {
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* For a screen reader, which cannot see the dot: one word per row, saying
+ * what the colour says. Never rely on colour alone -- same rule as the
+ * fleet's rowLabel(). */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 /* Instrument readout: a dim mono label over the value it names. */
 .facts {
