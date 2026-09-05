@@ -38,6 +38,15 @@ class ReadCountersTest(unittest.TestCase):
         self.assertEqual(got["txDropped"], 0)
         self.assertEqual(got["rxBytes"], 10)
 
+    def test_no_counters_readable_is_none_not_all_zero(self):
+        # The directory can outlive the interface for a moment (the daemon
+        # tears the tap device down while a poll is mid-read). If not one of
+        # the six files could be read, that is a gone interface, not one
+        # pushing zero traffic -- returning an all-zero dict here would be a
+        # lie the caller cannot tell from the real thing.
+        os.makedirs(os.path.join(self.root, "tap0", "statistics"))
+        self.assertIsNone(stats.read_counters("tap0", root=self.root))
+
 
 class SamplerTest(unittest.TestCase):
     def setUp(self):
@@ -90,11 +99,17 @@ class SamplerTest(unittest.TestCase):
 
     def test_switching_interface_discards_the_previous_baseline(self):
         # Differencing tap0's counters against tap1's would invent traffic.
+        # tap1's counter is deliberately LARGER than tap0's baseline: if the
+        # ifname check were missing, delta >= 0 would let this sail through
+        # the reset guard and report a fabricated 100000 B/s rate instead of
+        # None. (A smaller tap1 counter wouldn't discriminate: it would be
+        # caught by the negative-delta reset guard regardless of whether the
+        # ifname check exists.)
         self.counters(rx_bytes=100000)
         self.sampler.sample("tap0", root=self.root)
         self.now += 1.0
-        write_counters(self.root, "tap1", rx_bytes=5, tx_bytes=5, rx_packets=0,
-                       tx_packets=0, rx_dropped=0, tx_dropped=0)
+        write_counters(self.root, "tap1", rx_bytes=200000, tx_bytes=200000,
+                       rx_packets=0, tx_packets=0, rx_dropped=0, tx_dropped=0)
         got = self.sampler.sample("tap1", root=self.root)
         self.assertIsNone(got["rxRate"])
 
@@ -168,6 +183,30 @@ class PingTest(unittest.TestCase):
         self.assertIn("-n", seen["argv"])      # no reverse DNS on a VPN link
         self.assertIn("-c", seen["argv"])
         self.assertIn("-W", seen["argv"])
+
+    def test_run_ping_pins_the_c_locale(self):
+        # PING_RE expects a dot for the rtt decimal separator. Under a
+        # locale that uses a comma (French, as on the primary user's
+        # Belgian system), the rtt would silently fail to parse. Pin LC_ALL
+        # so `ping`'s output is locale-independent, without stripping the
+        # rest of the environment (PATH included).
+        seen = {}
+
+        class FakeProc(object):
+            def communicate(self, timeout=None):
+                return b"", None
+
+            def kill(self):
+                pass
+
+        def fake_popen(argv, stdout=None, stderr=None, env=None):
+            seen["env"] = env
+            return FakeProc()
+
+        stats._run_ping(["ping", "-n", "-c", "1", "10.0.0.1"], 3,
+                        popen=fake_popen)
+        self.assertEqual(seen["env"]["LC_ALL"], "C")
+        self.assertIn("PATH", seen["env"])
 
 
 if __name__ == "__main__":

@@ -44,14 +44,23 @@ def read_counters(ifname, root=SYS_NET):
     if not os.path.isdir(base):
         return None
     got = {}
+    any_read = False
     for key, filename in COUNTERS:
         try:
             with open(os.path.join(base, filename)) as handle:
                 got[key] = int(handle.read().strip())
+            any_read = True
         except (IOError, OSError, ValueError):
             # Drivers vary in which counters they expose. One missing file must
             # not cost us the others.
             got[key] = 0
+    if not any_read:
+        # Not one counter could be read: the interface vanished between the
+        # isdir check and these opens (the daemon tears the tap device down
+        # while a poll is mid-read), not a live interface pushing zero
+        # traffic. An all-zero dict here would be indistinguishable from
+        # that -- and a lie.
+        return None
     return got
 
 
@@ -132,10 +141,16 @@ def probe_rtt(address, count=1, timeout=1, runner=None):
     return parse_ping(output)
 
 
-def _run_ping(argv, timeout):
+def _run_ping(argv, timeout, popen=subprocess.Popen):
+    # PING_RE expects a '.' decimal separator. Under a locale that uses a
+    # comma (French, plausible on the primary user's Belgian system), the
+    # rtt would silently fail to parse. Pin LC_ALL on a copy of the real
+    # environment -- a bare dict would strip PATH and break the exec.
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
+        proc = popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                     env=env)
     except (IOError, OSError):
         return None
     try:
