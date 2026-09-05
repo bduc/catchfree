@@ -184,12 +184,30 @@ function setLocalState(state) {
   render();
 }
 
+var snapshotPending = false;   // a snapshot() is outstanding
+var snapshotQueued = false;    // something asked for one while it was
+
 /* The authoritative read. One snapshot() -> one render(), and the ONLY thing
  * in this file that can undo a local state. It is a correction, never the
- * mechanism the connecting card depends on: see the module comment. */
+ * mechanism the connecting card depends on: see the module comment.
+ *
+ * COALESCED, never concurrent. This is called once per pushed Event, and
+ * openvpn writes about ten lines a second during a connect -- while the
+ * daemon, being inside connect(), answers none of them. Each call is a
+ * blocking round trip on ServiceBackend's one socket and a fresh thread on
+ * pywebview's side, so an unguarded connect parks a couple of hundred of
+ * them waiting on a socket that is busy. At most one is in flight; a request
+ * that arrives while one is outstanding is collapsed into a single follow-up
+ * read that runs when it answers, which is what keeps the last word
+ * authoritative rather than merely dropping the burst. */
 function refresh() {
+  if (snapshotPending) {
+    snapshotQueued = true;
+    return Promise.resolve();
+  }
+  snapshotPending = true;
   var epoch = ui.localEpoch;
-  return Promise.resolve(window.catchfree.snapshot()).then(function (snapshot) {
+  var reading = Promise.resolve(window.catchfree.snapshot()).then(function (snapshot) {
     ui.snapshot = snapshot;
     // Asked after the last local transition, so its answer is at least as new
     // as ours and supersedes it. Asked before, and it is a stale answer to a
@@ -204,6 +222,21 @@ function refresh() {
     }
     render();
   });
+  // The rejection still reaches the caller (attemptLogin and start() both
+  // handle one); it just does not get to leave the guard latched.
+  return reading.then(releaseRefresh, function (err) {
+    releaseRefresh();
+    throw err;
+  });
+}
+
+function releaseRefresh() {
+  snapshotPending = false;
+  if (!snapshotQueued) { return; }
+  snapshotQueued = false;
+  // Nobody is waiting on this one -- it exists so the collapsed burst still
+  // ends on a current snapshot -- so its failure is nobody's to report.
+  refresh().catch(function () {});
 }
 
 // -- render -------------------------------------------------------------
@@ -731,6 +764,7 @@ var statsGeneration = 0;    // bumped on every start/stop; guards a stats()
                              // connection) from writing into this one's data
 var statsHistory = { rx: [], tx: [] };   // ring buffers, oldest first
 var lastStats = null;       // the most recent reading, or null before the first
+var statsPending = false;   // a stats() is outstanding; see pollStats
 
 function resetStatsHistory() {
   statsHistory.rx = [];
@@ -907,13 +941,27 @@ function paintStats(stats) {
  * write a stale sample into a ring buffer that has already moved on. */
 function pollStats() {
   if (!window.catchfree || typeof window.catchfree.stats !== "function") { return; }
+  // One reading at a time. stats() is a blocking round trip that can take a
+  // full second all by itself -- probe_rtt's ping waits that long on a
+  // gateway that has gone quiet, which is exactly when someone is watching
+  // this panel -- and a 1 Hz timer that fires regardless would queue a
+  // request per second behind it, on the socket, forever. A skipped tick
+  // costs one sample; an unbounded queue costs the window.
+  if (statsPending) { return; }
   var generation = statsGeneration;
+  statsPending = true;
   Promise.resolve(window.catchfree.stats()).then(function (result) {
+    statsPending = false;
     if (generation !== statsGeneration) { return; }   // stopped or restarted meanwhile
     var stats = (result && result.ok) ? result.result : nullStats();
     lastStats = stats;
     recordSample(stats);
     paintStats(stats);
+  }, function () {
+    // Not a documented path (bridge.py answers with an envelope rather than
+    // raising across the webview boundary), but a rejection that left the
+    // flag latched would stop the panel for good.
+    statsPending = false;
   });
 }
 
@@ -934,6 +982,10 @@ function runStatsPoll(on) {
     if (statsTimer !== null) { return; }
     statsGeneration++;
     resetStatsHistory();
+    // A reading left outstanding by the previous connection must not cost
+    // this one its first tick; the generation bump above already makes that
+    // reply, whenever it lands, unable to write into this connection's data.
+    statsPending = false;
     // Seeded from this render's own snapshot rather than an extra stats()
     // round trip: bridge.snapshot() already reads the backend's stats as
     // part of building it, and for the very first render of a new

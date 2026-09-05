@@ -76,6 +76,7 @@ function makeWindow(doc, clock) {
 function makeBridge(options) {
   options = options || {};
   var held = [];
+  var heldStats = [];
   var bridge = {
     calls: { snapshot: 0, stats: 0, logs: 0, steps: 0, connect: 0, disconnect: 0, login: 0 },
     snapshotValue: options.snapshot || null,
@@ -90,7 +91,10 @@ function makeBridge(options) {
     stats: function () {
       bridge.calls.stats++;
       if (!bridge.holdingStats) { return Promise.resolve({ ok: true, result: bridge.statsValue }); }
-      return new Promise(function () { /* never settles until the test says so */ });
+      // stats() blocks too, and for a reason that has nothing to do with a
+      // connect: stats.probe_rtt runs a ping, which takes about a second to
+      // give up on a gateway that is not answering.
+      return new Promise(function (resolve) { heldStats.push(resolve); });
     },
     connect: function (id) {
       bridge.calls.connect++;
@@ -117,7 +121,13 @@ function makeBridge(options) {
       var waiting = held.splice(0, held.length);
       waiting.forEach(function (resolve) { resolve(bridge.snapshotValue); });
     },
-    heldCount: function () { return held.length; }
+    releaseStats: function () {
+      bridge.holdingStats = false;
+      var waiting = heldStats.splice(0, heldStats.length);
+      waiting.forEach(function (resolve) { resolve({ ok: true, result: bridge.statsValue }); });
+    },
+    heldCount: function () { return held.length; },
+    heldStatsCount: function () { return heldStats.length; }
   };
   return bridge;
 }

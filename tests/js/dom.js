@@ -541,10 +541,23 @@ Clock.prototype.setInterval = function (fn, delay) {
 
 Clock.prototype.clear = function (id) { this._timers.delete(id); };
 
+/* Lets every microtask queued so far run, which is what an engine does
+ * between two timer callbacks: setImmediate is a macrotask, so anything a
+ * callback promised has settled by the time this resolves. */
+function drainMicrotasks() {
+  return new Promise(function (resolve) { setImmediate(resolve); })
+    .then(function () { return new Promise(function (resolve) { setImmediate(resolve); }); });
+}
+
 /* Advances time, firing whatever comes due in order. Intervals re-arm, so a
  * 5000 ms tick over a 1 Hz poll fires it five times -- which is exactly the
- * shape of the "one request per tick, unbounded" bug this exists to catch. */
-Clock.prototype.tick = function (ms) {
+ * shape of the "one request per tick, unbounded" bug this exists to catch.
+ *
+ * ASYNC, and it has to be: promises settle between real timer callbacks, so a
+ * tick loop that fired five callbacks without letting any of them resolve in
+ * between would make every in-flight guard look like it was working. Await it.
+ */
+Clock.prototype.tick = async function (ms) {
   var until = this.now + ms;
   for (;;) {
     var due = null;
@@ -556,8 +569,10 @@ Clock.prototype.tick = function (ms) {
     this.now = due.at;
     if (due.every) { due.at = this.now + due.every; } else { this._timers.delete(dueId); }
     due.fn();
+    await drainMicrotasks();
   }
   this.now = until;
+  await drainMicrotasks();
 };
 
 Object.defineProperty(Clock.prototype, "pending", {
