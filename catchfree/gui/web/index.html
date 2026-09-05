@@ -66,11 +66,18 @@
       <p id="fleet-empty" class="empty" role="status" hidden>No device matches.</p>
     </section>
 
+    <!-- Filter chips are "all / session / openvpn", not "all / api / session /
+         openvpn": session.Event carries only step and status, no source field
+         (see PROTOCOL.md and session.py's own Event docstring), and step is
+         always either "log" (openvpn's own stdout, forwarded verbatim) or one
+         of the five connect-sequence steps. There is no third kind of event on
+         the wire to filter for -- a Talk2M API call is not itself an event,
+         it happens INSIDE a step -- so an "API" chip would filter a list that
+         can never match it. See app.js's sourceOf(). -->
     <details id="logs" class="logs">
       <summary><span class="eyebrow">Log</span></summary>
       <div class="log-filters">
         <button data-source="all" class="on">All</button>
-        <button data-source="api">API</button>
         <button data-source="session">Session</button>
         <button data-source="openvpn">OpenVPN</button>
         <button id="copy-log">Copy</button>
@@ -80,13 +87,47 @@
   </main>
 
   <dialog id="settings">
-    <form method="dialog" class="sheet">
+    <form method="dialog" id="settings-form" class="sheet">
       <header class="sheet-head">
         <h2 class="eyebrow">Settings</h2>
-        <button id="settings-close" value="close" aria-label="Close">&#10005;</button>
+        <button id="settings-close" type="submit" value="close" aria-label="Close">&#10005;</button>
       </header>
-      <!-- Filled by a later task. -->
-      <div id="settings-body"></div>
+      <div id="settings-body">
+        <label>OpenVPN binary
+          <input name="openvpnPath" type="text" placeholder="search PATH" autocomplete="off"
+                 spellcheck="false">
+        </label>
+        <label>Protocol preference
+          <select name="protocol">
+            <option value="auto" selected>Auto</option>
+            <option value="udp">UDP</option>
+            <option value="tcp">TCP</option>
+          </select>
+        </label>
+        <label>Log verbosity
+          <select name="logVerbosity">
+            <option value="quiet">Quiet</option>
+            <option value="normal" selected>Normal</option>
+            <option value="verbose">Verbose</option>
+          </select>
+        </label>
+        <fieldset class="settings-escape">
+          <legend class="eyebrow">Escape hatches</legend>
+          <p class="lead">HMS moves things. Leave these blank unless Talk2M itself told you to
+            change them.</p>
+          <label>API host override
+            <input name="apiHost" type="text" placeholder="client.api.talk2m.com" autocomplete="off"
+                   spellcheck="false">
+          </label>
+          <label>Client revision override
+            <input name="clientRevision" type="text" placeholder="7.0.3" autocomplete="off"
+                   spellcheck="false">
+          </label>
+        </fieldset>
+      </div>
+      <div class="sheet-actions">
+        <button id="settings-save" type="submit" value="save">Save</button>
+      </div>
     </form>
   </dialog>
 

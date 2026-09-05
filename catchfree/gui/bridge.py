@@ -29,6 +29,8 @@ Stdlib only, on purpose: this is where the GUI's logic lives, so it must be
 testable without pywebview, a display, an account, or root.
 """
 
+import json
+import os
 import queue
 import sys
 import threading
@@ -69,6 +71,123 @@ _STOP = object()
 # in prose so a front-end (or its own tests) has one place to check it
 # against instead of reverse-engineering it from example responses.
 ERROR_ENVELOPE = {"ok": False, "error": {"code": None, "message": None, "hint": None}}
+
+# The settings this front-end is allowed to persist, and their defaults --
+# every one a plain string, so neither this file nor a front-end has to
+# special-case a type per field. This dict IS the schema: get_settings()
+# never returns a key that is not here, and set_settings() never writes one
+# that is not here either. That second half is the actual security property
+# -- see set_settings' own docstring -- so if you are adding a field, add it
+# here, and never add "password", "smsCode", or anything certificate-shaped;
+# CLAUDE.md's ground rules apply to this file exactly as much as to rpc.scrub.
+SETTINGS_DEFAULTS = {
+    "openvpnPath": "",         # "" = search PATH, same default as vpn.find_openvpn()
+    "protocol": "auto",        # "udp" | "tcp" | "auto"
+    "apiHost": "",             # CATCHFREE_SERVER escape hatch; "" = the built-in host
+    "clientRevision": "",      # CATCHFREE_REVISION escape hatch; "" = the built-in one
+    "logVerbosity": "normal",  # "quiet" | "normal" | "verbose"
+}
+
+# The only accepted values for the two fields that are not free text. Any
+# other value for these two keys is dropped exactly like an unknown key would
+# be -- a stray value here would otherwise reach vpn.py or protocol.py as an
+# opaque string nothing downstream expects.
+_PROTOCOL_CHOICES = ("udp", "tcp", "auto")
+_LOG_VERBOSITY_CHOICES = ("quiet", "normal", "verbose")
+
+_CONFIG_DIR_NAME = "catchfree"
+_CONFIG_FILE_NAME = "config.json"
+
+
+def _default_settings_path():
+    """~/.config/catchfree/config.json, honouring XDG_CONFIG_HOME.
+
+    Called from Bridge.__init__, not cached at import time: a caller (a test,
+    or a real desktop session with XDG_CONFIG_HOME set) that sets the env var
+    before constructing a Bridge must get the answer that reflects it, which
+    a module-level constant computed once at import could not.
+    """
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(base, _CONFIG_DIR_NAME, _CONFIG_FILE_NAME)
+
+
+def _valid_setting(key, value):
+    """Whether `value` may be stored under `key`, checked at both read and write.
+
+    Two checks: the value has to be a string (every field in SETTINGS_DEFAULTS
+    is), and the two enum-shaped fields have to be one of their known values.
+    Anything else is not an error -- callers drop the field and keep whatever
+    was already there (the default, or an earlier valid write), the same
+    "degrade quietly" rule _load_settings applies to the file as a whole.
+    """
+    if not isinstance(value, str):
+        return False
+    if key == "protocol" and value not in _PROTOCOL_CHOICES:
+        return False
+    if key == "logVerbosity" and value not in _LOG_VERBOSITY_CHOICES:
+        return False
+    return True
+
+
+def _load_settings(path):
+    """Read settings from `path`. Never raises; a bad file reads as defaults.
+
+    A missing file, one that is not valid JSON, and valid JSON that is not an
+    object are all the same case here: the defaults, exactly as if nothing had
+    ever been saved. A person's tunnel setup must not break because this file
+    got corrupted, truncated by a crash mid-write, or -- since this is called
+    on every get_settings(), not just at startup -- briefly unreadable for a
+    reason that has nothing to do with catchfree at all.
+
+    Unknown keys, and known keys holding a value _valid_setting rejects, are
+    dropped rather than carried through to the caller -- the same rule
+    set_settings enforces on write, applied again here so a file this process
+    did not itself write (hand-edited, or from a version that understands
+    more fields than this one) cannot hand an unexpected key to the front-end
+    just because it made it onto disk some other way.
+    """
+    settings = dict(SETTINGS_DEFAULTS)
+    try:
+        with open(path, "r") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return settings
+    if not isinstance(raw, dict):
+        return settings
+    for key in SETTINGS_DEFAULTS:
+        value = raw.get(key)
+        if key in raw and _valid_setting(key, value):
+            settings[key] = value
+    return settings
+
+
+def _save_settings(path, settings):
+    """Write `settings` to `path` as 0600, creating a 0700 directory if needed.
+
+    Raises on a real I/O failure (a read-only filesystem, a file sitting where
+    the directory needs to be) rather than degrading quietly the way
+    _load_settings does: this is only ever called from Bridge.set_settings,
+    which is already wrapped exactly like every other write on that object --
+    the exception becomes an {"ok": False, "error": ...} envelope there. A
+    second silent-failure path here would just hide a real write failure from
+    the person who asked for it.
+
+    The permission bits are set explicitly with chmod rather than trusted to
+    the mode argument of os.makedirs/os.open: both of those are masked by the
+    process's umask before the kernel ever applies them, so a umask of 022
+    (an ordinary default) would otherwise leave the directory group/world-
+    readable and the file group/world-readable despite asking for 0700/0600
+    right here.
+    """
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    os.chmod(directory, 0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(path, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(settings, fh, indent=2, sort_keys=True)
+        fh.write("\n")
 
 
 def _event_dict(event):
@@ -202,8 +321,15 @@ class Bridge(object):
 
     ERROR_ENVELOPE = ERROR_ENVELOPE
 
-    def __init__(self, backend, on_event=None):
+    def __init__(self, backend, on_event=None, settings_path=None):
         self._backend = backend
+        # The class name, not a friendlier label invented here: this is a
+        # debugging aid, folded into snapshot() and read by the log pane's
+        # Copy button (see app.js's logReport()) for a paste-ready bug
+        # report -- "which backend" is exactly the question the class name
+        # answers, and a second taxonomy in this file would just be another
+        # thing to keep in sync with backend.py/service.py's actual classes.
+        self._backend_kind = type(backend).__name__
         self._on_event = on_event
         self._account = None
         self._user = None
@@ -212,6 +338,10 @@ class Bridge(object):
         self._pump = None
         self._closed = threading.Event()
         self._lock = threading.Lock()
+        # Resolved once here, not on every call: cheap, and it means a test
+        # (or a real session) that sets XDG_CONFIG_HOME before constructing
+        # this Bridge gets a stable answer for its whole lifetime.
+        self._settings_path = settings_path or _default_settings_path()
         if on_event is not None:
             self._queue = queue.Queue(_EVENT_QUEUE_SIZE)
             self._pump = threading.Thread(target=self._drain,
@@ -326,6 +456,7 @@ class Bridge(object):
             "user": self._user,
             "deviceCount": len(self._fleet),
             "serviceOk": service_ok,
+            "backendKind": self._backend_kind,
         }
 
     def steps(self):
@@ -375,6 +506,49 @@ class Bridge(object):
             return _error(exc)
         except Exception as exc:
             _diagnostic("logs", exc)
+            return _error(exc)
+
+    # -- settings: local config, not the Talk2M session -- no Backend call at all
+
+    def get_settings(self):
+        """The persisted settings, or SETTINGS_DEFAULTS if nothing is saved yet.
+
+        Practically never fails -- _load_settings already degrades every bad-
+        file case to defaults on its own -- but still wrapped like every other
+        method here: a Bridge method must never raise across the webview
+        boundary, full stop, not "except for the cases we didn't think of".
+        """
+        try:
+            return {"ok": True, "settings": _load_settings(self._settings_path)}
+        except Exception as exc:
+            _diagnostic("get_settings", exc)
+            return _error(exc)
+
+    def set_settings(self, patch):
+        """Merge `patch` onto the persisted settings and write the result back.
+
+        `patch` may be partial: only the keys it carries change, everything
+        else already on disk (or still at its default) is kept as is. Keys
+        SETTINGS_DEFAULTS does not name -- "password" chief among the ones
+        that must never appear there -- and values _valid_setting rejects for
+        the two enum fields are silently dropped rather than stored. That is
+        the actual security property this method exists to enforce: a future
+        front-end bug that hands this a password, an SMS code, or certificate
+        material under some plausible-looking key cannot persist it, because
+        this method only ever looks at names in SETTINGS_DEFAULTS -- every
+        other key in `patch` is invisible to it, not merely ignored after
+        inspection.
+        """
+        try:
+            current = _load_settings(self._settings_path)
+            if isinstance(patch, dict):
+                for key in SETTINGS_DEFAULTS:
+                    if key in patch and _valid_setting(key, patch[key]):
+                        current[key] = patch[key]
+            _save_settings(self._settings_path, current)
+            return {"ok": True, "settings": current}
+        except Exception as exc:
+            _diagnostic("set_settings", exc)
             return _error(exc)
 
     # -- writes

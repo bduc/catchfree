@@ -248,6 +248,20 @@ input::placeholder { color: var(--text-dim); }
 input[type="search"] { font-size: var(--fs-small); }
 input[type="checkbox"] { width: auto; accent-color: var(--text-dim); }
 
+select {
+  font-family: inherit;
+  font-size: var(--fs-body);
+  color: var(--text);
+  background: var(--bg);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--gap-s) var(--gap);
+  width: 100%;
+  transition: border-color var(--speed);
+}
+
+select:hover { border-color: var(--text-dim); }
+
 label {
   display: grid;
   gap: var(--gap-s);
@@ -885,10 +899,15 @@ body[data-surface="main"] #main {
   overflow-wrap: anywhere;
 }
 
-/* Dim by default -- most of a log is openvpn's own chatter and "starting X"
- * lines. What a step actually achieved comes forward; what failed is red. */
-.log-line { display: block; }
-.log-line[data-status="ok"] { color: var(--text); }
+/* Dim by default -- most of a log is openvpn's own chatter, and that stays
+ * quiet even once it is "ok" (openvpn's stdout has no other status: see
+ * session.py's own _start_pump, which always forwards it as step "log",
+ * status "ok"). A session step in flight is the one line worth the eye
+ * landing on, so it is amber; the same step settling is green; a step
+ * failing is the one colour that always wins, regardless of source. */
+.log-line { display: block; color: var(--text-dim); }
+.log-line[data-status="ok"] { color: var(--ok); }
+.log-line[data-status="start"] { color: var(--warn); }
 .log-line[data-source="openvpn"] { color: var(--text-dim); }
 .log-line[data-status="fail"] { color: var(--bad); }
 
@@ -926,6 +945,46 @@ dialog[open] { animation: sheet-in var(--speed-slow); }
 
 #settings-close { background: transparent; border-color: transparent; color: var(--text-dim); }
 #settings-close:hover { color: var(--text); background: var(--surface-2); }
+
+#settings-body {
+  display: grid;
+  gap: var(--gap-l);
+}
+
+/* Plain, not amber: unlike #two-step (which means "we need something from
+ * you right now"), an escape hatch left alone is the normal, correct state --
+ * a warning colour on a box most people should never touch would read as
+ * something already being wrong. Bordered off from the ordinary fields above
+ * it is enough to say "this is different." */
+.settings-escape {
+  display: grid;
+  gap: var(--gap);
+  margin: 0;
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--gap);
+  min-width: 0;
+}
+
+.settings-escape legend { padding: 0 var(--gap-s); }
+.settings-escape .lead { margin: 0; }
+
+.sheet-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* The one filled control on this surface, same idiom as #login-submit and
+ * .connect-btn: inverted, not coloured -- saving is this sheet's primary
+ * action. */
+#settings-save {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  padding: var(--gap-s) var(--gap-l);
+}
+
+#settings-save:hover { background: var(--text-dim); border-color: var(--text-dim); }
 
 /* -- small windows ----------------------------------------------------- */
 /* 900x600 is the floor. Below ~700px of height the vertical rhythm is the

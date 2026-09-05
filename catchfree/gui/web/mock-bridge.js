@@ -58,10 +58,24 @@
   var IFNAME = "tap0";
   var ENDPOINT = "client.vpn12.talk2m.com:1194/udp";
   var LOG_LIMIT = 500;      // backend.LOG_LIMIT
+  var BACKEND_KIND = "FakeBackend";   // this fixture stands in for FakeBackend
 
   // stats.STATS_KEYS -- every one of them can be null, always.
   var STATS_KEYS = ["ifname", "rxBytes", "txBytes", "rxPackets", "txPackets",
                     "rxDropped", "txDropped", "rxRate", "txRate", "rtt", "loss"];
+
+  // bridge.SETTINGS_DEFAULTS, mirrored here only for this fixture's own
+  // in-memory state -- there is no filesystem to persist to from a page
+  // loaded over file://, so get_settings/set_settings below just hold this
+  // in a variable for the life of the tab instead of writing
+  // ~/.config/catchfree/config.json the way the real bridge does.
+  var SETTINGS_DEFAULTS = {
+    openvpnPath: "",
+    protocol: "auto",
+    apiHost: "",
+    clientRevision: "",
+    logVerbosity: "normal"
+  };
 
   function idleStatus() {          // backend.idle_status()
     return {
@@ -159,12 +173,15 @@
     events: [],
     statsBase: null,
     sampled: false,
-    nextLogin: "ok"      // "ok" | "error" | "twoStep"
+    nextLogin: "ok",     // "ok" | "error" | "twoStep"
+    settings: null       // set below, once `copy` exists
   };
 
   function now() { return Date.now() / 1000; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
+
+  state.settings = copy(SETTINGS_DEFAULTS);
 
   /* Ask the page to re-read the snapshot. Used only where the real bridge
    * would have had nothing to push -- a login, a fleet swap, the service
@@ -353,7 +370,7 @@
   // -- the bridge --------------------------------------------------------
 
   window.catchfree = {
-    // bridge.Bridge.snapshot(): the same eight keys in every state.
+    // bridge.Bridge.snapshot(): the same nine keys in every state.
     snapshot: function () {
       return Promise.resolve({
         state: state.serviceOk ? state.status.state : "idle",
@@ -363,7 +380,8 @@
         account: state.account,
         user: state.user,
         deviceCount: state.loggedIn ? state.devices.length : 0,
-        serviceOk: state.serviceOk
+        serviceOk: state.serviceOk,
+        backendKind: BACKEND_KIND
       });
     },
 
@@ -434,6 +452,25 @@
       state.sampled = false;
       refresh();
       return Promise.resolve({ ok: true });
+    },
+
+    // bridge.Bridge.get_settings()/set_settings(): the same shapes, held in
+    // memory for the life of the tab rather than written to
+    // ~/.config/catchfree/config.json (there is no filesystem to write to
+    // from file://). set_settings mirrors the real bridge's own rule: only
+    // SETTINGS_DEFAULTS' own keys are ever looked at, so this fixture cannot
+    // be driven into persisting a "password" either.
+    get_settings: function () {
+      return Promise.resolve({ ok: true, settings: copy(state.settings) });
+    },
+
+    set_settings: function (patch) {
+      if (patch && typeof patch === "object") {
+        Object.keys(SETTINGS_DEFAULTS).forEach(function (key) {
+          if (typeof patch[key] === "string") { state.settings[key] = patch[key]; }
+        });
+      }
+      return Promise.resolve({ ok: true, settings: copy(state.settings) });
     }
   };
 
@@ -468,6 +505,7 @@
     state.sampled = false;
     state.nextLogin = "ok";
     state.smsSent = false;
+    state.settings = copy(SETTINGS_DEFAULTS);
     var error = document.getElementById("login-error");
     var twoStep = document.getElementById("two-step");
     if (error) { error.hidden = true; error.textContent = ""; }
@@ -575,9 +613,15 @@
     case "settings":
       signIn();
       refresh();
-      var settings = document.getElementById("settings");
-      if (settings && !settings.open) { settings.showModal(); }
-      return Promise.resolve();
+      // Drives the real #open-settings button rather than calling
+      // showModal() directly, exactly like login-error/login-2fa drive the
+      // real login form above: this exercises app.js's own openSettings()
+      // (and this file's own get_settings()) instead of posing the dialog
+      // open with nothing behind it.
+      return Promise.resolve().then(function () {
+        var button = document.getElementById("open-settings");
+        if (button) { button.click(); }
+      });
     case "blocked":
       signIn();
       state.serviceOk = false;

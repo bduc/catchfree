@@ -9,11 +9,15 @@ window, not a Python exception anywhere visible.
 
 import io
 import json
+import os
 import queue
+import stat
+import tempfile
 import threading
 import time
 import unittest
 from contextlib import redirect_stderr
+from unittest import mock
 
 from catchfree import stats
 from catchfree.backend import FakeBackend
@@ -629,6 +633,216 @@ class BridgeTest(unittest.TestCase):
         backend.logout = lambda: calls.append("logout")
         Bridge(backend).close()
         self.assertEqual(calls, ["release"])
+
+
+DEFAULT_SETTINGS = {
+    "openvpnPath": "",
+    "protocol": "auto",
+    "apiHost": "",
+    "clientRevision": "",
+    "logVerbosity": "normal",
+}
+
+
+class SettingsTest(unittest.TestCase):
+    """Bridge.get_settings()/set_settings(): ~/.config/catchfree/config.json.
+
+    Every test injects `settings_path` (or, for the one test that checks
+    XDG_CONFIG_HOME itself, patches only that env var) so this suite never
+    touches a real home directory -- see CLAUDE.md's ground rules.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config_path = os.path.join(self._tmp.name, "catchfree", "config.json")
+        self.backend = FakeBackend()
+
+    def _bridge(self):
+        return Bridge(self.backend, settings_path=self.config_path)
+
+    # -- reading: missing, malformed, or foreign data all degrade to defaults
+
+    def test_get_settings_returns_defaults_when_the_file_is_missing(self):
+        bridge = self._bridge()
+        got = bridge.get_settings()
+        self.assertTrue(got["ok"])
+        json.dumps(got)
+        self.assertEqual(got["settings"], DEFAULT_SETTINGS)
+        # A read must not have side effects -- no file, no directory.
+        self.assertFalse(os.path.exists(self.config_path))
+
+    def test_get_settings_returns_defaults_when_the_file_is_malformed_json(self):
+        os.makedirs(os.path.dirname(self.config_path))
+        with open(self.config_path, "w") as fh:
+            fh.write("{not valid json at all")
+        got = self._bridge().get_settings()
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["settings"], DEFAULT_SETTINGS)
+
+    def test_get_settings_returns_defaults_when_the_json_is_not_an_object(self):
+        os.makedirs(os.path.dirname(self.config_path))
+        with open(self.config_path, "w") as fh:
+            json.dump(["udp", "tcp"], fh)
+        got = self._bridge().get_settings()
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["settings"], DEFAULT_SETTINGS)
+
+    def test_get_settings_never_raises_when_the_path_is_a_directory(self):
+        # os.open()/open() on a directory raises IsADirectoryError -- a plain
+        # OSError subclass -- and this must degrade exactly like a missing or
+        # malformed file, never escape as a traceback into the webview.
+        os.makedirs(self.config_path)
+        got = self._bridge().get_settings()
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["settings"], DEFAULT_SETTINGS)
+
+    def test_get_settings_drops_unknown_keys_found_on_disk(self):
+        # Simulates a hand-edited file, or one written by a future version
+        # with a field this one does not know -- and, worst case, a key that
+        # looks like a credential. Dropped on READ, not just on write: this
+        # process must never hand an unexpected key back to the front-end
+        # just because it found its way onto disk some other way.
+        os.makedirs(os.path.dirname(self.config_path))
+        with open(self.config_path, "w") as fh:
+            json.dump({"protocol": "tcp", "password": "hunter2",
+                      "futureField": "something newer"}, fh)
+        got = self._bridge().get_settings()
+        self.assertEqual(got["settings"]["protocol"], "tcp")
+        self.assertNotIn("password", got["settings"])
+        self.assertNotIn("futureField", got["settings"])
+        self.assertNotIn("hunter2", json.dumps(got))
+
+    def test_get_settings_drops_an_invalid_enum_value_found_on_disk(self):
+        os.makedirs(os.path.dirname(self.config_path))
+        with open(self.config_path, "w") as fh:
+            json.dump({"protocol": "carrier-pigeon", "logVerbosity": "screaming"}, fh)
+        got = self._bridge().get_settings()["settings"]
+        self.assertEqual(got["protocol"], "auto")
+        self.assertEqual(got["logVerbosity"], "normal")
+
+    # -- writing: round trip, partial update, unknown/bad values ignored
+
+    def test_set_settings_round_trips_every_known_field(self):
+        bridge = self._bridge()
+        patch = {
+            "openvpnPath": "/usr/local/sbin/openvpn",
+            "protocol": "tcp",
+            "apiHost": "client.api.talk2m.com",
+            "clientRevision": "7.0.3",
+            "logVerbosity": "verbose",
+        }
+        put = bridge.set_settings(patch)
+        self.assertTrue(put["ok"])
+        self.assertEqual(put["settings"], patch)
+        self.assertEqual(bridge.get_settings()["settings"], patch)
+        # And a second Bridge reading the same path sees it too -- proves
+        # this reached disk, not just an in-memory copy on the first Bridge.
+        self.assertEqual(self._bridge().get_settings()["settings"], patch)
+
+    def test_set_settings_is_a_partial_update(self):
+        bridge = self._bridge()
+        bridge.set_settings({"protocol": "tcp"})
+        bridge.set_settings({"openvpnPath": "/usr/sbin/openvpn"})
+        got = bridge.get_settings()["settings"]
+        self.assertEqual(got["protocol"], "tcp")
+        self.assertEqual(got["openvpnPath"], "/usr/sbin/openvpn")
+        # Everything untouched keeps its default.
+        self.assertEqual(got["logVerbosity"], "normal")
+
+    def test_set_settings_ignores_keys_it_does_not_know(self):
+        # The core security property: a future front-end bug handing this a
+        # password, an SMS code, or certificate material must not persist it,
+        # because this method only ever looks at keys named in
+        # SETTINGS_DEFAULTS -- everything else is invisible to it.
+        bridge = self._bridge()
+        put = bridge.set_settings({
+            "protocol": "udp",
+            "password": "hunter2",
+            "smsCode": "123456",
+            "pvk": "-----BEGIN PRIVATE KEY-----\nbogus\n-----END PRIVATE KEY-----",
+        })
+        self.assertTrue(put["ok"])
+        self.assertNotIn("password", put["settings"])
+        self.assertNotIn("smsCode", put["settings"])
+        self.assertNotIn("pvk", put["settings"])
+        with open(self.config_path) as fh:
+            on_disk = fh.read()
+        self.assertNotIn("hunter2", on_disk)
+        self.assertNotIn("123456", on_disk)
+        self.assertNotIn("BEGIN PRIVATE KEY", on_disk)
+
+    def test_set_settings_ignores_bad_values_for_the_enum_fields(self):
+        bridge = self._bridge()
+        bridge.set_settings({"protocol": "carrier-pigeon", "logVerbosity": "screaming"})
+        got = bridge.get_settings()["settings"]
+        self.assertEqual(got["protocol"], "auto")
+        self.assertEqual(got["logVerbosity"], "normal")
+
+    def test_set_settings_ignores_non_string_values(self):
+        bridge = self._bridge()
+        bridge.set_settings({"openvpnPath": 12345, "protocol": None})
+        got = bridge.get_settings()["settings"]
+        self.assertEqual(got["openvpnPath"], "")
+        self.assertEqual(got["protocol"], "auto")
+
+    def test_password_shaped_keys_are_not_part_of_the_schema(self):
+        # Guards the schema itself: if a future edit ever adds "password" (or
+        # any credential-shaped key) to SETTINGS_DEFAULTS, this fails loudly
+        # rather than let set_settings start persisting it silently.
+        got = self._bridge().get_settings()["settings"]
+        for secret_key in ("password", "pvk", "privateKey", "certificate",
+                           "userCertificate", "smsCode"):
+            self.assertNotIn(secret_key, got)
+
+    # -- permissions and directory creation
+
+    def test_set_settings_creates_the_directory(self):
+        self.assertFalse(os.path.isdir(os.path.dirname(self.config_path)))
+        self._bridge().set_settings({"protocol": "tcp"})
+        self.assertTrue(os.path.isdir(os.path.dirname(self.config_path)))
+
+    def test_set_settings_writes_the_file_0600(self):
+        self._bridge().set_settings({"protocol": "tcp"})
+        mode = stat.S_IMODE(os.stat(self.config_path).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_set_settings_creates_the_directory_0700(self):
+        self._bridge().set_settings({"protocol": "tcp"})
+        mode = stat.S_IMODE(os.stat(os.path.dirname(self.config_path)).st_mode)
+        self.assertEqual(mode, 0o700)
+
+    def test_set_settings_returns_an_envelope_instead_of_raising_on_a_write_failure(self):
+        # A plain file sitting where the directory needs to be: os.makedirs
+        # cannot create "catchfree/" through it, so _save_settings raises --
+        # and that must become {"ok": False, "error": ...} here, not a
+        # traceback, exactly like every other write on this object.
+        parent = os.path.dirname(self.config_path)
+        with open(parent, "w") as fh:
+            fh.write("not a directory")
+        got = self._bridge().set_settings({"protocol": "tcp"})
+        self.assertFalse(got["ok"])
+        self.assertIn("error", got)
+        json.dumps(got)
+
+    # -- XDG_CONFIG_HOME, and the default path when it is unset
+
+    def test_get_settings_honours_xdg_config_home(self):
+        with tempfile.TemporaryDirectory() as xdg_home:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": xdg_home}):
+                bridge = Bridge(self.backend)  # no explicit settings_path
+                bridge.set_settings({"protocol": "tcp"})
+            expected = os.path.join(xdg_home, "catchfree", "config.json")
+            self.assertTrue(os.path.isfile(expected))
+
+    def test_default_settings_path_falls_back_to_dot_config_when_xdg_is_unset(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ)
+            env.pop("XDG_CONFIG_HOME", None)
+            env["HOME"] = home
+            with mock.patch.dict(os.environ, env, clear=True):
+                path = bridge_module._default_settings_path()
+            self.assertEqual(path, os.path.join(home, ".config", "catchfree", "config.json"))
 
 
 if __name__ == "__main__":

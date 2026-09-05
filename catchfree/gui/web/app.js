@@ -1254,13 +1254,19 @@ function setFilter(raw) {
 // Nothing in this file calls it.
 window.__setFilter = setFilter;
 
-/* An Event is (step, status, message, detail) and carries no source field, so
- * the filter buttons derive one: the openvpn pump is the only thing that emits
- * step "log", the connect sequence emits the steps the bridge listed, and
- * anything else came from the API layer. */
+/* An Event is (step, status, message, detail) and carries no source field on
+ * the wire -- session.Event's own docstring says so: step is "one of STEPS,
+ * or 'log'". That leaves exactly two honest groupings, not three. "log" is
+ * openvpn's own stdout, forwarded verbatim by ConnectSession._start_pump;
+ * everything else is ConnectSession narrating its own state machine. A Talk2M
+ * API call is not a distinct event at all -- it happens INSIDE a step (see
+ * endpoint/tunnel/registered/device/route in session.py's _connect) -- so
+ * there is no third source in the data for an "API" chip to filter, and the
+ * log-filters buttons in index.html name only these two plus "All". Do not
+ * add a third bucket here without a real field to back it: a chip that
+ * silently matches nothing is worse than no chip. */
 function sourceOf(step) {
-  if (step === "log") { return "openvpn"; }
-  return ui.steps.indexOf(step) !== -1 ? "session" : "api";
+  return step === "log" ? "openvpn" : "session";
 }
 
 function renderLogs() {
@@ -1287,6 +1293,89 @@ function logLine(evt) {
   var head = evt.step === "log" ? "" : evt.step + "  ";
   var tail = evt.detail ? "  (" + evt.detail + ")" : "";
   return head + evt.message + tail;
+}
+
+/* The Copy button's payload: a paste-ready bug report built only from
+ * ui.snapshot and ui.logs -- the app name (a literal, matching the wordmark),
+ * the backend kind and state (bridge.snapshot()'s own "backendKind"/"state",
+ * never guessed here), and exactly the lines the filter buttons currently
+ * show (mirrors renderLogs()'s own filter, not the whole buffer).
+ *
+ * Deliberately does NOT read anything from the DOM -- not #log-body's
+ * rendered text, and above all not #login-form, which is the one place the
+ * password actually lives on this page. The daemon's rpc.scrub already keeps
+ * a credential or the OpenVPN private key out of every Event that reaches
+ * ui.logs in the first place; this function's job is only to not reintroduce
+ * one from somewhere else. */
+function logReport() {
+  var s = ui.snapshot || {};
+  var lines = [
+    "catchfree",
+    "backend " + value(s.backendKind) + MIDDOT + "state " + value(s.state)
+  ];
+  for (var i = 0; i < ui.logs.length; i++) {
+    var evt = ui.logs[i];
+    if (ui.logSource !== "all" && sourceOf(evt.step) !== ui.logSource) { continue; }
+    lines.push(logLine(evt));
+  }
+  return lines.join("\n");
+}
+
+// -- settings -------------------------------------------------------------
+
+/* bridge.SETTINGS_DEFAULTS' own key names, and only its key names: this list
+ * is what readSettingsForm() sends to set_settings() and what
+ * fillSettingsForm() expects back from get_settings(). It exists so the two
+ * functions below share one definition of "the settings fields" rather than
+ * each hand-listing form.elements names that could drift apart from one
+ * another -- it is NOT a copy of bridge.py's schema (this file holds no
+ * protocol or persistence logic, only these five field names, which are
+ * exactly the <input>/<select> names already written into index.html's
+ * #settings-form). set_settings() itself is still the one place a key is
+ * actually accepted or rejected; sending an unknown name here would just be
+ * silently dropped there. */
+var SETTINGS_FIELDS = ["openvpnPath", "protocol", "apiHost", "clientRevision", "logVerbosity"];
+
+function fillSettingsForm(settings) {
+  var form = el("settings-form");
+  for (var i = 0; i < SETTINGS_FIELDS.length; i++) {
+    var name = SETTINGS_FIELDS[i];
+    var field = form.elements[name];
+    if (field) { field.value = (settings && settings[name]) || ""; }
+  }
+}
+
+function readSettingsForm() {
+  var form = el("settings-form");
+  var out = {};
+  for (var i = 0; i < SETTINGS_FIELDS.length; i++) {
+    var name = SETTINGS_FIELDS[i];
+    var field = form.elements[name];
+    out[name] = field ? field.value : "";
+  }
+  return out;
+}
+
+/* Opened fresh every time, never from a cache: returnValue is reset to ""
+ * before showModal() (see wire()'s own "close" listener for why -- Escape
+ * does not set it, so a stale "save" from an earlier visit must not survive
+ * to this one), and the fields are re-filled from get_settings() on every
+ * open rather than kept from the last time the dialog was open, so two opens
+ * never show stale data if something else changed the file on disk between
+ * them. If the bridge has no get_settings (a bare mock, or a future bridge
+ * that has not grown one yet), the dialog still opens -- with whatever
+ * index.html's own <option selected>/blank defaults already show, which is
+ * the one place this file is allowed to know what "no settings yet" looks
+ * like, since that is markup, not schema knowledge duplicated from Python. */
+function openSettings() {
+  var dialog = el("settings");
+  dialog.returnValue = "";
+  if (window.catchfree && typeof window.catchfree.get_settings === "function") {
+    Promise.resolve(window.catchfree.get_settings()).then(function (result) {
+      if (result && result.ok) { fillSettingsForm(result.settings); }
+    });
+  }
+  dialog.showModal();
 }
 
 // -- login ---------------------------------------------------------------
@@ -1556,14 +1645,28 @@ function wire() {
   });
 
   el("copy-log").addEventListener("click", function () {
-    var text = el("log-body").textContent;
+    var text = logReport();
     if (navigator.clipboard) {
       navigator.clipboard.writeText(text).catch(function () { /* no clipboard here */ });
     }
   });
 
-  el("open-settings").addEventListener("click", function () {
-    el("settings").showModal();
+  el("open-settings").addEventListener("click", openSettings);
+
+  /* method="dialog" means every submitter in the form (Save, and the X
+   * button) closes the dialog and sets its returnValue to that button's
+   * value -- "save" or "close" -- with no listener of ours needed for the
+   * closing itself. This is the one place that matters: only a "save" close
+   * actually writes anything, via set_settings(); an X, or Escape (the
+   * platform's own default action on a modal <dialog>, untouched here),
+   * discard whatever is in the form. openSettings() resets returnValue to ""
+   * on every open specifically so Escape -- which does not set returnValue
+   * itself -- cannot read as a leftover "save" from an earlier visit. */
+  el("settings").addEventListener("close", function () {
+    var dialog = el("settings");
+    if (dialog.returnValue !== "save") { return; }
+    if (!window.catchfree || typeof window.catchfree.set_settings !== "function") { return; }
+    window.catchfree.set_settings(readSettingsForm());
   });
 
   el("blocked-retry").addEventListener("click", function () { refresh(); });
