@@ -10,8 +10,16 @@
  * rewrites the surfaces from it, so there is exactly one path from state to
  * pixels and no incremental DOM patching to get out of step with the truth.
  *
- * The stats panel and the settings sheet are still their own tasks; what is
- * here for them is the skeleton they replace.
+ * With ONE exception, and it is load-bearing: render() must never wait on the
+ * bridge. catchfree.snapshot() is two blocking RPCs over ServiceBackend's
+ * single socket, and daemon.py serves one request per connection at a time --
+ * so for the whole 5 to 20 seconds a connect takes, no snapshot() is answered
+ * at all. Rendering the connect from a snapshot would therefore render it
+ * never: the card would sit on the collapsed idle line for the entire attempt
+ * and then jump to "connected". So an arriving Event paints the card
+ * immediately out of what this file already holds (ui.logs, ui.lastDevice,
+ * ui.localState), and refresh() is only ever the correction that follows.
+ * See ui.localState and refresh() for how the two are kept from fighting.
  */
 
 "use strict";
@@ -36,7 +44,19 @@ var ui = {
   lastError: null,  // the last refused connect()/disconnect(), same lifetime
   lastDevice: null, // the device of the current or most recent attempt
   attempt: 0,       // bumped by every connect/disconnect request; see requestConnect
-  fleetKey: null    // what the rows were last built from; see renderFleet
+  fleetKey: null,   // what the rows were last built from; see renderFleet
+  // The session state this file KNOWS is true and the last snapshot has not
+  // caught up with -- because the daemon is busy doing the very thing it
+  // would be reporting. Set when a connect or a disconnect is asked for, and
+  // when the first step of an attempt starts; cleared by the first snapshot
+  // that was requested after it (see localEpoch). null means "the snapshot is
+  // the truth", which is the normal case and every case outside those windows.
+  localState: null,
+  // Bumped by every localState change. refresh() records it when it ASKS and
+  // compares when it is ANSWERED: an answer to a question posed before the
+  // last local transition is older than what we know, so it updates the
+  // snapshot but must not clear the override.
+  localEpoch: 0
 };
 
 var LOG_LIMIT = 500;      // matches backend.LOG_LIMIT
@@ -155,9 +175,27 @@ function loadSteps(snapshot) {
   return Promise.resolve([]);
 }
 
+/* Records a state transition this file learned about before the daemon could
+ * be asked -- a click, or an Event off the push channel. Paints immediately:
+ * the whole point is that nothing here waits on a round trip. */
+function setLocalState(state) {
+  ui.localState = state;
+  ui.localEpoch++;
+  render();
+}
+
+/* The authoritative read. One snapshot() -> one render(), and the ONLY thing
+ * in this file that can undo a local state. It is a correction, never the
+ * mechanism the connecting card depends on: see the module comment. */
 function refresh() {
+  var epoch = ui.localEpoch;
   return Promise.resolve(window.catchfree.snapshot()).then(function (snapshot) {
     ui.snapshot = snapshot;
+    // Asked after the last local transition, so its answer is at least as new
+    // as ours and supersedes it. Asked before, and it is a stale answer to a
+    // question about a state we have since left -- keep the fleet and the
+    // rest of it, keep the override too.
+    if (epoch === ui.localEpoch) { ui.localState = null; }
     if (!ui.steps.length) {
       return loadSteps(snapshot).then(function (steps) {
         ui.steps = steps;
@@ -170,10 +208,17 @@ function refresh() {
 
 // -- render -------------------------------------------------------------
 
+/* Where the session is, as far as this window can tell. The snapshot is the
+ * default and the truth; ui.localState is what we know on top of it while the
+ * daemon is too busy answering to be asked. */
+function sessionState(s) {
+  return ui.localState || s.state;
+}
+
 function render() {
   var s = ui.snapshot;
   if (!s) { return; }
-  document.body.dataset.state = s.state;
+  document.body.dataset.state = sessionState(s);
   /* serviceOk false means the privileged helper is not answering: no fleet,
    * no tunnel, and nothing the login form could usefully do either. */
   document.body.dataset.surface = !s.serviceOk ? "blocked" : (s.account ? "main" : "login");
@@ -252,9 +297,10 @@ function renderCard(s) {
  * once the session has landed back in idle -- while it is still unwinding,
  * the state machine's own word for where it is is the truer one. */
 function cardKind(s, status) {
-  if (s.state === "idle") { return failure() ? "failed" : "idle"; }
-  if (s.state === "connected" && status.conflict) { return "conflict"; }
-  return s.state;
+  var state = sessionState(s);
+  if (state === "idle") { return failure() ? "failed" : "idle"; }
+  if (state === "connected" && status.conflict) { return "conflict"; }
+  return state;
 }
 
 /* The two boxes every state is built from, made once and kept. line is the
@@ -307,9 +353,13 @@ function identity(s) {
 }
 
 // 2. connecting -- the staged checklist, and a way out of it.
+/* status.device is null here whenever the card is running ahead of the
+ * snapshot -- the daemon is inside connect() and has not been able to say
+ * anything about the device yet. ui.lastDevice is the device the click was
+ * for, which is the same answer, from the only other place that knows it. */
 function renderConnectingCard(shell, status) {
   var progress = stepProgress();
-  var device = status.device;
+  var device = status.device || ui.lastDevice;
   cardLine(shell, device && device.name ? "Connecting " + device.name : "Connecting",
            metaText(stepCount(progress), true));
   refusalNote(shell.more);
@@ -321,7 +371,7 @@ function renderConnectingCard(shell, status) {
  * a card that went blank for the second or two it takes would be a worse
  * answer than saying so. */
 function renderDisconnectingCard(shell, status) {
-  var device = status.device;
+  var device = status.device || ui.lastDevice;
   cardLine(shell, device && device.name ? "Disconnecting " + device.name : "Disconnecting", null);
   refusalNote(shell.more);
   shell.more.appendChild(connectionFacts(status, false));
@@ -1181,6 +1231,10 @@ function requestConnect(id) {
   if (!window.catchfree || typeof window.catchfree.connect !== "function") { return Promise.resolve(); }
   if (row) { ui.lastDevice = { id: row.id, name: row.name }; }
   var attempt = ++ui.attempt;
+  // Before the call, not after it: connect() does not return for 5 to 20
+  // seconds and takes the daemon's socket with it, so this is the last chance
+  // to say anything until it does. The card shows the checklist from here on.
+  setLocalState("connecting");
   return Promise.resolve(window.catchfree.connect(id)).then(function (result) {
     // A connect that was cancelled -- or superseded by another request -- has
     // already been answered by whatever came after it. Its refusal describes a
@@ -1201,6 +1255,10 @@ function requestConnect(id) {
 function requestDisconnect() {
   if (!window.catchfree || typeof window.catchfree.disconnect !== "function") { return Promise.resolve(); }
   ui.attempt++;
+  // Same reason as requestConnect: the teardown holds the socket for a second
+  // or two, and a Cancel/Disconnect that leaves the card unchanged for that
+  // long reads as a button that did not work.
+  setLocalState("disconnecting");
   return Promise.resolve(window.catchfree.disconnect()).then(function (result) {
     if (result && result.ok === false && result.error) {
       ui.lastError = result.error;
@@ -1517,16 +1575,29 @@ window.catchfreeEvent = function (evt) {
   if (!evt) { return; }
   ui.logs.push(evt);
   if (ui.logs.length > LOG_LIMIT) { ui.logs.shift(); }
+  var began = false;
   if (evt.status === "fail") {
     ui.lastFail = evt;
   } else if (evt.status === "start" && evt.step === ui.steps[0]) {
     // A new attempt has begun; the old failure is history.
     ui.lastFail = null;
     ui.lastError = null;
+    began = true;
   }
-  // An event can land before the bridge is in hand (the mock's own hooks can
-  // push one at any time). Keep the line either way; just do not go asking a
-  // bridge that is not there yet for a snapshot.
+  /* Painted here, from ui.logs and nothing else. This is the whole point of
+   * the local state: an event arriving mid-connect cannot wait for a
+   * snapshot(), because the daemon is inside connect() and will not answer
+   * one until it is over -- see the module comment. stepProgress() derives
+   * the checklist from the event buffer, so everything the connecting card
+   * shows is already in hand the moment this runs.
+   *
+   * A connect the GUI did not start (the CLI's, on the same daemon) also
+   * arrives this way, which is why the first step's "start" sets the state
+   * here rather than only in requestConnect. */
+  if (began) { setLocalState("connecting"); } else { render(); }
+  // The correction, behind the paint, and only if there is a bridge to ask:
+  // an event can land before one is in hand (the mock's own hooks can push at
+  // any time). The line above has already been kept either way.
   if (window.catchfree) { refresh(); }
 };
 
