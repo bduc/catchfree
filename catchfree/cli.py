@@ -11,6 +11,7 @@ import time
 import xmlrpc.client
 
 from .backend import DirectBackend, FakeBackend
+from .deps import explain_missing
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
@@ -89,6 +90,15 @@ def build_parser():
                               "returning once the tunnel is up. No effect when the backend "
                               "owns the tunnel (--backend direct): that case blocks regardless.")
     connect.set_defaults(func=cmd_connect)
+    gui = sub.add_parser("gui", help="open the desktop GUI (needs pywebview; "
+                                     "see `catchfree gui --check`)")
+    gui.add_argument("--debug", action="store_true", help="open pywebview's dev tools")
+    gui.add_argument("--check", action="store_true",
+                     help="report whether the GUI can start, without opening a window")
+    # No func=cmd_gui here, unlike every subparser above: gui is handled by its
+    # own branch at the top of main(), before the credential loading and
+    # auto-login every other subcommand goes through (see cmd_gui's
+    # docstring), so nothing ever calls `args.func(backend, args)` for it.
     return parser
 
 
@@ -281,9 +291,94 @@ def cmd_connect(backend, args):
             backend.disconnect()
 
 
+def cmd_gui(args):
+    """Handle `catchfree gui`, standalone -- no credentials, no pre-login.
+
+    Shaped differently from every other cmd_* here on purpose: those all take
+    `(backend, args)` and run after main() has already resolved credentials
+    and logged in, because that is what a one-shot CLI command needs. The GUI
+    needs the opposite -- it shows its own login screen, interactively, once
+    the window is open (see docs/superpowers/specs's GUI design) -- so
+    main() special-cases `args.cmd == "gui"` before any of that, and this
+    function does not receive a backend at all; it builds its own, or
+    refuses to.
+
+    That backend is never DirectBackend. A webview process must not run as
+    root (CLAUDE.md; the GUI design doc), so unlike make_backend()'s "auto",
+    which is allowed to fall back to an in-process, privileged session when
+    no service is reachable, this only ever offers ServiceBackend or, for
+    development against canned data, FakeBackend. `--backend direct` is
+    refused outright instead of silently downgraded to something else, so a
+    mistake here fails loudly rather than quietly starting a root GUI.
+
+    Returns an exit code rather than raising, same as main() itself, so
+    every path -- missing dependency, unreachable service, a pywebview
+    failure once the window is open -- ends in a short message on stderr and
+    a non-zero exit, never a traceback.
+    """
+    from .gui import app as gui_app
+
+    if args.check:
+        ok, text = gui_app.format_check()
+        print(text)
+        return 0 if ok else 1
+
+    # Checked before touching the socket at all: on a box with no desktop
+    # packages, there is no point asking whether a service is reachable --
+    # the GUI cannot open a window either way, and this is the cheaper,
+    # more specific answer of the two.
+    missing = explain_missing(gui_app.check())
+    if missing:
+        print("error: %s" % missing, file=sys.stderr)
+        return 1
+
+    if args.backend == "fake":
+        backend = FakeBackend()
+    elif args.backend == "direct":
+        print("error: the gui subcommand never runs as a privileged in-process session.\n"
+              "       start the service and use --backend service (the default), or use\n"
+              "       the other subcommands to drive the API directly.", file=sys.stderr)
+        return 1
+    else:  # "auto" or "service" -- both mean "the service, never direct" here
+        probe = service_probe(args.socket)
+        if probe == "denied":
+            print("error: the catchfree service is running, but this user is not in the\n"
+                  "       catchfree group yet. Log out and back in to pick up a\n"
+                  "       fresh group membership (or run `newgrp catchfree`).",
+                  file=sys.stderr)
+            return 1
+        if probe != "up":
+            print("error: the catchfree service is not running.\n"
+                  "       start it: sudo systemctl start catchfreed", file=sys.stderr)
+            return 1
+        backend = ServiceBackend(args.socket)
+
+    try:
+        gui_app.run(backend, debug=args.debug)
+    except gui_app.GuiUnavailable as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        # A normal window close already released this backend, inside run()
+        # itself: Bridge.close() -> backend.release() (see bridge.py). But
+        # run() can also raise GuiUnavailable *before* it ever builds a
+        # Bridge -- the defensive check just inside its own `import webview`
+        # -- and that path releases nothing. This makes the two paths look
+        # the same from here: both backends tolerate a second release()
+        # (ServiceBackend.close() and FakeBackend.logout() are each
+        # idempotent), so calling it unconditionally, rather than tracking
+        # which of the two already happened, is the simpler and still-safe
+        # choice.
+        backend.release()
+    return 0
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.cmd == "gui":
+        return cmd_gui(args)
 
     stored = load_credentials(args.credentials)
     account, user, password = resolve_credentials(args, stored)

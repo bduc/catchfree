@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -9,6 +11,7 @@ from unittest import mock
 from catchfree import cli
 from catchfree.backend import FakeBackend
 from catchfree.errors import Talk2MError, describe_fault
+from catchfree.gui import app as gui_app
 
 
 class DroppingBackend(FakeBackend):
@@ -630,6 +633,177 @@ class ReleaseVersusLogoutTests(unittest.TestCase):
                              "--password", "p", "logout"])
         self.assertEqual(code, 0)
         self.assertIn("logout", released)
+
+
+class GuiSubcommandTests(unittest.TestCase):
+    """`catchfree gui`: dependency check, backend selection, no credentials.
+
+    Every scenario here mocks catchfree.gui.app.check() (and, where the
+    dependency check is meant to pass, .run()) rather than relying on this
+    machine's actual pywebview/GTK state -- that state is real and confirmed
+    missing separately (test_gui_app.py, and the manual `gui --check` run in
+    task-11-report.md); these tests are about cmd_gui's own logic once a
+    dependency answer exists, not about redetecting that answer.
+    """
+
+    def _argv(self, global_args=(), sub_args=()):
+        # No --account/--user/--password anywhere, and --credentials points
+        # at a file that cannot exist: proves the gui subcommand needs none
+        # of that, unlike every other subcommand. global_args (e.g.
+        # --backend) belong before the "gui" token, sub_args (e.g. --check)
+        # after it -- argparse subparsers do not accept the reverse.
+        return ["--credentials", "/nonexistent/catchfree.json", *global_args, "gui", *sub_args]
+
+    def test_gui_is_registered_with_its_flags(self):
+        args = cli.build_parser().parse_args(["gui", "--check", "--debug"])
+        self.assertEqual(args.cmd, "gui")
+        self.assertTrue(args.check)
+        self.assertTrue(args.debug)
+
+    def test_check_short_circuits_before_anything_else(self):
+        out = io.StringIO()
+        with mock.patch.object(gui_app, "format_check", return_value=(True, "all good")), \
+             mock.patch.object(cli, "service_probe",
+                               side_effect=AssertionError("--check must not probe the service")), \
+             redirect_stdout(out):
+            code = cli.main(self._argv(sub_args=["--check"]))
+        self.assertEqual(code, 0)
+        self.assertIn("all good", out.getvalue())
+
+    def test_check_reports_failure_with_nonzero_exit(self):
+        out = io.StringIO()
+        with mock.patch.object(gui_app, "format_check", return_value=(False, "missing stuff")), \
+             redirect_stdout(out):
+            code = cli.main(self._argv(sub_args=["--check"]))
+        self.assertEqual(code, 1)
+        self.assertIn("missing stuff", out.getvalue())
+
+    def test_a_missing_dependency_is_a_short_message_not_a_traceback(self):
+        err = io.StringIO()
+        with mock.patch.object(gui_app, "check",
+                               return_value=[{"name": "pywebview (the Python package)",
+                                             "ok": False, "fix": "pip install it"}]), \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(self._argv())
+        self.assertEqual(code, 1)
+        self.assertIn("pywebview", err.getvalue())
+        self.assertIn("pip install it", err.getvalue())
+        run.assert_not_called()
+
+    def test_backend_direct_is_refused_outright(self):
+        err = io.StringIO()
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(self._argv(global_args=["--backend", "direct"]))
+        self.assertEqual(code, 1)
+        self.assertIn("privileged", err.getvalue())
+        run.assert_not_called()
+
+    def test_service_backend_used_when_reachable(self):
+        # An explicit --socket, not the default: CATCHFREE_SOCKET may be set
+        # in whoever's environment runs this, and the assertion below has to
+        # compare against a value nothing but this test controls.
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(cli, "service_probe", return_value="up"), \
+             mock.patch.object(cli, "ServiceBackend") as service, \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(self._argv(global_args=["--socket", "/test/catchfree.sock"]))
+        self.assertEqual(code, 0)
+        service.assert_called_once_with("/test/catchfree.sock")
+        run.assert_called_once()
+        self.assertIs(run.call_args.args[0], service.return_value)
+
+    def test_service_denied_names_the_group_fix(self):
+        err = io.StringIO()
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(cli, "service_probe", return_value="denied"), \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(self._argv())
+        self.assertEqual(code, 1)
+        self.assertIn("catchfree group", err.getvalue())
+        run.assert_not_called()
+
+    def test_service_down_names_the_start_fix(self):
+        err = io.StringIO()
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(cli, "service_probe", return_value="down"), \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(self._argv())
+        self.assertEqual(code, 1)
+        self.assertIn("start it", err.getvalue())
+        self.assertIn("systemctl start catchfreed", err.getvalue())
+        run.assert_not_called()
+
+    def test_backend_fake_never_consults_the_socket(self):
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(cli, "service_probe",
+                               side_effect=AssertionError("fake must not probe the socket")), \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(self._argv(global_args=["--backend", "fake"]))
+        self.assertEqual(code, 0)
+        self.assertIsInstance(run.call_args.args[0], FakeBackend)
+
+    def test_a_gui_unavailable_from_run_is_printed_not_raised(self):
+        err = io.StringIO()
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(gui_app, "run",
+                               side_effect=gui_app.GuiUnavailable("no display found")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(self._argv(global_args=["--backend", "fake"]))
+        self.assertEqual(code, 1)
+        self.assertIn("no display found", err.getvalue())
+
+    def test_the_backend_is_released_after_a_successful_run(self):
+        tracking = FakeBackend()
+        released = []
+        tracking.release = lambda: released.append(True)
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(cli, "FakeBackend", return_value=tracking), \
+             mock.patch.object(gui_app, "run") as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(self._argv(global_args=["--backend", "fake"]))
+        run.assert_called_once()
+        self.assertEqual(released, [True])
+
+    def test_the_backend_is_released_even_when_run_raises(self):
+        tracking = FakeBackend()
+        released = []
+        tracking.release = lambda: released.append(True)
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(cli, "FakeBackend", return_value=tracking), \
+             mock.patch.object(gui_app, "run", side_effect=gui_app.GuiUnavailable("boom")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(self._argv(global_args=["--backend", "fake"]))
+        self.assertEqual(released, [True])
+
+
+class ImportBoundaryTests(unittest.TestCase):
+    """The CLI must stay importable with no third-party package installed anywhere."""
+
+    def test_cli_imports_without_any_third_party_module(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+        result = subprocess.run(
+            [sys.executable, "-c", "import catchfree.cli"],
+            cwd=repo_root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_gui_app_module_itself_imports_without_pywebview(self):
+        # gui/app.py's only third-party imports live inside run(), never at
+        # module scope -- if that ever regressed, this import would fail on
+        # this machine (pywebview is genuinely not installed here) instead of
+        # only failing once someone actually runs `catchfree gui`.
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+        result = subprocess.run(
+            [sys.executable, "-c", "import catchfree.gui.app"],
+            cwd=repo_root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
