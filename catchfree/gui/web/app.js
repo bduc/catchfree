@@ -317,7 +317,10 @@ function logLine(evt) {
  * fall through to `result.error` without ever dereferencing an absent key. */
 
 var LOGIN_LABEL = "Log in";
-var LOGIN_BUSY_LABEL = "Logging in…";
+// "\u2026" rather than a literal ellipsis: escaped like DASH/MIDDOT above --
+// these files load from file://, where a script inherits its encoding
+// rather than declaring one.
+var LOGIN_BUSY_LABEL = "Logging in\u2026";
 
 var login = {
   pending: false   // true for the life of one outstanding login() call
