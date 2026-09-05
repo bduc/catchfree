@@ -7,8 +7,12 @@ NamedTuple, a set, or an object with a __dict__ is a silent crash in the
 window, not a Python exception anywhere visible.
 """
 
+import io
 import json
+import threading
+import time
 import unittest
+from contextlib import redirect_stderr
 
 from catchfree import stats
 from catchfree.backend import FakeBackend
@@ -17,6 +21,22 @@ from catchfree.gui.bridge import Bridge
 from catchfree.session import STEPS, State
 
 DEVICE = "MACHINE-042"  # the one canned device this task is scoped to
+
+
+def _wait_until(condition, timeout=2.0, interval=0.01):
+    """Poll condition() until it is true or timeout elapses; bounded either way.
+
+    Event delivery runs on Bridge's own pump thread (see bridge.py's _drain),
+    so a test asserting on delivered events cannot just check right after the
+    call that queued them -- but it must not block forever either if the fix
+    is broken, hence the bound.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(interval)
+    return condition()
 
 
 class ExplodingBackend(FakeBackend):
@@ -61,6 +81,45 @@ class LeakyBackend(FakeBackend):
     def login(self, account, user, password, sms_code=None, send_sms=False):
         raise Talk2MError("rejected password %r (code %s) for %s"
                           % (password, sms_code, user))
+
+
+class BuggyLoginBackend(FakeBackend):
+    """Raises a bare Exception (a bug, not an expected refusal) that happens
+    to echo the password -- the diagnostic path must redact it exactly like
+    the expected-fault path already does.
+    """
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        raise RuntimeError("unexpected failure with password %r" % password)
+
+
+class BlockingCallback(object):
+    """A GUI callback that blocks on its first call, standing in for
+    pywebview's window.evaluate_js hanging on a wedged/closed window.
+
+    Only the first call blocks: whichever thread reaches it first (the direct
+    caller, pre-fix, or the dedicated pump thread, post-fix) is the one that
+    matters for these tests, and later events piling up behind it would only
+    add unbounded, uninteresting delay to a red (unfixed) run.
+    """
+
+    def __init__(self, block_seconds=1.5):
+        self.entered = threading.Event()
+        self._release = threading.Event()
+        self._block_seconds = block_seconds
+        self._blocked_once = False
+        self.calls = []
+
+    def __call__(self, event):
+        self.calls.append(event)
+        if self._blocked_once:
+            return
+        self._blocked_once = True
+        self.entered.set()
+        self._release.wait(self._block_seconds)
+
+    def release(self):
+        self._release.set()
 
 
 class BridgeTest(unittest.TestCase):
@@ -145,6 +204,37 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(got["ok"])
         self.assertIn("boom", got["error"]["message"])
 
+    # -- unexpected bugs are loud on stderr; expected faults are quiet
+
+    def test_a_bug_prints_a_diagnostic_to_stderr(self):
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            Bridge(BuggyBackend()).disconnect()
+        self.assertIn("boom", captured.getvalue())
+
+    def test_an_expected_fault_prints_nothing_to_stderr(self):
+        # ExplodingBackend.connect raises a curated Talk2MError -- an expected
+        # refusal path, not a bug -- so it must stay quiet. Printing here would
+        # make every ordinary "someone else is connected" refusal look like a
+        # crash on the console.
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(ExplodingBackend())
+            bridge.login("test-account", "test-user", "test-password")
+            bridge.connect(DEVICE)
+        self.assertEqual(captured.getvalue(), "")
+
+    def test_a_login_bug_diagnostic_is_still_redacted(self):
+        # A bare Exception (a bug) must still be logged loudly, but the
+        # password must never appear in what gets printed, exactly like the
+        # returned envelope is already redacted.
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            got = Bridge(BuggyLoginBackend()).login("test-account", "test-user", "hunter2")
+        self.assertFalse(got["ok"])
+        self.assertNotIn("hunter2", captured.getvalue())
+        self.assertTrue(captured.getvalue())  # something was printed, just scrubbed
+
     def test_close_never_raises_even_when_release_refuses(self):
         class RefusingBackend(FakeBackend):
             def release(self):
@@ -174,13 +264,60 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("hunter2", text)
         self.assertNotIn("123456", text)
 
+    # -- every ok:False response carries an "error" key, no exceptions
+
+    def test_two_step_response_has_an_error_key(self):
+        # A front-end doing `if (!result.ok) showError(result.error)` must
+        # never dereference an absent key -- this branch used to return
+        # {"ok": False, "twoStep": {...}} with no "error" at all, which reads
+        # undefined.message exactly at the 2FA prompt.
+        bridge = Bridge(FakeBackend(fail_at="login"))
+        got = bridge.login("test-account", "test-user", "test-password")
+        self.assertFalse(got["ok"])
+        self.assertIn("twoStep", got)
+        self.assertIn("error", got)
+        self.assertIsNone(got["error"])
+        json.dumps(got)
+
+    def test_every_ok_false_response_has_an_error_key(self):
+        responses = [
+            Bridge(FakeBackend(fail_at="login")).login(
+                "test-account", "test-user", "test-password"),
+            Bridge(LeakyBackend()).login("test-account", "test-user", "hunter2"),
+            Bridge(BuggyBackend()).disconnect(),
+        ]
+        exploding = Bridge(ExplodingBackend())
+        exploding.login("test-account", "test-user", "test-password")
+        responses.append(exploding.connect(DEVICE))
+        for got in responses:
+            self.assertFalse(got["ok"])
+            self.assertIn("error", got, "missing 'error' key in %r" % (got,))
+
+    # -- the connect checklist step list, straight from session.STEPS
+
+    def test_steps_matches_session_steps_exactly_in_order(self):
+        # A front-end rendering a staged checklist must derive its step list
+        # from here, not from a hand-copied literal in JS that silently
+        # drifts the next time session.STEPS changes.
+        self.assertEqual(tuple(self.bridge.steps()), STEPS)
+        json.dumps(self.bridge.steps())
+
     # -- events: the real Event shape, not the brief's invented one
 
     def test_events_reach_the_callback_as_plain_dicts_with_the_real_fields(self):
         seen = []
         bridge = Bridge(FakeBackend(), on_event=seen.append)
+        self.addCleanup(bridge.close)
         bridge.login("test-account", "test-user", "test-password")
         bridge.connect(DEVICE)
+        # Delivery now runs on Bridge's own pump thread (see _drain), so
+        # connect() returning only guarantees every event reached the queue,
+        # not that on_event has been called for each of them yet. Wait for
+        # the pump to catch up -- bounded, not a fixed sleep -- rather than
+        # assume the old synchronous-delivery timing.
+        expected = len(STEPS) * 2  # a "start" and an "ok" per step
+        self.assertTrue(_wait_until(lambda: len(seen) >= expected),
+                        "events were not delivered in time: %r" % (seen,))
         self.assertTrue(seen)
         for event in seen:
             json.dumps(event)
@@ -190,17 +327,64 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([e["step"] for e in seen if e["status"] == "ok"], list(STEPS))
 
     def test_a_raising_on_event_callback_does_not_break_the_connect_sequence(self):
-        # DirectBackend runs this callback on the thread draining openvpn's
-        # stdout; a callback that raises or blocks must never take that
-        # thread down, or the tunnel's event pump freezes with it.
+        # DirectBackend runs this callback on Bridge's own pump thread now
+        # (previously the thread draining openvpn's stdout directly); a
+        # callback that raises or blocks must never take that thread down, or
+        # the tunnel's event pump freezes with it.
         def exploding_callback(event):
             raise RuntimeError("the GUI's JS bridge blew up")
 
         bridge = Bridge(FakeBackend(), on_event=exploding_callback)
+        self.addCleanup(bridge.close)
         bridge.login("test-account", "test-user", "test-password")
         got = bridge.connect(DEVICE)
         self.assertTrue(got["ok"])
         self.assertEqual(got["result"]["state"], State.CONNECTED)
+
+    def test_a_blocking_on_event_callback_does_not_block_the_caller(self):
+        # DirectBackend calls _push synchronously from whichever thread is
+        # draining openvpn's stdout (or the thread inside connect() itself).
+        # A callback that blocks -- the next task's on_event calls pywebview's
+        # window.evaluate_js, which can -- must never delay that thread, or
+        # the tunnel's own event pump freezes with it. _push must hand the
+        # event to a queue and return immediately; a dedicated pump thread is
+        # the only thing allowed to wait on the callback.
+        callback = BlockingCallback(block_seconds=1.5)
+        self.addCleanup(callback.release)
+        bridge = Bridge(FakeBackend(), on_event=callback)
+        self.addCleanup(bridge.close)
+
+        started = time.monotonic()
+        bridge.login("test-account", "test-user", "test-password")
+        got = bridge.connect(DEVICE)
+        elapsed = time.monotonic() - started
+
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["result"]["state"], State.CONNECTED)
+        # The callback blocks for 1.5s on its first call; a margin well under
+        # that proves connect() did not wait on it.
+        self.assertLess(elapsed, 1.0)
+        # The callback did get invoked eventually, on its own thread.
+        self.assertTrue(callback.entered.wait(5))
+
+    def test_close_does_not_hang_when_the_pump_is_wedged(self):
+        # Blocks far longer than close()'s own bounded join, so a passing
+        # test proves the join actually has a bound rather than getting lucky
+        # because the callback happened to finish on its own in time.
+        callback = BlockingCallback(block_seconds=5.0)
+        self.addCleanup(callback.release)
+        bridge = Bridge(FakeBackend(), on_event=callback)
+        bridge.login("test-account", "test-user", "test-password")
+        bridge.connect(DEVICE)
+        # Make sure the pump thread is actually inside the blocking callback
+        # before timing close(), so this proves close() is bounded despite a
+        # wedged callback rather than getting lucky on timing.
+        self.assertTrue(callback.entered.wait(5))
+
+        started = time.monotonic()
+        bridge.close()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.0)
 
     # -- logs: same corrected shape, oldest first
 

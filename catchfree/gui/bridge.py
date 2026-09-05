@@ -12,20 +12,47 @@ carries a Fault with a code and a hint worth showing a person -- and then
 catches plain Exception too, because a webview call must never raise for
 *any* reason, expected or not. _error() degrades a plain Exception to a
 generic "Error" code with no hint -- worse for the person reading it, but
-never a crash. The three methods with nothing to report an error *as*
-(snapshot(), close(), and the event-callback wrapper) swallow both alike,
-since there both branches already do the same thing: fall back to an idle
-reading, or give up quietly. BaseException is left alone everywhere: a
-KeyboardInterrupt or SystemExit reaching in here is the process shutting
-down, not something to paper over with an error envelope.
+never a crash. The two clauses differ in one more way, everywhere they
+appear: Talk2MError is expected and stays quiet, but a bare Exception is a
+bug, and _diagnostic() prints it to stderr (credentials redacted, same as
+_error()) so it is not silently undebuggable from a GUI window with no
+console. snapshot(), close() and the event-callback pump (_drain) have
+nothing to report an error *as*, so they still degrade to an idle reading or
+give up quietly either way -- but they keep the same quiet/loud split for the
+same reason: an expected failure (the daemon is not running) should not spam
+stderr on every poll, while a bug still should be visible. BaseException is
+left alone everywhere: a KeyboardInterrupt or SystemExit reaching in here is
+the process shutting down, not something to paper over with an error
+envelope.
 
 Stdlib only, on purpose: this is where the GUI's logic lives, so it must be
 testable without pywebview, a display, an account, or root.
 """
 
+import queue
+import sys
+import threading
+
 from .. import stats as stats_module
 from ..errors import Talk2MError
-from ..session import State
+from ..session import State, STEPS
+
+# Bounds the mailbox _push feeds and _drain empties. Matches daemon.py's own
+# Subscriber.EVENT_QUEUE: generous enough that a burst of log lines never
+# hits it in practice, small enough that a GUI that stops draining forever
+# cannot grow this without bound.
+_EVENT_QUEUE_SIZE = 256
+
+# How long close() waits for the pump thread to notice the stop sentinel and
+# exit. Bounded on purpose: the pump can be stuck inside a wedged on_event
+# callback (the whole reason this queue exists), and close() runs on window
+# shutdown, where nobody is left to wait on a callback that may never return.
+# The pump is a daemon thread, so giving up here just means the interpreter
+# will not wait for it either, at process exit.
+_PUMP_JOIN_TIMEOUT = 2.0
+
+# Sentinel telling _drain to stop, distinct from any real Event.
+_STOP = object()
 
 # The shape every failed write returns, documented as data rather than only
 # in prose so a front-end (or its own tests) has one place to check it
@@ -89,6 +116,31 @@ def _error(exc, *secrets):
     }
 
 
+def _diagnostic(where, exc, *secrets):
+    """Print an unexpected exception to stderr, credentials redacted.
+
+    Only ever called for a bare Exception, never for a Talk2MError: a
+    Talk2MError is an expected refusal -- InvalidCredentials, EwonOffline,
+    SessionBusy -- that already has a curated message and hint on its way to
+    the caller, and printing one every time would make ordinary refusals look
+    like crashes on the console. A bare Exception reaching this file is
+    always a bug somewhere -- in a Backend, or in this bridge -- and without
+    this it degrades silently into the same generic "Error" envelope as
+    everything else, undebuggable from a GUI window that has no console of
+    its own. Mirrors ConnectSession._emit's own precedent for a listener that
+    raises: print a warning, do not let it disappear.
+
+    `secrets`, when given, are stripped first -- same contract as _error --
+    so a backend bug that happens to echo a password or SMS code back in its
+    exception text cannot put it on stderr either.
+    """
+    text = "%s: %r" % (where, exc)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    print("warning: bridge: %s" % text, file=sys.stderr)
+
+
 class Bridge(object):
     """The one object the web layer may call.
 
@@ -96,6 +148,19 @@ class Bridge(object):
     it -- the account/user that logged in and the fleet from the last
     successful login or fleet() call -- so snapshot() can answer instantly
     without a round trip to Talk2M (or the daemon) on every render.
+
+    Event delivery is decoupled from whatever thread produces an event.
+    DirectBackend._emit calls _push synchronously, on either the thread
+    running connect() or the thread draining openvpn's stdout for the life of
+    the tunnel; the next task's on_event calls pywebview's window.evaluate_js,
+    which can block (a busy or closing window). A blocking on_event must
+    never propagate that stall back into _push's caller, or the GUI freezes
+    the exact thread that must keep running to avoid freezing the tunnel
+    itself. So _push only ever hands the event to a bounded queue -- a
+    non-blocking, non-raising put, exactly like daemon.py's own Subscriber
+    solves the same problem for the socket protocol -- and a single
+    dedicated pump thread (_drain) is the only thing that ever calls
+    on_event.
     """
 
     ERROR_ENVELOPE = ERROR_ENVELOPE
@@ -106,19 +171,67 @@ class Bridge(object):
         self._account = None
         self._user = None
         self._fleet = []
+        self._queue = None
+        self._pump = None
         if on_event is not None:
+            self._queue = queue.Queue(_EVENT_QUEUE_SIZE)
+            self._pump = threading.Thread(target=self._drain,
+                                          name="catchfree-gui-bridge", daemon=True)
+            self._pump.start()
             self._backend.subscribe(self._push)
 
     def _push(self, event):
+        """Hand one event to the pump thread. Never blocks, never raises.
+
+        Called synchronously from the backend's own event thread -- see the
+        class docstring -- so this has to return immediately no matter what
+        on_event does downstream.
+
+        Overflow policy: when the queue is full, drop the OLDEST queued event
+        to make room for this one, rather than drop this one. Mirrors
+        daemon.py's Subscriber.put(). Rationale: the newest event is the
+        freshest checklist status or log line -- the thing a GUI that has
+        fallen behind most needs to catch up to -- whereas the oldest queued
+        entry is already the most stale. A GUI that cannot keep up is better
+        served by catching up to "where things are now" than by replaying a
+        backlog it has already fallen behind on. _EVENT_QUEUE_SIZE (256) is
+        large enough that this should not fire during an ordinary connect
+        sequence; it exists for a wedged on_event holding the pump thread
+        while more events keep arriving.
+        """
         try:
-            self._on_event(_event_dict(event))
-        except Exception:
-            # A failing UI callback must never break the event thread. In
-            # DirectBackend that is the same thread draining openvpn's
-            # stdout: killing it here would freeze the tunnel, not just drop
-            # one UI update. Mirrors ConnectSession._emit's own contract for
-            # the same reason.
+            self._queue.put_nowait(event)
+            return
+        except queue.Full:
             pass
+        try:
+            self._queue.get_nowait()   # drop the oldest to make room
+        except queue.Empty:
+            pass
+        try:
+            self._queue.put_nowait(event)
+        except queue.Full:
+            # Lost a race with another producer for the slot just freed.
+            # Dropping this event too is fine: the overflow policy already
+            # says "the GUI does not get every event when it falls behind."
+            pass
+
+    def _drain(self):
+        """The only thread that ever calls on_event. Runs until close()."""
+        while True:
+            item = self._queue.get()
+            if item is _STOP:
+                return
+            try:
+                self._on_event(_event_dict(item))
+            except Exception as exc:
+                # A listener that raises must not kill this thread -- nothing
+                # would go on draining the queue after that, silently
+                # dropping every event from here on. Mirrors
+                # ConnectSession._emit's own contract for a raising listener,
+                # including printing a warning: a bug in the GUI callback
+                # deserves to be visible on stderr, not swallowed twice over.
+                _diagnostic("event callback", exc)
 
     # -- reads
 
@@ -127,12 +240,19 @@ class Bridge(object):
         try:
             status = self._backend.status()
             service_ok = True
-        except Exception:
+        except Talk2MError:
+            status = None
+            service_ok = False
+        except Exception as exc:
+            _diagnostic("snapshot.status", exc)
             status = None
             service_ok = False
         try:
             statistics = self._backend.stats()
-        except Exception:
+        except Talk2MError:
+            statistics = stats_module.idle_stats()
+        except Exception as exc:
+            _diagnostic("snapshot.stats", exc)
             statistics = stats_module.idle_stats()
         return {
             "state": (status or {}).get("state", State.IDLE),
@@ -145,12 +265,24 @@ class Bridge(object):
             "serviceOk": service_ok,
         }
 
+    def steps(self):
+        """The ordered connect steps, straight from session.STEPS.
+
+        Exists so a front-end can render a staged checklist that always
+        matches the sequence ConnectSession actually walks, instead of a
+        hand-copied literal in JS that silently drifts the next time STEPS
+        changes. Pure and static -- it cannot fail, so unlike every other
+        method here it returns the list directly rather than an envelope.
+        """
+        return list(STEPS)
+
     def status(self):
         try:
             return {"ok": True, "result": self._backend.status()}
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
+            _diagnostic("status", exc)
             return _error(exc)
 
     def stats(self):
@@ -159,6 +291,7 @@ class Bridge(object):
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
+            _diagnostic("stats", exc)
             return _error(exc)
 
     def fleet(self):
@@ -168,6 +301,7 @@ class Bridge(object):
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
+            _diagnostic("fleet", exc)
             return _error(exc)
 
     def logs(self, limit=200):
@@ -177,6 +311,7 @@ class Bridge(object):
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
+            _diagnostic("logs", exc)
             return _error(exc)
 
     # -- writes
@@ -188,9 +323,14 @@ class Bridge(object):
         except Talk2MError as exc:
             return _error(exc, password, sms_code)
         except Exception as exc:
+            _diagnostic("login", exc, password, sms_code)
             return _error(exc, password, sms_code)
         if result.status == "two_step_required":
-            return {"ok": False, "twoStep": result.two_step or {}}
+            # "error": None alongside "twoStep" so every ok:False response has
+            # an "error" key -- a front-end doing the natural
+            # `if (!result.ok) showError(result.error)` must never dereference
+            # an absent key, which this branch used to leave it exposed to.
+            return {"ok": False, "twoStep": result.two_step or {}, "error": None}
         self._account = account
         self._user = user
         self._fleet = list(result.fleet or [])
@@ -203,6 +343,7 @@ class Bridge(object):
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
+            _diagnostic("connect", exc)
             return _error(exc)
 
     def disconnect(self):
@@ -212,17 +353,47 @@ class Bridge(object):
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
+            _diagnostic("disconnect", exc)
             return _error(exc)
 
     def close(self):
-        """Release the backend. Not logout().
+        """Release the backend, then stop the pump thread. Not logout().
 
-        Backend.release's own docstring is the reason: a session fronted by a
-        shared daemon outlives this one client, so only the explicit logout
-        command should end it. This runs on every window close, so it must
-        never raise -- there is nobody left to show an error to by then.
+        Backend.release's own docstring is the reason it releases rather than
+        logs out: a session fronted by a shared daemon outlives this one
+        client, so only the explicit logout command should end it. This runs
+        on every window close, so it must never raise -- there is nobody left
+        to show an error to by then -- and it must never hang: the pump
+        thread it is stopping may be stuck inside a wedged on_event
+        (evaluate_js on a window that is, right now, closing), which by
+        design may not return for an arbitrarily long time. _stop_pump()
+        bounds the wait instead of joining forever.
         """
         try:
             self._backend.release()
-        except Exception:
+        except Talk2MError:
             pass
+        except Exception as exc:
+            _diagnostic("close", exc)
+        finally:
+            self._stop_pump()
+
+    def _stop_pump(self):
+        if self._pump is None:
+            return
+        # Best-effort: make room for the sentinel even if the queue is full
+        # of undelivered events, so a wedged consumer still has something
+        # telling it to exit once it eventually drains far enough to see it.
+        try:
+            self._queue.put_nowait(_STOP)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(_STOP)
+            except queue.Full:
+                pass
+        self._pump.join(_PUMP_JOIN_TIMEOUT)
+        self._pump = None
