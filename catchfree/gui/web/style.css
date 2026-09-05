@@ -528,8 +528,10 @@ body[data-surface="main"] #main {
   color: var(--text-dim);
 }
 
+/* The only note the card writes is the backend's own sentence about a route
+ * conflict, and a conflict is amber. A failure is not a note -- it gets the
+ * .error box, the same one a refused login gets. */
 .card-note[data-note="warn"] { color: var(--warn); }
-.card-note[data-note="bad"] { color: var(--bad); }
 
 /* One control, left-aligned under the facts. Deliberately the plain button
  * idiom and not the filled one #login-submit and .connect-btn use: connecting

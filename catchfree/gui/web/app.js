@@ -208,8 +208,11 @@ function renderCard(s) {
   var card = el("card");
   var status = s.status || {};
   var kind = cardKind(s, status);
-  var shell = cardShell(card);
+  // Before cardShell(), not after: emptying the boxes removes whatever had
+  // the focus, and a browser answers that by moving focus to <body>. Read
+  // afterwards, this is always null and the refocus below never happens.
   var focused = focusedAction();
+  var shell = cardShell(card);
 
   /* Remembered while we are being told: by the time the failed card has to
    * name the device, the session has landed back in idle and status.device is
