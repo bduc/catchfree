@@ -67,7 +67,18 @@ sudo cp -r catchfree /usr/lib/catchfree/
 sudo install -m644 packaging/catchfreed.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now catchfreed
+
+# The client is the same package, so give it a name on PATH. Without this there
+# is no `catchfree` command -- only ./catchfree.py from the checkout.
+sudo tee /usr/local/bin/catchfree >/dev/null <<'SH'
+#!/bin/sh
+exec env PYTHONPATH=/usr/lib/catchfree /usr/bin/python3 -m catchfree "$@"
+SH
+sudo chmod +x /usr/local/bin/catchfree
 ```
+
+Without that last step there is no `catchfree` on your PATH: run `./catchfree.py <command>` from the
+checkout, or `python3 -m catchfree <command>`, which are the same program.
 
 After that `catchfree connect <device>` works as an ordinary user, and the tunnel outlives the
 command that started it — closing the terminal does not drop it, and neither does running another
