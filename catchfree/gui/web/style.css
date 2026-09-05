@@ -1,0 +1,668 @@
+/* catchfree -- the design system.
+ *
+ * Every colour, size, radius, duration and font stack is a custom property
+ * declared in :root below, and only there (plus the light-theme block that
+ * overrides the same names). No rule further down this file, and no rule in
+ * any later component's CSS, may introduce a raw colour: if a value is
+ * missing, add a token.
+ *
+ * The one rule that governs the palette: COLOUR CARRIES STATE AND NOTHING
+ * ELSE. Green is a live tunnel, amber is in progress or degraded, red is a
+ * failure. Everything else -- chrome, structure, emphasis, the focus ring --
+ * is greyscale. That is what makes a single coloured pixel worth looking at.
+ *
+ * The second rule: the system UI stack carries prose and controls, and the
+ * monospace stack carries everything that is an address, an interface name, a
+ * route, a serial or a fault name. Network data must read as data.
+ */
+
+:root {
+  /* -- surfaces, dark first ------------------------------------------- */
+  --bg: #0e1114;          /* page */
+  --surface: #161a1e;     /* cards, topbar, list */
+  --surface-2: #1e2429;   /* raised, hover, pressed */
+  --border: #2f373e;      /* hairline */
+
+  /* -- ink ------------------------------------------------------------ */
+  --text: #e4e8eb;        /* primary */
+  --text-dim: #8b959d;    /* secondary: labels, descriptions, units */
+  --focus: #e4e8eb;       /* focus ring -- deliberately colourless */
+
+  /* -- state, and only state ------------------------------------------ */
+  --ok: #4cc38a;          /* connected, online */
+  --warn: #e0a13a;        /* connecting, degraded, waking, needs attention */
+  --bad: #e5615a;         /* failed, refused, unreachable */
+  --ok-soft: rgba(76, 195, 138, 0.12);    /* tinted fill behind --ok */
+  --warn-soft: rgba(224, 161, 58, 0.12);  /* tinted fill behind --warn */
+  --bad-soft: rgba(229, 97, 90, 0.12);    /* tinted fill behind --bad */
+
+  /* -- depth ---------------------------------------------------------- */
+  --scrim: rgba(6, 8, 10, 0.62);              /* dialog backdrop */
+  --shadow: 0 18px 48px rgba(0, 0, 0, 0.55);  /* dialog lift */
+
+  /* -- type ----------------------------------------------------------- */
+  --sans: system-ui, -apple-system, "Segoe UI", Cantarell, Ubuntu, "Noto Sans",
+          "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono",
+          "DejaVu Sans Mono", "Liberation Mono", Consolas, monospace;
+  --fs-micro: 11px;       /* eyebrows, units */
+  --fs-small: 12px;       /* labels, descriptions, log */
+  --fs-body: 14px;        /* everything else */
+  --fs-lead: 16px;        /* card headline */
+  --fs-display: 24px;     /* wordmark, blocked heading */
+  --lh-tight: 1.25;
+  --lh-body: 1.5;
+  --track-wide: 0.09em;   /* uppercase eyebrows */
+  --track-tight: -0.01em; /* display sizes */
+
+  /* -- space ---------------------------------------------------------- */
+  --gap-s: 6px;
+  --gap: 12px;
+  --gap-l: 20px;
+  --gap-xl: 32px;
+  --pad: 16px;            /* inside a card or a row */
+  --column: 860px;        /* the single column of attention */
+
+  /* -- line and edge -------------------------------------------------- */
+  --hair: 1px;            /* every border that is not a state rail */
+  --rail: 2px;            /* the state rail: topbar underline, card edge */
+  --radius: 8px;
+  --radius-s: 5px;
+
+  /* -- motion: transitions only, never a spinner ---------------------- */
+  --speed: 160ms ease-out;
+  --speed-slow: 260ms ease-out;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f2f4f5;
+    --surface: #ffffff;
+    --surface-2: #e9edef;
+    --border: #d5dade;
+
+    --text: #14191d;
+    --text-dim: #5b666e;
+    --focus: #14191d;
+
+    --ok: #1a7f52;
+    --warn: #8a5a05;
+    --bad: #c33a33;
+    --ok-soft: rgba(26, 127, 82, 0.10);
+    --warn-soft: rgba(138, 90, 5, 0.10);
+    --bad-soft: rgba(195, 58, 51, 0.10);
+
+    --scrim: rgba(20, 25, 29, 0.34);
+    --shadow: 0 18px 48px rgba(20, 25, 29, 0.18);
+  }
+}
+
+/* -- the derived state colour ----------------------------------------- */
+/* One variable, set once on <body>, read by the topbar underline and the
+ * card rail. Later components should read var(--state) rather than picking
+ * --ok / --warn / --bad themselves, so the whole chrome agrees.
+ */
+body { --state: var(--border); }
+body[data-state="connecting"],
+body[data-state="disconnecting"] { --state: var(--warn); }
+body[data-state="connected"] { --state: var(--ok); }
+body[data-card="failed"] { --state: var(--bad); }
+
+/* -- base -------------------------------------------------------------- */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, p, dl, dd, pre, figure { margin: 0; }
+
+/* Outline only: anything that changes the element's own box here (a radius, a
+ * border) makes the layout jump the moment it takes focus. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+::selection { background: var(--surface-2); }
+
+/* Thin, token-coloured scrollbars. Both syntaxes: WebKitGTK is what pywebview
+ * renders with on Linux, and it has only recently grown the standard one. */
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: var(--radius-s);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--text-dim); background-clip: content-box; }
+
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--track-tight);
+}
+
+/* The section voice: a small uppercase monospace label. Used for structure
+ * that really is a category -- Fleet, Log, Connection -- never decoration. */
+.eyebrow {
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--track-wide);
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin: 0;
+  font-weight: 400;
+}
+
+/* The product is a command you type, so the wordmark is set in the mono face. */
+.wordmark {
+  font-family: var(--mono);
+  font-weight: 600;
+  letter-spacing: var(--track-tight);
+}
+
+.lead {
+  color: var(--text-dim);
+  font-size: var(--fs-small);
+}
+
+.command {
+  background: var(--bg);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--gap-s) var(--gap);
+  font-size: var(--fs-small);
+  color: var(--text);
+  overflow-x: auto;
+}
+
+/* -- controls ---------------------------------------------------------- */
+
+button {
+  font-family: inherit;
+  font-size: var(--fs-small);
+  line-height: var(--lh-tight);
+  color: var(--text);
+  background: var(--surface-2);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--gap-s) var(--gap);
+  cursor: pointer;
+  transition: background var(--speed), border-color var(--speed), color var(--speed);
+}
+
+button:hover { border-color: var(--text-dim); }
+button:active { background: var(--border); }
+
+/* The one filled control per surface: inverted, not coloured. */
+#login-submit {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  font-size: var(--fs-body);
+  padding: var(--gap-s) var(--gap-l);
+  margin-top: var(--gap-s);
+}
+
+#login-submit:hover { background: var(--text-dim); border-color: var(--text-dim); }
+
+input {
+  font-family: inherit;
+  font-size: var(--fs-body);
+  color: var(--text);
+  background: var(--bg);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--gap-s) var(--gap);
+  width: 100%;
+  transition: border-color var(--speed), background var(--speed);
+}
+
+input:hover { border-color: var(--text-dim); }
+input::placeholder { color: var(--text-dim); }
+input[type="search"] { font-size: var(--fs-small); }
+input[type="checkbox"] { width: auto; accent-color: var(--text-dim); }
+
+label {
+  display: grid;
+  gap: var(--gap-s);
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+}
+
+label.check {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: var(--gap-s);
+}
+
+/* -- surfaces ---------------------------------------------------------- */
+
+.surface { display: none; }
+
+/* Centred by auto margins rather than by justify-content, so a panel taller
+ * than the window (the login form with two-step open, at 900x600) scrolls
+ * from its top edge instead of having it clipped off above the viewport. */
+body[data-surface="login"] #login,
+body[data-surface="blocked"] #blocked {
+  display: flex;
+  justify-content: center;
+  min-height: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  padding: var(--gap-l);
+}
+
+#login > .panel, #blocked > .panel { margin: auto; }
+
+body[data-surface="main"] #main {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  height: 100%;
+}
+
+/* A free-standing block of attention: the login form, the blocked notice,
+ * and anything later that has to stand alone in the middle of the window. */
+.panel {
+  position: relative;
+  overflow: hidden;
+  width: min(380px, 100%);
+  display: grid;
+  gap: var(--gap);
+  background: var(--surface);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--gap-xl);
+}
+
+.panel h1 {
+  font-size: var(--fs-display);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--track-tight);
+  font-weight: 600;
+}
+
+.panel-bad { width: min(440px, 100%); }
+
+.panel-bad::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--rail);
+  background: var(--bad);
+}
+
+.panel-bad button { justify-self: start; }
+
+/* The login form's own vertical rhythm: the two headings sit tighter to each
+ * other than the fields do, so the form reads as one block, not five. */
+#login-form h1 { margin-bottom: calc(var(--gap-s) * -1); }
+#login-form .lead { margin-bottom: var(--gap-s); }
+
+.error {
+  font-size: var(--fs-small);
+  color: var(--bad);
+  background: var(--bad-soft);
+  border-left: var(--rail) solid var(--bad);
+  border-radius: 0 var(--radius-s) var(--radius-s) 0;
+  padding: var(--gap-s) var(--gap);
+}
+
+/* Two-step is a "we need something more from you" state, so it is amber.
+ * Kept as a plain block: a <legend> inside a grid or flex fieldset is laid
+ * out by rules of its own and lands in the wrong place. */
+#two-step {
+  display: block;
+  margin: 0;
+  background: var(--warn-soft);
+  border: var(--hair) solid var(--border);
+  border-left: var(--rail) solid var(--warn);
+  border-radius: 0 var(--radius-s) var(--radius-s) 0;
+  padding: var(--gap);
+  min-width: 0;
+}
+
+#two-step[hidden] { display: none; }
+
+#two-step > * + * { margin-top: var(--gap); }
+#two-step legend { padding: 0 var(--gap-s); }
+#two-step p { font-size: var(--fs-small); color: var(--text-dim); }
+
+/* -- topbar ------------------------------------------------------------ */
+
+.topbar {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--gap);
+  padding: var(--gap) var(--gap-l);
+  background: var(--surface);
+  /* The signature: one hairline across the top of the window that is the
+   * connection state. Grey when idle, amber connecting, green up, red
+   * failed -- and it eases between them, which is the only motion here. */
+  border-bottom: var(--rail) solid var(--state);
+  transition: border-color var(--speed-slow);
+}
+
+.topbar .brand { font-size: var(--fs-body); }
+
+.who {
+  justify-self: end;
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+}
+
+#open-settings {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-lead);
+  line-height: 1;
+  padding: var(--gap-s);
+}
+
+#open-settings:hover { color: var(--text); background: var(--surface-2); }
+
+/* -- the connection card ----------------------------------------------- */
+
+.card {
+  position: relative;
+  overflow: hidden;
+  width: min(var(--column), 100%);
+  justify-self: center;
+  margin-top: var(--gap-l);
+  display: grid;
+  gap: var(--gap-s);
+  background: var(--surface);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--pad) var(--gap-l);
+  transition: border-color var(--speed);
+}
+
+.card::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--rail);
+  background: var(--state);
+  transition: background var(--speed-slow);
+}
+
+.card-headline {
+  font-size: var(--fs-lead);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--track-tight);
+}
+
+.card-note {
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+}
+
+.card-note[data-note="warn"] { color: var(--warn); }
+.card-note[data-note="bad"] { color: var(--bad); }
+
+/* Instrument readout: a dim mono label over the value it names. */
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--gap) var(--gap-xl);
+  margin-top: var(--gap-s);
+}
+
+.facts div { display: grid; gap: 2px; min-width: 0; }
+.facts dt { font-family: var(--mono); font-size: var(--fs-micro);
+            letter-spacing: var(--track-wide); text-transform: uppercase;
+            color: var(--text-dim); }
+.facts dd { font-family: var(--mono); font-size: var(--fs-small);
+            font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* -- fleet ------------------------------------------------------------- */
+
+.fleet {
+  width: min(var(--column), 100%);
+  justify-self: center;
+  margin-top: var(--gap-l);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The search box is a box, not a banner: it stops at the width a device name
+ * needs, and the count sits out at the right edge of the column. */
+.fleet-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 280px) 1fr;
+  align-items: center;
+  gap: var(--gap);
+  padding-bottom: var(--gap);
+}
+
+#fleet-count {
+  justify-self: end;
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--surface);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1.1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--gap);
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: var(--hair) solid var(--border);
+  border-radius: 0;
+  padding: var(--gap-s) var(--pad);
+  font-size: var(--fs-body);
+  transition: background var(--speed);
+}
+
+.rows li:last-child .row { border-bottom: 0; }
+/* Inset, because rows sit edge to edge: an outset ring would sit on top of
+ * the row above and below it. */
+.row:focus-visible { outline-offset: -2px; }
+.row:hover { background: var(--surface-2); }
+.row[aria-current="true"] { background: var(--surface-2); }
+/* The one site with a tunnel to it, findable in a 280-row list without
+ * scrolling for a label: it is the only tinted row on the screen. */
+.row[data-connected="true"] { background: var(--ok-soft); }
+
+.row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-note {
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-ip {
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+/* Filled dot = reachable now. Hollow = not. Amber = moving or waiting on
+ * someone. The dot is the only colour in a 280-row list, on purpose. */
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-dim);
+  transition: background var(--speed), border-color var(--speed);
+}
+
+.row[data-status="online"] .dot { background: var(--ok); border-color: var(--ok); }
+.row[data-status="waking"] .dot { background: var(--warn); border-color: var(--warn); }
+.row[data-status="approval"] .dot { background: transparent; border-color: var(--warn); }
+.row[data-status="disabled"] { color: var(--text-dim); }
+
+.empty {
+  padding: var(--gap-l);
+  text-align: center;
+  color: var(--text-dim);
+  font-size: var(--fs-small);
+}
+
+/* -- log --------------------------------------------------------------- */
+
+/* Full-bleed band, column-aligned contents: the log sits under the fleet, so
+ * its text has to line up with the fleet's, not with the window's edge. */
+.logs {
+  background: var(--surface);
+  border-top: var(--hair) solid var(--border);
+  margin-top: var(--gap-l);
+}
+
+.logs > summary, .log-filters, #log-body {
+  width: min(var(--column), 100%);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.logs > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-s);
+  padding: var(--gap) var(--gap-l);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.logs > summary::-webkit-details-marker { display: none; }
+
+.logs > summary::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-left: 5px solid var(--text-dim);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform var(--speed);
+}
+
+.logs[open] > summary::before { transform: rotate(90deg); }
+.logs > summary:hover .eyebrow { color: var(--text); }
+
+.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--gap-s);
+  padding: 0 var(--gap-l) var(--gap);
+}
+
+.log-filters button { font-family: var(--mono); font-size: var(--fs-micro); }
+.log-filters button.on { background: var(--surface-2); border-color: var(--text-dim); color: var(--text); }
+#copy-log { margin-left: auto; }
+
+#log-body {
+  max-height: 30vh;
+  overflow: auto;
+  padding: 0 var(--gap-l) var(--gap-l);
+  font-size: var(--fs-small);
+  line-height: var(--lh-body);
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Dim by default -- most of a log is openvpn's own chatter and "starting X"
+ * lines. What a step actually achieved comes forward; what failed is red. */
+.log-line { display: block; }
+.log-line[data-status="ok"] { color: var(--text); }
+.log-line[data-source="openvpn"] { color: var(--text-dim); }
+.log-line[data-status="fail"] { color: var(--bad); }
+
+/* -- settings sheet ---------------------------------------------------- */
+
+dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 0;
+  width: min(520px, calc(100% - var(--gap-xl)));
+  max-height: calc(100% - var(--gap-xl));
+  overflow: auto;
+}
+
+dialog::backdrop { background: var(--scrim); }
+
+dialog[open] { animation: sheet-in var(--speed-slow); }
+
+@keyframes sheet-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+.sheet { display: grid; gap: var(--gap); padding: var(--gap-l); }
+
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+}
+
+#settings-close { background: transparent; border-color: transparent; color: var(--text-dim); }
+#settings-close:hover { color: var(--text); background: var(--surface-2); }
+
+/* -- small windows ----------------------------------------------------- */
+/* 900x600 is the floor. Below ~700px of height the vertical rhythm is the
+ * first thing to give, not the type size. */
+
+@media (max-height: 700px) {
+  :root { --gap-xl: 24px; --gap-l: 16px; }
+  .card { margin-top: var(--gap); }
+  .fleet { margin-top: var(--gap); }
+  #log-body { max-height: 24vh; }
+}
+
+@media (max-width: 560px) {
+  .row { grid-template-columns: 10px minmax(0, 1fr) auto; }
+  .row-note { display: none; }
+  .who { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 1ms !important;
+    animation-duration: 1ms !important;
+  }
+}

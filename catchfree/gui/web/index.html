@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>catchfree</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<!-- Exactly one surface is visible at a time: data-surface is "login", "main"
+     or "blocked". data-state mirrors the session state (idle / connecting /
+     connected / disconnecting) and data-card adds the one state the session
+     does not have a name for, "failed", so the chrome can colour itself from
+     the body element alone. -->
+<body data-surface="login" data-state="idle" data-card="idle">
+
+  <!-- The daemon is not answering. Nothing else is worth showing until it is. -->
+  <section id="blocked" class="surface">
+    <div class="panel panel-bad">
+      <p class="eyebrow">Service</p>
+      <h1>The catchfree service is not running</h1>
+      <p class="lead">Tunnels are opened by a privileged helper, and it is not answering
+        on its socket. Start it, then try again.</p>
+      <p class="mono command">sudo systemctl start catchfreed</p>
+      <button type="button" id="blocked-retry">Try again</button>
+    </div>
+  </section>
+
+  <section id="login" class="surface">
+    <form id="login-form" class="panel" autocomplete="off">
+      <h1 class="wordmark">catchfree</h1>
+      <p class="lead">Sign in to your Talk2M account.</p>
+      <label>Account <input name="account" autocomplete="off" required></label>
+      <label>User <input name="user" autocomplete="off" required></label>
+      <label>Password <input name="password" type="password" required></label>
+      <label class="check"><input name="remember" type="checkbox"> Remember</label>
+      <p id="login-error" class="error" role="alert" hidden></p>
+      <fieldset id="two-step" hidden>
+        <legend class="eyebrow">Two-step</legend>
+        <p id="two-step-hint"></p>
+        <label>Code <input name="smsCode" inputmode="numeric" autocomplete="one-time-code"></label>
+        <button type="button" id="send-sms">Send a code</button>
+      </fieldset>
+      <button type="submit" id="login-submit">Log in</button>
+    </form>
+  </section>
+
+  <main id="main" class="surface">
+    <header class="topbar">
+      <span class="brand wordmark">catchfree</span>
+      <span class="who mono"><span id="who-account"></span> / <span id="who-user"></span></span>
+      <button id="open-settings" aria-label="Settings">&#9881;</button>
+    </header>
+
+    <!-- Filled by renderCard(). The connection card itself is a later task. -->
+    <section id="card" class="card" data-card="idle"></section>
+
+    <section class="fleet">
+      <div class="fleet-head">
+        <h2 class="eyebrow">Fleet</h2>
+        <input id="search" type="search" placeholder="Search devices" autocomplete="off"
+               aria-label="Search devices">
+        <span id="fleet-count" class="mono"></span>
+      </div>
+      <ul id="fleet-rows" class="rows"></ul>
+      <p id="fleet-empty" class="empty" hidden>No device matches.</p>
+    </section>
+
+    <details id="logs" class="logs">
+      <summary><span class="eyebrow">Log</span></summary>
+      <div class="log-filters">
+        <button data-source="all" class="on">All</button>
+        <button data-source="api">API</button>
+        <button data-source="session">Session</button>
+        <button data-source="openvpn">OpenVPN</button>
+        <button id="copy-log">Copy</button>
+      </div>
+      <pre id="log-body" class="mono"></pre>
+    </details>
+  </main>
+
+  <dialog id="settings">
+    <form method="dialog" class="sheet">
+      <header class="sheet-head">
+        <h2 class="eyebrow">Settings</h2>
+        <button id="settings-close" value="close" aria-label="Close">&#10005;</button>
+      </header>
+      <!-- Filled by a later task. -->
+      <div id="settings-body"></div>
+    </form>
+  </dialog>
+
+  <script src="mock-bridge.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
