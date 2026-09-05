@@ -1,0 +1,184 @@
+"use strict";
+
+/* The render skeleton, over the real index.html.
+ *
+ * These are the "does the harness have teeth" tests: existing, deliberate
+ * behaviour of app.js that a careless change would break, asserted through
+ * the same path a webview takes -- parse the markup, run the script, drive it
+ * through window.catchfree and window.catchfreeEvent, read the DOM back.
+ */
+
+var assert = require("node:assert");
+var test = require("node:test");
+
+var harness = require("./harness.js");
+
+function idleApp(over) {
+  var bridge = harness.makeBridge({
+    snapshot: harness.snapshot(over || { fleet: [harness.device()] })
+  });
+  return harness.load({ bridge: bridge });
+}
+
+test("the idle card collapses to one line", async function () {
+  var app = await idleApp();
+  var card = app.card();
+  assert.strictEqual(card.kind, "idle");
+  assert.strictEqual(card.headline, "Not connected");
+  assert.strictEqual(card.steps.length, 0, "an idle card draws no checklist");
+  assert.strictEqual(card.actions.length, 0, "and offers no action");
+  // account, user, N devices -- the answer to "am I on the right account".
+  assert.match(card.meta, /test-account/);
+  assert.match(card.meta, /1 device$/);
+});
+
+test("the main surface is chosen from the snapshot, not guessed", async function () {
+  var app = await idleApp();
+  assert.strictEqual(app.doc.body.dataset.surface, "main");
+  assert.strictEqual(app.doc.body.dataset.state, "idle");
+  assert.strictEqual(app.text("who-account"), "test-account");
+  assert.strictEqual(app.text("who-user"), "test-user");
+});
+
+test("a daemon that is not answering blocks every other surface", async function () {
+  var app = await idleApp(harness.snapshot({ serviceOk: false }));
+  assert.strictEqual(app.doc.body.dataset.surface, "blocked");
+});
+
+test("the connected card names the device and reads its facts", async function () {
+  var app = await idleApp({
+    state: "connected",
+    fleet: [harness.device({ vpnIp: "10.219.12.44" })],
+    status: {
+      state: "connected",
+      device: { id: "1001", name: "Boulangerie Lambert" },
+      gateway: "10.219.12.30", ifname: "tap0", vpnIp: "10.219.12.44",
+      routes: ["192.168.120.0/24"], routeMode: "subnet", conflict: null,
+      since: Math.floor(Date.now() / 1000)
+    }
+  });
+  var card = app.card();
+  assert.strictEqual(card.kind, "connected");
+  assert.strictEqual(card.headline, "Boulangerie Lambert");
+  assert.deepStrictEqual(card.actions, ["disconnect:Disconnect"]);
+  var facts = app.one("#card .facts").textContent;
+  assert.match(facts, /10\.219\.12\.30/);
+  assert.match(facts, /tap0/);
+  assert.match(facts, /192\.168\.120\.0\/24/);
+});
+
+test("a route conflict is amber, not red, and keeps the tunnel's own words", async function () {
+  var app = await idleApp({
+    state: "connected",
+    fleet: [harness.device()],
+    status: {
+      state: "connected",
+      device: { id: "1001", name: "Boulangerie Lambert" },
+      gateway: "10.219.12.30", ifname: "tap0", vpnIp: "10.219.12.44",
+      routes: ["192.168.120.10/32"], routeMode: "hosts",
+      conflict: "192.168.120.0/24", since: Math.floor(Date.now() / 1000)
+    }
+  });
+  assert.strictEqual(app.card().kind, "conflict");
+  assert.strictEqual(app.doc.body.dataset.card, "conflict");
+  assert.match(app.one("#card .facts").textContent, /192\.168\.120\.0\/24/);
+});
+
+test("the fleet filter narrows the rows and says how many are left", async function () {
+  var fleet = [
+    harness.device({ id: "1", name: "Boulangerie Lambert" }),
+    harness.device({ id: "2", name: "Fromagerie Dubois" }),
+    harness.device({ id: "3", name: "Garage Deprez", description: "boulangerie next door" })
+  ];
+  var app = await idleApp({ fleet: fleet });
+  assert.strictEqual(app.all("#fleet-rows .row").length, 3);
+  assert.strictEqual(app.text("fleet-count"), "3");
+
+  app.win.__setFilter("boulangerie");
+  var names = app.all("#fleet-rows .row-name").map(function (n) { return n.textContent; });
+  assert.deepStrictEqual(names, ["Boulangerie Lambert", "Garage Deprez"]);
+  assert.strictEqual(app.text("fleet-count"), "2 / 3");
+
+  app.win.__setFilter("zzz");
+  assert.strictEqual(app.all("#fleet-rows .row").length, 0);
+  assert.strictEqual(app.el("fleet-empty").hidden, false, "the empty note shows");
+});
+
+test("an offline device cannot be connected, and the button says why", async function () {
+  var app = await idleApp({
+    fleet: [harness.device({ id: "9", name: "Garage Deprez", status: "offline" })]
+  });
+  app.one("#fleet-rows .row").click();          // expands the row
+  await app.flush();
+  var connect = app.one("#fleet-rows .connect-btn");
+  assert.ok(connect, "the expanded row offers a Connect button");
+  assert.strictEqual(connect.disabled, true);
+  assert.match(connect.title, /offline/);
+  connect.click();
+  await app.flush();
+  assert.strictEqual(app.bridge.calls.connect, 0, "and never reaches the daemon");
+});
+
+test("connecting a device goes through the bridge exactly once", async function () {
+  var app = await idleApp({ fleet: [harness.device({ id: "1001" })] });
+  app.one("#fleet-rows .row").click();
+  await app.flush();
+  app.one("#fleet-rows .connect-btn").click();
+  await app.flush();
+  assert.strictEqual(app.bridge.calls.connect, 1);
+  assert.strictEqual(app.bridge.connectedId, "1001");
+});
+
+test("a refused connect is shown with its fault code", async function () {
+  var app = await idleApp({ fleet: [harness.device({ id: "1001" })] });
+  app.bridge.connectResult = {
+    ok: false,
+    error: { code: "EwonOffline", message: "The Ewon is offline.", hint: "Power it on." }
+  };
+  app.one("#fleet-rows .row").click();
+  await app.flush();
+  app.one("#fleet-rows .connect-btn").click();
+  await app.flush();
+  var card = app.card();
+  assert.strictEqual(card.kind, "failed");
+  assert.match(app.one("#card .error").textContent, /The Ewon is offline\./);
+  assert.match(app.one("#card .error-code").textContent, /EwonOffline/);
+  assert.match(app.one("#card .error-hint").textContent, /Power it on\./);
+});
+
+test("the log pane keeps every event and filters by source", async function () {
+  var app = await idleApp();
+  app.emit(harness.event("endpoint", "start", "Choosing a VPN endpoint"));
+  app.emit(harness.event("log", "info", "OpenVPN 2.6.9 x86_64-pc-linux-gnu"));
+  await app.flush();
+  assert.strictEqual(app.all("#log-body .log-line").length, 2);
+
+  app.all(".log-filters button[data-source]").forEach(function (button) {
+    if (button.dataset.source === "openvpn") { button.click(); }
+  });
+  var lines = app.all("#log-body .log-line").map(function (n) { return n.textContent; });
+  assert.deepStrictEqual(lines, ["OpenVPN 2.6.9 x86_64-pc-linux-gnu"]);
+});
+
+test("the copy report is built from state, never from the login form", async function () {
+  var app = await idleApp();
+  app.el("login-form").elements.password.value = "hunter2-should-never-leave-this-page";
+  app.emit(harness.event("endpoint", "ok", "client.vpn12.talk2m.com:1194/udp"));
+  await app.flush();
+  var report = app.win.logReport();
+  assert.match(report, /^catchfree/);
+  assert.match(report, /FakeBackend/);
+  assert.match(report, /client\.vpn12\.talk2m\.com/);
+  assert.doesNotMatch(report, /hunter2/);
+});
+
+test("bytes are formatted the way cli.py formats them", async function () {
+  var app = await idleApp();
+  assert.strictEqual(app.win.formatBytes(0), "0 B");
+  assert.strictEqual(app.win.formatBytes(1023), "1023 B");
+  assert.strictEqual(app.win.formatBytes(1024), "1.0 KiB");
+  // The unit is chosen on the value already rounded to one decimal, so a
+  // magnitude that has spilled into the next unit is never printed.
+  assert.strictEqual(app.win.formatBytes(1048575), "1.0 MiB");
+  assert.strictEqual(app.win.formatBytes(null), "—");
+});

@@ -110,6 +110,7 @@ from a Windows eCatcher install.
 
 ```bash
 python3 -m unittest discover -s tests -t . -v   # the suite: stdlib only, no network, no root
+node --test tests/js/*.test.js                  # the front end: node's own runner, no npm
 python3 -m py_compile catchfree.py
 ./catchfree.py list                        # cheapest live end-to-end check; the canary
                                                  # after HMS updates
@@ -118,6 +119,12 @@ python3 -m py_compile catchfree.py
 The suite covers the pure logic — ovpn config, endpoint choice, openvpn log parsing, route conflict
 planning, fault translation, the connect state machine, dump redaction. It never calls Talk2M. Live
 calls are still the only proof the protocol matches, so run `list` after touching transport or login.
+
+`tests/js/` is the web layer's own suite: `tests/js/dom.js` is a hand-cut DOM (no npm, no jsdom, no
+`package.json`) and `harness.js` runs the real `index.html` + `app.js` in a `node:vm` context, with a
+fake clock and a bridge whose `snapshot()` can be held open — which is how the daemon really behaves
+during a connect. `tests/test_js_frontend.py` runs it from the Python suite too, and skips cleanly
+when `node` is absent.
 
 `CATCHFREE_BACKEND=fake` runs any command against canned data, with no account and no network.
 
