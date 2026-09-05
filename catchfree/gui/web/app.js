@@ -248,12 +248,30 @@ function connectReason(row) {
   return "";
 }
 
-// What a screen reader says for one row: the dot and the monospace subnet
-// are the only things sighted users get for status, so status has to be in
-// here explicitly rather than assumed from colour alone. Also doubles as the
-// mouse tooltip -- one string, not two to keep in sync.
+// backend.STATUS_NAMES, in the words a person (or a screen reader) would
+// say rather than the wire enum. Used only for rowLabel below -- data-status,
+// matches() and connectBlocked() all still compare the raw six values, so a
+// wording change here can never change what the row does, only how it reads.
+var STATUS_WORDS = {
+  online: "online",
+  offline: "offline",
+  disabled: "disabled in Talk2M",
+  waking: "waking up",
+  approval: "waiting for approval",
+  unknown: "status unknown"
+};
+
+function statusWord(status) {
+  return STATUS_WORDS[status] || status;
+}
+
+// What a screen reader says for one row: the dot alone cannot carry status
+// (three of the six values render as visually close greys on purpose -- see
+// the .dot rules in style.css), so status has to be in here explicitly,
+// spelled out in words, rather than assumed from colour or shape alone. Also
+// doubles as the mouse tooltip -- one string, not two to keep in sync.
 function rowLabel(row) {
-  var parts = [row.name, row.status];
+  var parts = [row.name, statusWord(row.status)];
   if (row.sn) { parts.push(row.sn); }
   if (row.description) { parts.push(row.description); }
   return parts.join(MIDDOT);
@@ -612,7 +630,15 @@ function attemptLogin(smsCode, sendSms) {
         showTwoStep(null);
         form.elements.password.value = "";
         form.elements.smsCode.value = "";
-        return refresh();
+        // The login itself already succeeded -- the form is cleared and the
+        // button is re-enabled above, regardless of what happens next. The
+        // shared .catch() below exists for window.catchfree.login rejecting
+        // outright (see its own comment); it must not also catch a refresh()
+        // that fails only because the very next snapshot() call had trouble,
+        // or a successful login would be reported to the user as a failed
+        // one. Swallow it here instead: whatever asks for a snapshot next
+        // (a click, an Event, blocked-retry) will pick it up.
+        return refresh().catch(function () {});
       }
       if (result && result.twoStep) {
         showTwoStep(result.twoStep);

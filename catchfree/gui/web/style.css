@@ -555,7 +555,18 @@ body[data-surface="main"] #main {
 }
 
 /* Filled dot = reachable now. Hollow = not. Amber = moving or waiting on
- * someone. The dot is the only colour in a 280-row list, on purpose. */
+ * someone. The dot is the only colour in a 280-row list, on purpose -- but
+ * colour is not the only signal it carries: online and offline (the two
+ * common cases) stay the quietest reading, filled vs. hollow, and are left
+ * alone below. The three rare, collapsed-grey states mean different things
+ * (see rowLabel() in app.js, which spells all six out in words for every
+ * row's title/aria-label -- the dot is never the only place status lives)
+ * and now differ in shape/fill, not a fourth colour token: disabled is
+ * filled with --text-dim (Talk2M turned it off; a solid dot for a settled
+ * fact), unknown is hollow with a dashed ring (we were told nothing, so the
+ * ring itself is uncertain). offline keeps the plain hollow solid-border
+ * dot from the base rule -- still the quiet, common "not now, might come
+ * back" reading. */
 .dot {
   width: 8px;
   height: 8px;
@@ -567,9 +578,10 @@ body[data-surface="main"] #main {
 .row[data-status="online"] .dot { background: var(--ok); border-color: var(--ok); }
 .row[data-status="waking"] .dot { background: var(--warn); border-color: var(--warn); }
 .row[data-status="approval"] .dot { background: transparent; border-color: var(--warn); }
-/* offline, disabled and unknown are not called out here: the base .dot rule
- * above (hollow, --text-dim border) already reads as "not reachable now",
- * which is exactly right for all three -- no override needed. */
+.row[data-status="disabled"] .dot { background: var(--text-dim); border-color: var(--text-dim); }
+.row[data-status="unknown"] .dot { border-style: dashed; }
+/* offline: no override -- the base hollow, solid-border grey above is
+ * exactly the quiet "not reachable now" reading it should have. */
 
 /* Exactly one of these exists at a time (see renderFleet's own comment): the
  * inline detail a row click reveals. Sits inside the same <li>, under the
