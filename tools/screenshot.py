@@ -46,7 +46,14 @@ def main():
         return 2
 
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
-    url = "file://" + os.path.join(root, "catchfree", "gui", "web", "index.html")
+    # ?mock=1 is what loads mock-bridge.js at all: index.html does not
+    # reference it, and app.js fetches it only for a URL that asks. Without
+    # this the page comes up with no bridge and waits forever for pywebview.
+    # That is the point -- the fixture is opt-in, and only a development tool
+    # like this one (or a hand-typed URL) can opt in. See app.js's
+    # fixtureRequested().
+    url = ("file://" + os.path.join(root, "catchfree", "gui", "web", "index.html")
+           + "?mock=1")
     os.makedirs(OUT, exist_ok=True)
 
     wanted = sys.argv[1:] or STATES

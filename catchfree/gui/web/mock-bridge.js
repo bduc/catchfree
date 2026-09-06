@@ -6,16 +6,27 @@
  * answers with is copied from bridge.py and backend.py; where the two ever
  * disagree, bridge.py is right and this file is the bug.
  *
- * It never loads under pywebview: window.catchfree is already there (or
- * window.pywebview is, and the api object is on its way), and installing a
- * fake over a live bridge would silently disconnect the GUI from the daemon
- * that actually opens tunnels. Both guards below matter -- pywebview publishes
- * its api object asynchronously, so "window.catchfree is undefined" is NOT
- * proof that we are in a plain browser.
+ * IT IS OPT-IN, and that is structural rather than a check. index.html does
+ * not reference this file; the only thing that fetches it is app.js's
+ * loadFixture(), and only for a URL carrying ?mock=1 -- which a pywebview
+ * window never has. So under the app this file is not merely inert, it is
+ * never downloaded or evaluated at all.
+ *
+ * The guard below is the SECOND layer, not the first, and the ?mock=1 test in
+ * it is the part that carries the weight. The other two clauses --
+ * window.catchfree, window.pywebview -- cannot be trusted on their own:
+ * pywebview publishes its api object ASYNCHRONOUSLY, so "neither is defined
+ * yet" is not proof that we are in a plain browser. Relying on exactly that
+ * is what once let this fixture install its 280 invented sites over a live
+ * bridge, in a window whose buttons open VPN tunnels to real machinery.
+ * ?mock=1 has no such timing: it is either in the URL when the page loads or
+ * it never will be.
  */
 (function () {
   "use strict";
 
+  var search = (window.location && window.location.search) || "";
+  if (!/(^|[?&])mock=1(&|$)/.test(search)) { return; }
   if (window.catchfree || window.pywebview) { return; }
 
   // -- the contract, copied from Python ---------------------------------

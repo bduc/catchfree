@@ -384,9 +384,15 @@ body[data-surface="main"] #main {
 
 /* -- topbar ------------------------------------------------------------ */
 
+/* Four columns, each item placed by hand rather than by source order: the
+ * "fake data" marker between the wordmark and the account is hidden most of
+ * the time, and auto-placement would then shuffle everything after it one
+ * column to the left -- landing the settings button in the flexible column
+ * and the account name up against the wordmark. Placed explicitly, an absent
+ * marker just leaves an empty zero-width track. */
 .topbar {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto auto 1fr auto;
   align-items: center;
   gap: var(--gap);
   padding: var(--gap) var(--gap-l);
@@ -398,15 +404,35 @@ body[data-surface="main"] #main {
   transition: border-color var(--speed-slow);
 }
 
-.topbar .brand { font-size: var(--fs-body); }
+.topbar .brand { grid-column: 1; font-size: var(--fs-body); }
+
+/* "This is not your fleet." Amber, because it is a warning about what is on
+ * screen rather than a failure; always in the same place; no close control,
+ * because the only honest way to make it go away is to stop looking at
+ * invented data. See app.js's renderDataMark(). */
+.data-mark {
+  grid-column: 2;
+  justify-self: start;
+  font-size: var(--fs-micro);
+  letter-spacing: var(--track-wide);
+  text-transform: uppercase;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: var(--hair) solid var(--warn);
+  border-radius: var(--radius-s);
+  padding: 2px var(--gap-s);
+  white-space: nowrap;
+}
 
 .who {
+  grid-column: 3;
   justify-self: end;
   font-size: var(--fs-small);
   color: var(--text-dim);
 }
 
 #open-settings {
+  grid-column: 4;
   background: transparent;
   border-color: transparent;
   color: var(--text-dim);

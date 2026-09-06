@@ -25,12 +25,15 @@ function readWeb(name) {
 
 /* Everything the DOM shim does not own: the handful of browser globals app.js
  * and mock-bridge.js reach for, plus the clock. */
-function makeWindow(doc, clock) {
+function makeWindow(doc, clock, search) {
+  search = search || "";
   var win = {
     document: doc,
     devicePixelRatio: 1,
     navigator: { clipboard: { writeText: function (text) { win.__clipboard = text; return Promise.resolve(); } } },
-    location: { href: "file:///index.html", protocol: "file:" },
+    // search is load-bearing, not decoration: ?mock=1 is the ONLY thing that
+    // loads the browser fixture, in app.js and in mock-bridge.js both.
+    location: { href: "file:///index.html" + search, protocol: "file:", search: search },
     console: { log: function () {}, warn: function () {}, error: function () {} },
     getComputedStyle: function () {
       // No stylesheet is loaded here, so every custom property reads empty and
@@ -196,16 +199,43 @@ function flush() {
 }
 
 /* Builds the page, runs the scripts, and starts the app the way a browser
- * would (DOMContentLoaded). Returns everything a test needs to poke at it. */
+ * would (DOMContentLoaded). Returns everything a test needs to poke at it.
+ *
+ *   options.search  -- the URL's query string, e.g. "?mock=1". Empty by
+ *                      default, which is what a pywebview window has.
+ *   options.bridge  -- installed as window.catchfree before any script runs,
+ *                      standing in for a host that had one ready.
+ *   options.scripts -- which of catchfree/gui/web's scripts to run. By
+ *                      default: whichever ones index.html itself references,
+ *                      read out of the parsed markup rather than hard-coded
+ *                      here. That is deliberate. index.html used to load
+ *                      mock-bridge.js ahead of app.js, and a harness with
+ *                      ["app.js"] written into it could not have seen that --
+ *                      it would have been testing a page nobody ships.
+ */
+function scriptsIn(doc) {
+  return doc.querySelectorAll("script").map(function (element) {
+    return element.getAttribute("src");
+  }).filter(Boolean);
+}
+
 function load(options) {
   options = options || {};
   var doc = dom.makeDocument(readWeb("index.html"));
   var clock = new dom.Clock();
-  var win = makeWindow(doc, clock);
+  var win = makeWindow(doc, clock, options.search);
   vm.createContext(win);
 
+  /* What the browser does with a <script src> app.js appends to the head:
+   * fetch it from the same directory and run it in this page's context.
+   * Only the web directory's own files are reachable, and only by base name. */
+  doc.loadScript = function (element) {
+    var src = path.basename(String(element.getAttribute("src")));
+    vm.runInContext(readWeb(src), win, { filename: src });
+  };
+
   if (options.bridge) { win.catchfree = options.bridge; }
-  var scripts = options.scripts || ["app.js"];
+  var scripts = options.scripts || scriptsIn(doc);
   scripts.forEach(function (name) {
     vm.runInContext(readWeb(name), win, { filename: name });
   });
@@ -221,6 +251,16 @@ function load(options) {
     one: function (selector) { return doc.querySelector(selector); },
     emit: function (evt) { win.catchfreeEvent(evt); },
     flush: flush,
+    /* pywebview, arriving late -- which is the only way it ever arrives. The
+     * api object is published on window.pywebview and announced with
+     * "pywebviewready" some time AFTER the page's own scripts have run and
+     * DOMContentLoaded has fired. Everything about the bridge handover that
+     * is worth testing is downstream of that ordering. */
+    pywebviewReady: function (api) {
+      win.pywebview = { api: api };
+      win.dispatchEvent(new dom.DomEvent("pywebviewready", { bubbles: false }));
+      return flush();
+    },
     /* The card as three plain strings, which is all any assertion here needs:
      * what kind of card it is, its headline, and the step counter. */
     card: function () {

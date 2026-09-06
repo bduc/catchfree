@@ -46,8 +46,13 @@
   </section>
 
   <main id="main" class="surface">
+    <!-- #data-mark is filled and shown by renderDataMark() whenever the
+         snapshot's backendKind is not one of the real ones. It is never
+         dismissible and has no close control on purpose: a window showing
+         invented devices must say so for as long as it is showing them. -->
     <header class="topbar">
       <span class="brand wordmark">catchfree</span>
+      <span id="data-mark" class="data-mark" role="status" hidden></span>
       <span class="who mono"><span id="who-account"></span> / <span id="who-user"></span></span>
       <button id="open-settings" aria-label="Settings">&#9881;</button>
     </header>
@@ -131,7 +136,14 @@
     </form>
   </dialog>
 
-  <script src="mock-bridge.js"></script>
+  <!-- app.js and nothing else. mock-bridge.js is a TEST FIXTURE and is
+       deliberately NOT loaded here: it used to be, and because pywebview
+       publishes window.pywebview asynchronously the fixture's "is a real
+       bridge already there?" guard could be asked before the answer existed,
+       win the race, and install 280 invented sites over the live bridge --
+       in a window whose buttons open VPN tunnels to real machinery. It is
+       now fetched by app.js, and only for a URL carrying ?mock=1, which a
+       webview's own file:// URL never has. See app.js's fixtureRequested(). -->
   <script src="app.js"></script>
 </body>
 </html>

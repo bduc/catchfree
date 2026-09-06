@@ -1,10 +1,11 @@
 /* catchfree -- the render skeleton.
  *
  * This file holds no protocol knowledge whatsoever. It calls window.catchfree
- * (Bridge, over pywebview's js_api -- or mock-bridge.js in a plain browser),
- * receives plain JSON, and puts it in the DOM. It never fetches, never parses
- * a fault code, never decides what a step means. If something here starts to
- * look like a rule about Talk2M, it belongs in Python.
+ * (Bridge, over pywebview's js_api -- or, for a browser URL that explicitly
+ * asks for it with ?mock=1, the fixture in mock-bridge.js), receives plain
+ * JSON, and puts it in the DOM. It never fetches, never parses a fault code,
+ * never decides what a step means. If something here starts to look like a
+ * rule about Talk2M, it belongs in Python.
  *
  * Everything is one function over one snapshot: render() reads ui.snapshot and
  * rewrites the surfaces from it, so there is exactly one path from state to
@@ -134,28 +135,90 @@ function fillFault(box, error, fallback) {
 
 // -- the bridge ---------------------------------------------------------
 
-/* window.catchfree is injected by the host: mock-bridge.js in a browser, the
- * Bridge object over pywebview's js_api in the app. pywebview publishes its
- * api object asynchronously and announces it with "pywebviewready", so a page
- * that renders at DOMContentLoaded can be earlier than the bridge it needs. */
+/* window.catchfree is injected by the host: the Bridge object over pywebview's
+ * js_api in the app, or -- in a plain browser, and only when the URL asks for
+ * it -- mock-bridge.js. pywebview publishes its api object asynchronously and
+ * announces it with "pywebviewready", so a page that renders at
+ * DOMContentLoaded can be earlier than the bridge it needs.
+ *
+ * The real bridge OUTRANKS whatever is already installed, rather than only
+ * filling in for an absent one. Under pywebview window.catchfree is never
+ * anything else, so this changes nothing there; what it buys is that no
+ * fixture, however it got loaded, can outlive the daemon's arrival. That is
+ * the third layer of the same rule -- index.html does not load the fixture,
+ * the fixture refuses to install without ?mock=1, and if both of those were
+ * somehow defeated the bridge still wins here. */
 function adopt() {
-  if (!window.catchfree && window.pywebview && window.pywebview.api) {
+  if (window.pywebview && window.pywebview.api) {
     window.catchfree = window.pywebview.api;
   }
   return Boolean(window.catchfree);
 }
 
-function bridgeReady() {
-  // Checked before the listener goes on, not only inside it: pywebviewready
-  // can have fired already, and a listener added afterwards never hears it --
-  // which would leave an empty window waiting for an event that is past.
-  if (adopt()) { return Promise.resolve(); }
-  return new Promise(function (resolve) {
-    window.addEventListener("pywebviewready", function () {
-      adopt();
-      resolve();
-    }, { once: true });
+/* Whether this page was asked, explicitly, to run on the browser fixture.
+ *
+ * ?mock=1 in the URL, and nothing else. A pywebview window cannot carry it:
+ * gui/app.py hands webview a file:// path to index.html with no query string,
+ * and there is no navigation on this page that could add one -- so under the
+ * app this returns false at every moment of the page's life, and
+ * mock-bridge.js is never even fetched.
+ *
+ * Deliberately NOT a "is the real bridge here yet?" test. That question has
+ * no stable answer at load time -- pywebview publishes window.pywebview
+ * asynchronously -- so every version of it can be asked before the answer
+ * exists and lose. The fixture used to ask exactly that, from an
+ * unconditional <script> tag in index.html, and won: it installed its 280
+ * invented Belgian sites over the live bridge and the window showed them as a
+ * real fleet. A race needs two runners; the point of this shape is that the
+ * fixture never starts. */
+function fixtureRequested() {
+  var search = (window.location && window.location.search) || "";
+  return /(^|[?&])mock=1(&|$)/.test(search);
+}
+
+/* Fetches the fixture the way a <script src> in the markup would have, and
+ * resolves once it has run. Only ever called behind fixtureRequested(). */
+function loadFixture() {
+  return new Promise(function (resolve, reject) {
+    var script = document.createElement("script");
+    script.src = "mock-bridge.js";
+    script.addEventListener("load", function () { resolve(); });
+    script.addEventListener("error", function () {
+      reject(new Error("mock-bridge.js could not be loaded"));
+    });
+    document.head.appendChild(script);
   });
+}
+
+var bridgeWaiting = [];    // start()'s resolver, while there is no bridge yet
+
+function onPywebviewReady() {
+  adopt();
+  var waiting = bridgeWaiting.splice(0, bridgeWaiting.length);
+  waiting.forEach(function (resolve) { resolve(); });
+  /* Nobody was waiting, so the window was already running -- on a fixture,
+   * since that is the only other thing that can set window.catchfree. adopt()
+   * has just replaced it; re-read everything from the bridge that actually
+   * opens tunnels, so no invented row survives the handover. */
+  if (!waiting.length && ui.snapshot) { refresh().catch(function () {}); }
+}
+
+function bridgeReady() {
+  /* The listener goes on FIRST and stays on even when a bridge is already in
+   * hand. Two separate reasons, both learned the hard way:
+   *   - adopt() below has to run after it is registered, not before, because
+   *     pywebviewready may already have fired and a listener added afterwards
+   *     never hears it -- that would leave an empty window waiting on an
+   *     event that is in the past;
+   *   - and registering it unconditionally is what makes "the real bridge
+   *     always wins" true at every moment rather than only at this one. If a
+   *     fixture is installed (a browser URL that asked for one), the daemon
+   *     turning up later still takes the name.
+   * It is a once-listener: in a plain browser it never fires and costs
+   * nothing, and under pywebview it runs exactly once. */
+  window.addEventListener("pywebviewready", onPywebviewReady, { once: true });
+  if (adopt()) { return Promise.resolve(); }
+  return new Promise(function (resolve) { bridgeWaiting.push(resolve); });
 }
 
 /* The ordered connect steps, from the bridge and only from the bridge: a
@@ -257,9 +320,44 @@ function render() {
   document.body.dataset.surface = !s.serviceOk ? "blocked" : (s.account ? "main" : "login");
   el("who-account").textContent = value(s.account);
   el("who-user").textContent = value(s.user);
+  renderDataMark(s);
   renderCard(s);
   renderFleet(s);
   renderLogs();
+}
+
+// -- is any of this real? ------------------------------------------------
+
+/* The backend classes whose rows and counters came from Talk2M. Nothing else
+ * on this list, and nothing off it is treated as real.
+ *
+ * Taken from bridge.snapshot()'s own "backendKind", which is
+ * type(backend).__name__ in bridge.py -- never inferred from anything on this
+ * page. ServiceBackend counts as real because the daemon behind it only ever
+ * builds a DirectBackend: catchfreed has no --backend flag (see daemon.py's
+ * main()), so a service session is always a Talk2M session.
+ *
+ * An UNRECOGNISED kind is marked as fake, on purpose. A warning over real
+ * data is a nuisance; no warning over invented data is the failure this
+ * marker exists to make impossible -- so a bridge that grows a new backend
+ * class has to come here and say which of the two it is, and the default
+ * while it has not is the safe one. */
+var REAL_BACKEND_KINDS = ["DirectBackend", "ServiceBackend"];
+// Escaped middle dot, like DASH/MIDDOT above: these files load from file://.
+var FAKE_DATA_LABEL = "Fake data \u00b7 not a real Talk2M session";
+
+function isRealData(s) {
+  return REAL_BACKEND_KINDS.indexOf((s && s.backendKind) || "") !== -1;
+}
+
+/* The topbar marker. Persistent and uncloseable by design: the devices below
+ * it are inventions, every Connect button on them is inert, and the only way
+ * to make this go away is to run against a real backend. */
+function renderDataMark(s) {
+  var mark = el("data-mark");
+  var fake = !isRealData(s);
+  mark.textContent = fake ? FAKE_DATA_LABEL : "";
+  mark.hidden = !fake;
 }
 
 // -- the connection card -------------------------------------------------
@@ -1817,7 +1915,13 @@ function wire() {
 
 function start() {
   wire();
-  return bridgeReady().then(function () {
+  // The fixture, if and only if the URL asked for one, BEFORE bridgeReady():
+  // in a plain browser it is the only thing that will ever set
+  // window.catchfree, so waiting for the bridge first would wait forever.
+  var fixture = fixtureRequested() ? loadFixture() : Promise.resolve();
+  return fixture.then(function () {
+    return bridgeReady();
+  }).then(function () {
     return Promise.resolve(window.catchfree.logs(200));
   }).then(function (got) {
     if (got && got.ok) { ui.logs = got.rows || []; }

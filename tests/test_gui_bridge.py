@@ -11,6 +11,7 @@ import io
 import json
 import os
 import queue
+import re
 import stat
 import tempfile
 import threading
@@ -20,10 +21,12 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from catchfree import stats
-from catchfree.backend import FakeBackend
+from catchfree.backend import DirectBackend, FakeBackend
 from catchfree.errors import Fault, Talk2MError
 from catchfree.gui import bridge as bridge_module
+from catchfree.gui.app import WEB
 from catchfree.gui.bridge import Bridge
+from catchfree.service import ServiceBackend
 from catchfree.session import STEPS, Event, State
 
 DEVICE = "MACHINE-042"  # the one canned device this task is scoped to
@@ -843,6 +846,40 @@ class SettingsTest(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True):
                 path = bridge_module._default_settings_path()
             self.assertEqual(path, os.path.join(home, ".config", "catchfree", "config.json"))
+
+
+class BackendKindTest(unittest.TestCase):
+    """`backendKind`: the one thing the window decides "is any of this real?" from.
+
+    The front end shows a permanent "fake data" marker in its topbar unless
+    the snapshot names a backend it recognises as real, so this key is a
+    safety property, not a debugging aid any more. It is also the ONLY way
+    the window can tell -- invented devices otherwise look exactly like real
+    ones, right down to having a Connect button.
+    """
+
+    def test_snapshot_names_the_backend_class(self):
+        self.assertEqual(Bridge(FakeBackend()).snapshot()["backendKind"], "FakeBackend")
+
+    def test_the_front_end_recognises_exactly_the_real_backends(self):
+        """app.js's REAL_BACKEND_KINDS has to keep naming the real classes.
+
+        A cross-language check, because the two halves cannot import each
+        other: bridge.py sends `type(backend).__name__` and app.js compares
+        it against a literal list. Rename either backend class, or add a
+        third, and this fails -- which is the only way that drift gets
+        noticed before a window silently stops warning (or starts warning
+        about a real fleet).
+        """
+        with io.open(os.path.join(WEB, "app.js"), encoding="utf-8") as handle:
+            source = handle.read()
+        match = re.search(r"var REAL_BACKEND_KINDS = \[([^\]]*)\];", source)
+        self.assertIsNotNone(match, "app.js no longer names the real backends")
+        kinds = re.findall(r'"([^"]+)"', match.group(1))
+        self.assertEqual(sorted(kinds),
+                         sorted([DirectBackend.__name__, ServiceBackend.__name__]))
+        # And the fake one is not on it, which is the whole point.
+        self.assertNotIn(FakeBackend.__name__, kinds)
 
 
 if __name__ == "__main__":

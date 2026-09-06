@@ -259,7 +259,8 @@ function makeClassList(element) {
 /* Attributes that a page reads and writes as PROPERTIES, mapped onto the
  * attribute of the same name so the parsed markup and the code agree: string
  * ones on the left, boolean ones (present/absent) on the right. */
-var STRING_PROPS = ["id", "title", "value", "type", "name", "placeholder", "href", "returnValue"];
+var STRING_PROPS = ["id", "title", "value", "type", "name", "placeholder", "href", "src",
+                    "returnValue"];
 var BOOL_PROPS = ["hidden", "disabled", "open", "checked", "required"];
 
 function Element(tag) {
@@ -313,6 +314,28 @@ Element.prototype.appendChild = function (child) {
   if (child.parentNode) { child.parentNode.removeChild(child); }
   child.parentNode = this;
   this.childNodes.push(child);
+  /* A <script src> appended to the document is FETCHED AND RUN by the
+   * browser, and then fires "load" on the element. app.js loads its browser
+   * fixture that way (see fixtureRequested()/loadFixture()), so the shim has
+   * to do the same or that path is untestable. Asynchronously, via
+   * setImmediate, because being async is the property the real thing has --
+   * a shim that ran the script synchronously would hide an ordering bug
+   * rather than catch one. Only when the document has a loadScript: a
+   * document that was given none simply does not run scripts, which is what
+   * every other test here wants. */
+  if (child.nodeType === 1 && child.localName === "script" && child.getAttribute("src")
+      && child.ownerDocument && typeof child.ownerDocument.loadScript === "function") {
+    setImmediate(function () {
+      var failed = false;
+      try {
+        child.ownerDocument.loadScript(child);
+      } catch (err) {
+        failed = true;
+      }
+      child.dispatchEvent(new DomEvent(failed ? "error" : "load",
+                                       { bubbles: false, target: child }));
+    });
+  }
   return child;
 };
 

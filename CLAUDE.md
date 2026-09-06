@@ -52,6 +52,14 @@ Verified the hard way; do not re-derive:
    serve a stale copy of `catchfree/gui/web/` instead of what's on disk now — you review old files and
    draw the wrong conclusion. Force a fresh `--user-data-dir` (or a brand-new profile) for every
    review pass; this cost real time during phase 3.
+8. **The browser fixture is opt-in, and must stay that way.** `catchfree/gui/web/mock-bridge.js`
+   loads only for a URL carrying `?mock=1` — `index.html` does not reference it, `app.js` fetches it
+   and only then, and the fixture re-checks the query string itself. Do not "simplify" that back
+   into a `<script>` tag with a guard: pywebview publishes `window.pywebview` **asynchronously**, so
+   any "is the real bridge here yet?" test can be asked before the answer exists. That is exactly
+   what shipped once — the fixture won the race, claimed `window.catchfree`, and the window showed
+   280 invented Belgian sites as the user's fleet, with a Connect button on every one.
+   `tests/js/bridge.test.js` fails in five places if this is undone.
 
 ## Layout
 
@@ -121,10 +129,20 @@ planning, fault translation, the connect state machine, dump redaction. It never
 calls are still the only proof the protocol matches, so run `list` after touching transport or login.
 
 `tests/js/` is the web layer's own suite: `tests/js/dom.js` is a hand-cut DOM (no npm, no jsdom, no
-`package.json`) and `harness.js` runs the real `index.html` + `app.js` in a `node:vm` context, with a
-fake clock and a bridge whose `snapshot()` can be held open — which is how the daemon really behaves
-during a connect. `tests/test_js_frontend.py` runs it from the Python suite too, and skips cleanly
-when `node` is absent.
+`package.json`) and `harness.js` runs the real `index.html` plus whatever scripts that file itself
+references, in a `node:vm` context, with a fake clock and a bridge whose `snapshot()` can be held
+open — which is how the daemon really behaves during a connect. `tests/js/bridge.test.js` covers the
+bridge handover specifically: that the fixture cannot load without `?mock=1`, that a bridge
+pywebview publishes late is still adopted, and that fake data always carries its topbar marker (see
+trap 8). `tests/test_js_frontend.py` runs the lot from the Python suite too, and skips cleanly when
+`node` is absent.
+
+Reviewing the GUI in a browser needs the opt-in, or the page correctly comes up with no bridge and
+waits:
+
+```bash
+chromium --user-data-dir=$(mktemp -d) 'file:///…/catchfree/gui/web/index.html?mock=1'
+```
 
 `CATCHFREE_BACKEND=fake` runs any command against canned data, with no account and no network.
 
