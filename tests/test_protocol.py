@@ -158,6 +158,41 @@ class FindDeviceTests(unittest.TestCase):
         self.assertIn("Acme", str(caught.exception))
 
 
+class DeviceConnectionInfosTests(unittest.TestCase):
+    """Talk2M.device_connection_infos: the batched getter fleet()'s refresh
+    (backend.py's DirectBackend._refresh_connections) is built on.
+    """
+
+    def test_served_by_the_connections_module_with_the_token_and_a_plain_id_list(self):
+        # Same routing trap as certificate() above (CLAUDE.md trap 4): the
+        # Connections/index.php URL module, "Connection" remote class.
+        api, calls, urls = make_api({"Connection.getDeviceConnectionInfos": []})
+        api.token = "tok"
+        api.device_connection_infos([1, 2, 3])
+        self.assertEqual(urls, ["https://example.test/clientServices/Connections/index.php"])
+        self.assertEqual(calls[0], ("Connection.getDeviceConnectionInfos", ("tok", [1, 2, 3])))
+
+    def test_accepts_any_iterable_of_ids_not_just_a_list(self):
+        api, calls, _urls = make_api({"Connection.getDeviceConnectionInfos": []})
+        api.token = "tok"
+        api.device_connection_infos((4, 5))
+        self.assertEqual(calls[0][1][1], [4, 5])
+
+    def test_the_raw_answer_passes_through_unchanged(self):
+        answer = [{"deviceId": 1, "vpnIp": "10.0.0.5", "connectionStatus": 3}]
+        api, _calls, _urls = make_api({"Connection.getDeviceConnectionInfos": answer})
+        api.token = "tok"
+        self.assertEqual(api.device_connection_infos([1]), answer)
+
+    def test_a_fault_becomes_a_translated_catchfree_error(self):
+        import xmlrpc.client as xmlrpc_client
+        fault = xmlrpc_client.Fault(1002, "Access denied.")
+        api, _calls, _urls = make_api({"Connection.getDeviceConnectionInfos": fault})
+        api.token = "tok"
+        with self.assertRaises(Talk2MError):
+            api.device_connection_infos([1])
+
+
 class LogoutTests(unittest.TestCase):
     def test_clears_the_token_even_if_stop_faults(self):
         fault = xmlrpc.client.Fault(1051, "SessionExpired")

@@ -134,6 +134,39 @@ class FleetRowShapeTests(SocketTestCase):
         self.assertIsNone(rows["OVEN-12"]["firmwareStatus"]["securityUpgradeAvailable"])
 
 
+class LiveConnectionStateOverSocketTests(SocketTestCase):
+    """The user's actual bug, exercised end to end: connect to a device, then
+    ask the daemon for the fleet again over the SAME socket connection -- no
+    second login, no new process -- and see it show up as held by us. Backed
+    by FakeBackend (see backend.py's fleet(), updated by this task so it can
+    demonstrate the fix at all), through the real daemon socket and rpc.scrub,
+    not just backend.fleet() called in-process.
+    """
+
+    def test_a_connection_made_over_the_socket_shows_up_on_the_next_fleet_call(self):
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        before = {row["name"]: row for row in self.send(fh, 2, "fleet")["result"]}
+        self.assertEqual(before["MACHINE-042"]["connectedUsers"], [])
+        self.assertTrue(self.send(fh, 3, "connect", {"device": "MACHINE-042"})["ok"])
+        after = {row["name"]: row for row in self.send(fh, 4, "fleet")["result"]}
+        self.assertTrue(after["MACHINE-042"]["connectedUsers"],
+                        "the daemon's own fleet answer still shows the login-time "
+                        "snapshot after a connection made over this same socket")
+        self.assertTrue(after["MACHINE-042"]["connectedUsers"][0]["isMe"])
+
+    def test_a_second_client_sharing_the_session_also_sees_it(self):
+        # Mirrors ProtocolTests.test_two_clients_share_one_session: the daemon
+        # holds one session behind both sockets, so a connection one client
+        # makes must be visible to fleet() calls from the other -- exactly the
+        # "the GUI re-reads the fleet often" case this task's report discusses.
+        first, second = self.client(), self.client()
+        self.send(first, 1, "login", CREDS)
+        self.assertTrue(self.send(first, 2, "connect", {"device": "MACHINE-042"})["ok"])
+        rows = {row["name"]: row for row in self.send(second, 1, "fleet")["result"]}
+        self.assertTrue(rows["MACHINE-042"]["connectedUsers"])
+
+
 class SubscribeTests(SocketTestCase):
     def test_events_stream_while_requests_still_work(self):
         from catchfree.session import STEPS

@@ -4,7 +4,7 @@ import unittest
 from unittest import mock
 
 from catchfree import stats
-from catchfree.backend import DirectBackend, LoginResult, fleet_rows
+from catchfree.backend import CONNECTION_INFO_TTL, DirectBackend, LoginResult, fleet_rows
 from catchfree.errors import Fault, Talk2MError
 
 STARTUP = {
@@ -25,7 +25,17 @@ STARTUP = {
 
 
 class FakeApi:
-    def __init__(self, response=None):
+    """Also stands in for Talk2M.device_connection_infos, the call
+    DirectBackend._refresh_connections makes (see protocol.py's real method of
+    the same name): `connections_response` is what it returns on the next call
+    (defaulting to STARTUP's own DeviceConnectionInfos, unchanged, so a test
+    that never touches this sees no difference from before this call existed),
+    `fail_connections` makes it raise, and `connections_calls` / `connections_args`
+    record every call exactly, the same convention FirmwareFakeApi/UserFakeApi
+    below use for their own doubles.
+    """
+
+    def __init__(self, response=None, connections_response=None, fail_connections=False):
         # Deep-copied: STARTUP is a shared module-level fixture, and
         # test_sorted_by_name_case_insensitively mutates deviceInfos in place.
         # Without an independent copy per instance, that mutation would leak
@@ -36,6 +46,11 @@ class FakeApi:
         self.user_id = None
         self.logged_out = False
         self.login_args = None
+        self.connections_response = (copy.deepcopy(connections_response)
+                                     if connections_response is not None else None)
+        self.fail_connections = fail_connections
+        self.connections_calls = 0
+        self.connections_args = None
 
     def login(self, user, password, account, sms_code=None, send_sms=False):
         self.login_args = {"user": user, "password": password, "account": account,
@@ -49,6 +64,16 @@ class FakeApi:
 
     def logout(self):
         self.logged_out = True
+
+    def device_connection_infos(self, device_ids):
+        self.connections_calls += 1
+        self.connections_args = list(device_ids)
+        if self.fail_connections:
+            raise Talk2MError("Access denied.", fault=Fault(1002, "AccessDenied",
+                                                            "Access denied.", "", ""))
+        if self.connections_response is not None:
+            return copy.deepcopy(self.connections_response)
+        return copy.deepcopy(self.startup.get("DeviceConnectionInfos") or [])
 
 
 class FirmwareFakeApi(FakeApi):
@@ -132,8 +157,8 @@ def _event(step, status, message):
     return Event(step, status, message)
 
 
-def make_backend(response=None):
-    api = FakeApi(response)
+def make_backend(response=None, clock=None, **api_kwargs):
+    api = FakeApi(response, **api_kwargs)
     sessions = []
 
     def session_factory(the_api, on_event):
@@ -141,7 +166,10 @@ def make_backend(response=None):
         sessions.append(session)
         return session
 
-    backend = DirectBackend(api_factory=lambda server: api, session_factory=session_factory)
+    kwargs = {"api_factory": lambda server: api, "session_factory": session_factory}
+    if clock is not None:
+        kwargs["clock"] = clock
+    backend = DirectBackend(**kwargs)
     return backend, api, sessions
 
 
@@ -309,6 +337,179 @@ class FleetRowsTests(unittest.TestCase):
         self.assertIn("connectedUsers", row)
         self.assertIsNone(row["lastSeen"])
         self.assertEqual(row["connectedUsers"], [])
+
+
+class ConnectionRefreshTests(unittest.TestCase):
+    """DirectBackend._refresh_connections: the fix for 'the fleet's live state
+    is frozen at login'. STARTUP's own DeviceConnectionInfos (see the module
+    fixture above) has device 1 online with no holders and device 2 offline;
+    `connections_response`/`fail_connections` on FakeApi (see above) control
+    what a live Connection.getDeviceConnectionInfos refresh answers with.
+    """
+
+    UPDATED = [
+        {"deviceId": 1, "vpnIp": "10.9.9.9", "connectionStatus": 5,
+         "connectedUserIds": [77], "lastStatusDate": "2026-09-06T10:00:00"},
+        {"deviceId": 2, "vpnIp": None, "connectionStatus": 2},
+    ]
+
+    def test_fleet_reflects_a_connection_made_after_login_without_relogin(self):
+        # The user's actual bug: connect to a device, then ask for the fleet
+        # again in the SAME session -- no second login anywhere in this test.
+        backend, _api, _sessions = make_backend(
+            connections_response=self.UPDATED, clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        before = {row["id"]: row for row in backend.fleet()}
+        self.assertEqual(before[1]["connectedUsers"], [],
+                         "nothing should show us holding it before connect() ran")
+        backend.connect(1)
+        after = {row["id"]: row for row in backend.fleet()}
+        holder_ids = {h["id"] for h in after[1]["connectedUsers"]}
+        self.assertIn(77, holder_ids, "fleet() still shows the login-time snapshot "
+                                      "after a connection made in this same session")
+
+    def test_status_vpnip_connectedusers_lastseen_all_come_from_the_refresh(self):
+        backend, _api, _sessions = make_backend(
+            connections_response=self.UPDATED, clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)  # invalidates the cache so the next fleet() refreshes
+        row = [r for r in backend.fleet() if r["id"] == 1][0]
+        self.assertEqual(row["vpnIp"], "10.9.9.9")
+        self.assertEqual(row["status"], "approval")  # connectionStatus 5, not STARTUP's 3
+        self.assertEqual(row["lastSeen"], "2026-09-06T10:00:00")
+        self.assertTrue(any(h["id"] == 77 for h in row["connectedUsers"]))
+
+    def test_static_fields_are_never_refetched_and_stay_from_the_login_snapshot(self):
+        backend, api, _sessions = make_backend(
+            connections_response=self.UPDATED, clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        device_infos_before = api.startup["deviceInfos"]
+        backend.connect(1)
+        row = [r for r in backend.fleet() if r["id"] == 1][0]
+        # The refresh replaced DeviceConnectionInfos but the static half --
+        # name/sn/lanIp/subnetMask, sourced from deviceInfos -- must be the
+        # exact same object the login snapshot built, never re-fetched.
+        self.assertIs(api.startup["deviceInfos"], device_infos_before)
+        self.assertEqual(row["name"], "MACHINE-042")
+        self.assertEqual(row["sn"], "1904-0031")
+        self.assertEqual(row["lanIp"], "192.168.77.1")
+        self.assertEqual(row["subnetMask"], "255.255.255.0")
+
+    def test_a_faulting_refresh_still_returns_a_usable_fleet(self):
+        # What a caller CAN conclude: the fleet exists and every row has every
+        # key. What it CANNOT conclude: that "status"/"vpnIp"/"connectedUsers"/
+        # "lastSeen" are current -- they may be exactly as stale as the last
+        # successful refresh (here, the login snapshot itself, since the very
+        # first refresh attempt is the one that fails).
+        backend, _api, _sessions = make_backend(fail_connections=True, clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)  # forces a refresh attempt on the next fleet()
+        rows = backend.fleet()
+        self.assertEqual(len(rows), 2,
+                         "a connection-info fault must not drop a device from the fleet")
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(by_id[1]["vpnIp"], "10.0.0.5", "falls back to the last good snapshot")
+        self.assertEqual(by_id[1]["status"], "online")
+
+    def test_a_fresh_login_does_not_immediately_refetch_connections(self):
+        # StartupInfo already carries a fresh DeviceConnectionInfos snapshot --
+        # login() stamps the cache as of that answer, so the very next fleet()
+        # call (login()'s own, and any immediately following it) must not spend
+        # a redundant round trip asking Talk2M for what it was just told.
+        backend, api, _sessions = make_backend(clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 0)
+
+    def test_a_burst_of_fleet_calls_costs_one_refresh_not_one_per_call(self):
+        # The caching decision, made observable: a render (or a poll tick) that
+        # calls fleet() several times in a row must not turn into one Talk2M
+        # round trip per call.
+        backend, api, _sessions = make_backend(clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)  # invalidates the cache exactly once
+        backend.fleet()
+        backend.fleet()
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1)
+
+    def test_a_second_call_within_the_ttl_does_not_refetch(self):
+        now = [1000.0]
+        backend, api, _sessions = make_backend(clock=lambda: now[0])
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1)
+        now[0] += CONNECTION_INFO_TTL - 0.5
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1, "refetched before the TTL elapsed")
+
+    def test_a_call_past_the_ttl_refetches(self):
+        now = [1000.0]
+        backend, api, _sessions = make_backend(clock=lambda: now[0])
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1)
+        now[0] += CONNECTION_INFO_TTL + 0.5
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 2, "did not refetch once the TTL elapsed")
+
+    def test_a_faulting_refresh_still_backs_off_by_the_ttl(self):
+        # A role-gated or flaky refresh must not be retried on every single
+        # fleet() call while it keeps failing -- same "do not hammer it" rule
+        # _fetch_firmware/_fetch_users/_fetch_log_categories already follow.
+        now = [1000.0]
+        backend, api, _sessions = make_backend(fail_connections=True, clock=lambda: now[0])
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.fleet()
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1)
+        now[0] += CONNECTION_INFO_TTL + 0.5
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 2)
+
+    def test_disconnect_also_forces_the_next_fleet_call_to_refresh(self):
+        backend, api, _sessions = make_backend(clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1)
+        backend.disconnect()
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 2,
+                         "a disconnect must not wait out the ttl to be reflected either")
+
+    def test_the_id_list_asked_for_is_every_device_in_the_fleet(self):
+        backend, api, _sessions = make_backend(clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.fleet()
+        self.assertEqual(sorted(api.connections_args), [1, 2])
+
+    def test_the_cache_is_dropped_on_logout(self):
+        backend, api, _sessions = make_backend(clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        backend.connect(1)
+        backend.fleet()
+        self.assertEqual(api.connections_calls, 1)
+        backend.logout()
+        backend.login("Acme", "bob", "hunter2")
+        # A fresh login's own StartupInfo is fresh again, same as the very
+        # first login -- no immediate refetch needed (see
+        # test_a_fresh_login_does_not_immediately_refetch_connections).
+        self.assertEqual(api.connections_calls, 1)
+
+    def test_no_device_ids_skips_the_call_entirely(self):
+        backend, api, _sessions = make_backend(
+            response={"token": "tok", "loggedUserInfo": {"id": 77},
+                     "accountPublicInfo": {"name": "Acme"},
+                     "deviceInfos": [], "DeviceConnectionInfos": []},
+            clock=lambda: 1000.0)
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(backend.fleet(), [])
+        self.assertEqual(api.connections_calls, 0)
 
 
 class ReloginTests(unittest.TestCase):

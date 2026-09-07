@@ -188,6 +188,23 @@ class Talk2M:
     def user_connection(self):
         return self._call(self._conn().getUserConnectionInfo, self.token, self.user_id)
 
+    def device_connection_infos(self, device_ids):
+        """Connection.getDeviceConnectionInfos -- one batched round trip for the
+        live half of every device this session can see: connectionStatus, vpnIp,
+        connectedUserIds, lastStatusDate (Commons/types/DeviceConnectionInfo.java).
+
+        This is what `startup["DeviceConnectionInfos"]` holds right after login
+        (StartupInfo carries one snapshot of it -- see login()) and what goes
+        stale the instant anyone on the account opens or closes a tunnel,
+        because nothing re-fetches it afterwards. The batched form, not the
+        single-device getDeviceConnectionInfo: eCatcher's own Ewon.java
+        (getConnectionDatas) asks for the whole id list in one call, the same
+        shape dump.py's other fleet-wide calls already use (a plain list of ids,
+        not a ListType wrapper -- xmlrpc.client encodes a Python list as the
+        wire's <array> either way).
+        """
+        return self._call(self._conn().getDeviceConnectionInfos, self.token, list(device_ids))
+
     def connect_device(self, device_id):
         return self._call(self._conn().connectDevice, self.token, device_id)
 

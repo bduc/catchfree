@@ -29,6 +29,21 @@ LOG_LIMIT = 500
 # lately" in one screen without pulling a year of status noise across the socket.
 DEVICE_LOG_LINES = 50
 
+# How long DirectBackend.fleet() may reuse the last Connection.getDeviceConnectionInfos
+# answer before asking Talk2M again. This is the live half of a fleet row --
+# status/vpnIp/connectedUsers/lastSeen -- and it is exactly what used to go stale
+# forever at login (see this task: `startup["DeviceConnectionInfos"]` was set once,
+# during login, and fleet() just kept reading that same snapshot). Short enough that
+# a GUI window left open stops lying about who is connected within a handful of
+# seconds rather than however long the process lives; long enough that one render's
+# worth of fleet() calls (or one poll tick) costs at most one round trip, not one per
+# call. Deliberately NOT the session-long cache _ensure_firmware/_ensure_users use --
+# see their own docstrings for why those are cached for the whole session: firmware
+# and holder *names* barely change. Connection *state* is the opposite of that; it is
+# expected to change the moment anyone on the account opens or closes a tunnel, which
+# is the entire bug this cache exists to bound rather than to hide.
+CONNECTION_INFO_TTL = 5.0
+
 
 class LoginResult(NamedTuple):
     status: str                    # "ok" or "two_step_required"
@@ -549,7 +564,7 @@ class DirectBackend(Backend):
 
     owns_tunnel = True  # holds the openvpn child itself
 
-    def __init__(self, server=None, api_factory=None, session_factory=None):
+    def __init__(self, server=None, api_factory=None, session_factory=None, clock=time.monotonic):
         factory = api_factory or (lambda srv: Talk2M(srv) if srv else Talk2M())
         self._api = factory(server)
         self._session_factory = session_factory or ConnectSession
@@ -577,6 +592,20 @@ class DirectBackend(Backend):
         # because nobody has anything connected -- see _fetch_users) once it
         # has been.
         self._users = None
+        # UNLIKE _firmware/_log_categories/_users above: this is not "fetch once
+        # per session", it is "fetch again after CONNECTION_INFO_TTL seconds" --
+        # see that constant's own comment for why the live half of a fleet row
+        # cannot be cached for the session the way the static/rarely-changing
+        # caches above are. self._clock() at the last successful-or-attempted
+        # refresh; None before login/fleet has ever run one, which always forces
+        # the next _refresh_connections() to run regardless of the TTL.
+        self._connections_fetched_at = None
+        # Injectable so tests can advance "time" deterministically instead of
+        # sleeping real seconds to observe CONNECTION_INFO_TTL -- same reasoning
+        # as FakeBackend's own `clock` parameter. time.monotonic(), not
+        # time.time(): this only ever measures an elapsed interval, and must
+        # never be confused by a wall-clock step (NTP, DST, a VM pause).
+        self._clock = clock
         self._sampler = stats_module.Sampler()
         # The daemon shares one DirectBackend across every client thread, and
         # Sampler.sample() mutates its baseline (self._last) without any
@@ -608,10 +637,10 @@ class DirectBackend(Backend):
             if (account, user) == (self._account, self._user):
                 # Re-attach. Replacing the session would orphan the tunnel it holds:
                 # openvpn still running, routes still installed, and Talk2M never
-                # told to disconnect the device.
-                return LoginResult("ok", fleet_rows(self._api.startup, self._ensure_firmware(),
-                                                    self._api.user_id, self._ensure_users()),
-                                   None, self._api.user_id)
+                # told to disconnect the device. Goes through self.fleet() (not a
+                # direct fleet_rows() call) so a re-attach gets the same live
+                # connection refresh an ordinary fleet() call would.
+                return LoginResult("ok", self.fleet(), None, self._api.user_id)
             raise Talk2MError(
                 "a tunnel is already up as %s" % self._user,
                 fault=Fault(None, "SessionBusy", "a tunnel is already up as %s" % self._user,
@@ -622,23 +651,28 @@ class DirectBackend(Backend):
             # Logging in again would just overwrite self._api.token, leaking the old
             # one against the account's session quota instead of closing it first.
             self._api.logout()
-        # A fresh login invalidates any firmware/users this backend cached for
-        # whoever was logged in before -- reachable above (the "went idle on
-        # its own" branch just above logs a *different* account back in
+        # A fresh login invalidates any firmware/users/connections this backend
+        # cached for whoever was logged in before -- reachable above (the "went
+        # idle on its own" branch just above logs a *different* account back in
         # without ever going through logout(), which is the usual place this
         # gets cleared).
         self._firmware = None
         self._log_categories = None
         self._users = None
+        self._connections_fetched_at = None
         info = self._api.login(user, password, account, sms_code=sms_code, send_sms=send_sms)
         two_step = info.get("twoStepAuthenticationInfo")
         if two_step:
             return LoginResult("two_step_required", [], two_step)
         self._account, self._user = account, user
         self._session = self._session_factory(self._api, on_event=self._emit)
-        return LoginResult("ok", fleet_rows(info, self._ensure_firmware(),
-                                            self._api.user_id, self._ensure_users()),
-                           user_id=self._api.user_id)
+        # StartupInfo IS a fresh DeviceConnectionInfos snapshot (that is the
+        # whole bug this task fixes: it was the only time this ever got
+        # refreshed). Stamping the clock here, before the first fleet() call,
+        # means that call reuses it instead of spending a redundant round trip
+        # asking Talk2M for what it was just told a moment ago.
+        self._connections_fetched_at = self._clock()
+        return LoginResult("ok", self.fleet(), user_id=self._api.user_id)
 
     def _require_session(self):
         if self._session is None:
@@ -676,8 +710,63 @@ class DirectBackend(Backend):
             self._users = _fetch_users(self._api, ids)
         return self._users
 
+    def _refresh_connections(self):
+        """Refresh the live half of every fleet row -- connectionStatus, vpnIp,
+        connectedUserIds, lastStatusDate -- in place on
+        `self._api.startup["DeviceConnectionInfos"]`, short-cached by
+        CONNECTION_INFO_TTL so a burst of fleet() calls (one GUI render, one
+        poll tick) costs at most one round trip rather than one per call.
+
+        This is the fix for "the fleet's live state is frozen at login":
+        StartupInfo.DeviceConnectionInfos is a one-time snapshot taken at
+        login and, before this, nothing ever asked Talk2M again -- `status`,
+        `vpnIp`, `connectedUsers` and `lastSeen` in every fleet row stayed
+        exactly what they were the instant this session logged in, however
+        long the session then went on running.
+
+        Deliberately mutates `self._api.startup` in place rather than
+        threading a separate cache through fleet_rows(): fleet_rows() already
+        reads `startup["DeviceConnectionInfos"]` and nothing else needs to
+        change to pick this up. The STATIC half of a row -- name, sn,
+        lanIp/subnetMask, description -- lives in `startup["deviceInfos"]`
+        and is never touched here; those do not change between logins, and
+        re-fetching them on this schedule would be wasted work for data that
+        cannot have gone stale (see _ensure_firmware/_ensure_users for the
+        opposite, session-long cache these two rarely-changing things get).
+
+        On any failure -- a role gate, a timeout, a shape Talk2M has never
+        been observed to send -- `startup["DeviceConnectionInfos"]` is left
+        exactly as it was: the fleet keeps coming back, built from the last
+        known-good connection snapshot, rather than one flaky refresh taking
+        the whole listing down. A caller cannot tell "just refreshed" apart
+        from "refresh failed, showing the last good answer" from the row data
+        alone -- fleet() has no per-row or per-call flag for that (the same
+        trade every other best-effort fetch in this module already makes;
+        see _fetch_firmware/_fetch_users/_fetch_log_categories).
+        """
+        now = self._clock()
+        if (self._connections_fetched_at is not None
+                and now - self._connections_fetched_at < CONNECTION_INFO_TTL):
+            return
+        device_ids = [d["id"] for d in (self._api.startup or {}).get("deviceInfos") or []]
+        # Stamped before the call, success or failure alike: a failure must not
+        # retry on every single fleet() call while it persists (the same "do
+        # not hammer a role-gated or flaky call" rule _fetch_firmware/
+        # _fetch_users/_fetch_log_categories already follow), and an empty
+        # fleet has nothing to ask for at all.
+        self._connections_fetched_at = now
+        if not device_ids:
+            return
+        try:
+            infos = self._api.device_connection_infos(device_ids)
+        except Exception:
+            return
+        if isinstance(infos, list):
+            self._api.startup["DeviceConnectionInfos"] = infos
+
     def fleet(self):
         self._require_session()
+        self._refresh_connections()
         return fleet_rows(self._api.startup, self._ensure_firmware(),
                           self._api.user_id, self._ensure_users())
 
@@ -744,11 +833,22 @@ class DirectBackend(Backend):
         return list(self._ensure_log_categories())
 
     def connect(self, device_id):
-        return self._require_session().connect(device_id)
+        status = self._require_session().connect(device_id)
+        # Forces the next fleet() to refresh regardless of CONNECTION_INFO_TTL:
+        # THIS session just changed the account's connection state (Talk2M's
+        # connectDevice ran, inside .connect() above), and the whole point of
+        # this task is that a device we just connected to must show up "held
+        # by us" the moment fleet() is next called -- not up to
+        # CONNECTION_INFO_TTL seconds later. The TTL exists to bound staleness
+        # from changes made elsewhere (another user, another session on this
+        # account); a change this session made itself is never worth delaying.
+        self._connections_fetched_at = None
+        return status
 
     def disconnect(self):
         if self._session is not None:
             self._session.disconnect()
+            self._connections_fetched_at = None  # see connect()'s own comment
 
     def status(self):
         return self._session.status() if self._session is not None else idle_status()
@@ -775,10 +875,12 @@ class DirectBackend(Backend):
         self._session = None
         # Invalidated, not carried into whatever session comes next -- a fresh
         # login() re-fetches rather than handing a new (possibly different)
-        # account a stranger's firmware map, log categories, or holder names.
+        # account a stranger's firmware map, log categories, holder names, or
+        # connection state.
         self._firmware = None
         self._log_categories = None
         self._users = None
+        self._connections_fetched_at = None
 
     def release(self):
         # This session belongs to this process; nobody else could use it once we
@@ -1027,6 +1129,18 @@ class FakeBackend(Backend):
         rows = []
         for device in self._devices:
             connected = self._connected == device["id"]
+            holder_ids = list(device.get("connectedUsers") or [])
+            if connected and FAKE_USER_ID not in holder_ids:
+                # This is what real fleet() rows must be able to show without a
+                # re-login: connect() changed this session's own connection
+                # state a moment ago, and that has to be visible on the very
+                # next fleet() call -- the exact bug DirectBackend._refresh_connections
+                # exists to fix (see this task). FAKE_USER_ID/us joins whatever
+                # was already canned for the device (see FAKE_DEVICES) rather
+                # than replacing it, so a device someone else is also holding
+                # (not one of the canned devices today, but not ruled out
+                # either) would show both.
+                holder_ids = holder_ids + [FAKE_USER_ID]
             rows.append({
                 "id": device["id"],
                 "name": device["name"],
@@ -1038,7 +1152,7 @@ class FakeBackend(Backend):
                 "status": "online" if device["online"] else "offline",
                 "lastSeen": device.get("lastSeen"),
                 "connectedUsers": [_holder(uid, FAKE_USER_ID, FAKE_USER_DIRECTORY)
-                                  for uid in (device.get("connectedUsers") or [])],
+                                  for uid in holder_ids],
                 "firmware": device.get("firmware"),
                 "firmwareStatus": dict(device.get("firmwareStatus") or _unknown_firmware_status()),
             })
@@ -1109,7 +1223,15 @@ class FakeBackend(Backend):
                 ok_message = self._route_message(device)
             self._emit(Event(step, "ok", ok_message))
 
-        self._connected = device_id
+        # device["id"] (the resolved int), NOT the device_id argument: a caller
+        # may connect by name or by a string id (see _find_device, and
+        # test_connect_accepts_a_name_or_an_id_like_the_real_client below --
+        # this is the daemon's real call path, not a hypothetical one), and
+        # fleet()'s own `connected = self._connected == device["id"]` check
+        # compares against the resolved int. Storing the raw argument here used
+        # to make fleet() silently fail to notice a connection made by name --
+        # vpnIp/status/connectedUsers all stayed as if nothing was connected.
+        self._connected = device["id"]
         self._status = dict(self._status, state=State.CONNECTED, since=time.time())
         return self._status
 

@@ -58,6 +58,43 @@ class FakeBackendTests(unittest.TestCase):
         self.assertEqual(row["status"], "online")
         self.assertIsNotNone(row["vpnIp"])
 
+    def test_fleet_shows_a_device_held_by_us_right_after_connect_no_relogin(self):
+        # The user's actual bug (see this task): connect to a device, then ask
+        # for the fleet again in the SAME session, no second login anywhere
+        # here. MACHINE-042 (id 1) is canned free (backend.FAKE_DEVICES), so
+        # this is the "held by nobody" -> "held by us" transition, not a case
+        # that was already covered by a device canned as pre-held.
+        from catchfree.backend import FAKE_USER_ID
+        self.backend.login("Acme", "bob", "hunter2")
+        before = [r for r in self.backend.fleet() if r["id"] == 1][0]
+        self.assertEqual(before["connectedUsers"], [])
+        self.backend.connect(1)
+        after = [r for r in self.backend.fleet() if r["id"] == 1][0]
+        holders = {h["id"]: h for h in after["connectedUsers"]}
+        self.assertIn(FAKE_USER_ID, holders, "fleet() did not reflect the connection "
+                                              "just made without a re-login")
+        self.assertTrue(holders[FAKE_USER_ID]["isMe"])
+
+    def test_disconnect_removes_us_from_the_holders_without_relogin(self):
+        from catchfree.backend import FAKE_USER_ID
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect(1)
+        self.backend.disconnect()
+        row = [r for r in self.backend.fleet() if r["id"] == 1][0]
+        self.assertNotIn(FAKE_USER_ID, {h["id"] for h in row["connectedUsers"]})
+
+    def test_connecting_to_a_device_someone_else_already_holds_keeps_both_holders(self):
+        # PUMP-7 (id 2) is canned held by a named colleague (58204). Connecting
+        # to it ourselves (a state Talk2M would actually refuse in real life for
+        # most device roles, but nothing in this fake models that refusal) must
+        # not silently drop the existing holder -- see fleet()'s own comment.
+        from catchfree.backend import FAKE_USER_ID
+        self.backend.login("Acme", "bob", "hunter2")
+        self.backend.connect(2)
+        row = [r for r in self.backend.fleet() if r["id"] == 2][0]
+        holder_ids = {h["id"] for h in row["connectedUsers"]}
+        self.assertEqual(holder_ids, {FAKE_USER_ID, 58204})
+
     def test_two_step_can_be_simulated(self):
         backend = FakeBackend(fail_at="login")
         result = backend.login("Acme", "bob", "hunter2")
