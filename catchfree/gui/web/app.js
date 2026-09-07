@@ -1300,17 +1300,143 @@ function refocusAction(card, action) {
   if (again && !again.disabled && typeof again.focus === "function") { again.focus(); }
 }
 
-/* Name, description, serial, LAN IP -- exactly the four fields a person
- * scanning 280 customer sites would type a fragment of. vpnIp and status
+/* Name, description, serial, LAN IP, and whoever is holding the device --
+ * the fields a person scanning 280 customer sites would type a fragment of,
+ * and every one of them is a field the row actually SHOWS. That is the rule
+ * this list follows: what is on screen can be searched for. vpnIp and status
  * are deliberately excluded: vpnIp is empty for 279 of 280 rows, and status
  * already has its own dot plus the accessible label built in rowLabel(). */
 function matches(row, filter) {
   if (!filter) { return true; }
-  var hay = [row.name, row.description, row.sn, row.lanIp];
+  var hay = [row.name, row.description, row.sn, row.lanIp, holderLabel(row)];
   for (var i = 0; i < hay.length; i++) {
     if (hay[i] && String(hay[i]).toLowerCase().indexOf(filter) !== -1) { return true; }
   }
   return false;
+}
+
+// -- who is holding a device, and what needs a security update -------------
+
+/* connectedUsers, normalised to the holder shape every function below reads.
+ *
+ * Talk2M's own answer is a list of {id, name, isMe} (backend.py's _holder),
+ * but a daemon whose fleet_rows() predates that sends bare user ids -- so an
+ * element that is not an object is read as an id nobody has resolved a name
+ * for, which is exactly what it is. `name` stays null when Talk2M could not
+ * name the holder; it is never filled in with a guess. */
+function holdersOf(row) {
+  var raw = (row && row.connectedUsers) || [];
+  var out = [];
+  for (var i = 0; i < raw.length; i++) {
+    var entry = raw[i];
+    if (entry && typeof entry === "object") {
+      out.push({ id: entry.id, name: entry.name || null, isMe: !!entry.isMe });
+    } else {
+      out.push({ id: entry, name: null, isMe: false });
+    }
+  }
+  return out;
+}
+
+/* One holder, in the words the row shows.
+ *
+ * "your other session" is `isMe`, and isMe alone -- decided in backend.py by
+ * comparing Talk2M user ids, never names, so this must not second-guess it.
+ * It means this account's own user is connected from somewhere that is not
+ * this window (eCatcher on another machine, the CLI, a second browser), and
+ * connecting here would knock that session off just as surely as a
+ * colleague's. An unresolved holder (name null -- User.getInfos is role-
+ * gated, see backend._fetch_users) keeps its id and says so: never a blank,
+ * never an invented name. */
+function holderName(holder) {
+  if (holder.isMe) { return "your other session"; }
+  if (holder.name) { return holder.name; }
+  if (holder.id === null || holder.id === undefined || holder.id === "") {
+    return "another Talk2M user";
+  }
+  return "user " + holder.id;
+}
+
+/* Which of several holders a row talks about: ours if we are one of them,
+ * otherwise the first Talk2M listed. Same rule as cli.py's format_holders(),
+ * and in one place because the row's label and the expanded row's warning
+ * must never name two different people for the same device. null when nobody
+ * holds it. */
+function headlineHolder(row) {
+  var list = holdersOf(row);
+  var headline = list.length ? list[0] : null;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].isMe) { return list[i]; }
+  }
+  return headline;
+}
+
+/* The one holder a row names, plus "+N" for any others -- again the rule
+ * cli.py's format_holders() applies, so the two front ends can never
+ * disagree about who is on a device. Ours wins the headline even when it is
+ * not first: "you already have this open elsewhere" is the more actionable
+ * fact. connectDevice is exclusive per Talk2M user, so more than one holder
+ * is the unusual case and a count is enough for the rest; the expanded row
+ * lists them all. null when nobody holds it. */
+function holderLabel(row) {
+  var headline = headlineHolder(row);
+  if (!headline) { return null; }
+  var extra = holdersOf(row).length - 1;
+  var label = holderName(headline);
+  return extra > 0 ? label + " +" + extra : label;
+}
+
+/* The sentence the expanded row shows before someone connects to a device
+ * that is already open somewhere. Two cases, because they are two different
+ * consequences: knocking a colleague off their session, or knocking yourself
+ * off your own. Neither is a failure -- amber, never red (see .card-note). */
+function holderNote(row) {
+  var headline = headlineHolder(row);
+  if (!headline) { return ""; }
+  if (headline.isMe) {
+    return "Your own Talk2M user is connected to this device in another session "
+      + "right now. Connecting here will disconnect it.";
+  }
+  return holderName(headline) + " is connected to this device right now. "
+    + "Connecting here will disconnect them.";
+}
+
+/* Whether Talk2M says this device has a security update waiting.
+ *
+ * Strictly the flag and nothing derived from it: `firmwareStatus` is null in
+ * all three of its fields when nothing is known (backend._unknown_firmware_
+ * status), and the whole key is absent from a daemon that predates it -- and
+ * neither of those is "no update needed", which is why only an explicit true
+ * ever raises the marker. */
+function securityFlag(row) {
+  var status = row && row.firmwareStatus;
+  return !!(status && status.securityUpgradeAvailable);
+}
+
+/* Whether ANY row in the whole fleet has one -- the same shape (and the same
+ * reasoning) as anyLastSeen() below: the marker column exists for the whole
+ * table or not at all, decided fresh from the data on every render. A fleet
+ * where nothing needs updating, or a daemon that never sends firmwareStatus,
+ * gets no empty column standing there implying it might. */
+function anySecurityFlag(rows) {
+  for (var i = 0; i < rows.length; i++) {
+    if (securityFlag(rows[i])) { return true; }
+  }
+  return false;
+}
+
+/* Version and what Talk2M says about it, in one field for the expanded row.
+ * The version alone does not answer "does this need attention", and
+ * statusText is HMS's own wording for that (see backend._fetch_firmware) --
+ * never a sentence composed here. null when neither is known, which the
+ * fact() helper renders as a dash. */
+function firmwareText(row) {
+  var status = (row && row.firmwareStatus) || {};
+  var version = row.firmware || null;
+  var said = status.statusText || null;
+  if (!version && !said) { return null; }
+  if (!said) { return version; }
+  return version ? version + MIDDOT + said : said;
 }
 
 /* The device id of the tunnel THIS session holds, or null. The only correct
@@ -1348,13 +1474,19 @@ function isHeldRow(row, connectedId) {
   return !!(row.connectedUsers && row.connectedUsers.length);
 }
 
-/* True only when SOMEONE ELSE is holding this device's tunnel right now --
- * never the device this session itself holds (that is not "another user"),
- * and never guessed: connectedUsers is Talk2M's own DeviceConnectionInfo
- * field (see backend.py's _connected_users()), and this is nothing more than
- * "is it non-empty and not ours". connectDevice is exclusive per Talk2M user,
- * so this is the one fact that has to be said out loud before someone
- * connects here and knocks that person off. */
+/* True when this device is held by a session that is not THIS one -- never
+ * the device this window itself has a tunnel to, and never guessed:
+ * connectedUsers is Talk2M's own DeviceConnectionInfo field (see backend.py's
+ * _connected_users()), and this is nothing more than "is it non-empty and not
+ * ours". connectDevice is exclusive per Talk2M user, so this is the fact that
+ * has to be said out loud before someone connects here and knocks that
+ * session off.
+ *
+ * "Not this one" rather than "someone else": a holder can be our own Talk2M
+ * user connected from somewhere else entirely -- eCatcher on a Windows
+ * machine, the CLI, another browser -- and holderName() is what tells those
+ * two apart in words. Reading isMe as "not really held" would be the more
+ * dangerous mistake of the two: connecting anyway still drops that session. */
 function heldByOther(row, connectedId) {
   if (connectedId != null && String(row.id) === String(connectedId)) { return false; }
   return !!(row.connectedUsers && row.connectedUsers.length);
@@ -1534,15 +1666,18 @@ function statusWord(status) {
 // spelled out in words, rather than assumed from colour or shape alone. Also
 // doubles as the mouse tooltip -- one string, not two to keep in sync.
 //
-// opts.held and opts.lastSeenText are read out too, not just shown as pixels
-// (the .row-flag chip and the .row-seen column): this string becomes the
-// button's aria-label, which REPLACES its whole subtree for a screen reader,
-// so anything only ever written as a child node's own textContent would go
-// unheard.
+// opts.held, opts.security and opts.lastSeenText are read out too, not just
+// shown as pixels (the .row-flag chip, the .row-attn marker and the .row-seen
+// column): this string becomes the button's aria-label, which REPLACES its
+// whole subtree for a screen reader, so anything only ever written as a child
+// node's own textContent would go unheard. The marker in particular is a
+// coloured shape and nothing else on screen -- without this line it would be
+// silent, which is exactly the failure the .dot rules already avoid.
 function rowLabel(row, opts) {
   opts = opts || {};
   var parts = [row.name, statusWord(row.status)];
-  if (opts.held) { parts.push("connected by another Talk2M user"); }
+  if (opts.held) { parts.push("in use by " + opts.held); }
+  if (opts.security) { parts.push("security update available"); }
   if (opts.lastSeenText) { parts.push("last seen " + opts.lastSeenText); }
   if (row.sn) { parts.push(row.sn); }
   if (row.description) { parts.push(row.description); }
@@ -1618,26 +1753,32 @@ function renderFleetControls(seenAvailable) {
  * the search filter, the chip, the sort, both cursors, the connected device
  * (a row's vpnIp fills in once the tunnel is up, and the device id is
  * already set while it is still coming up, so the id alone would leave the
- * connected row unmarked), and whether any row has a lastSeen (the column
- * and the sort option both depend on it). Rows are built in one pass into a
- * DocumentFragment and swapped in with a single textContent clear plus one
- * append -- never 280 individual appendChild calls into a live list, which
- * would force a layout read between every one of them. */
+ * connected row unmarked), and which of the two OPTIONAL columns the data
+ * supports: last seen (the sort option depends on it too) and the security
+ * marker. Both change the table's column list, so a key that did not know
+ * about them would leave the header and the rows describing a shape the
+ * table no longer has. Rows are built in one pass into a DocumentFragment and
+ * swapped in with a single textContent clear plus one append -- never 280
+ * individual appendChild calls into a live list, which would force a layout
+ * read between every one of them. */
 function renderFleet(s) {
   var rows = s.fleet || [];
   var filter = ui.filter;
   var connectedId = connectedDeviceId(s);
-  var seenAvailable = anyLastSeen(rows);
+  // Which columns this fleet earns. Decided from the WHOLE fleet, never from
+  // what search and the chips happen to be showing: a column that came and
+  // went as you typed would move every other column with it.
+  var columns = { lastSeen: anyLastSeen(rows), attention: anySecurityFlag(rows) };
   // The data stopped supporting a sort that was already in effect (a fleet
   // re-fetch with no lastSeen at all any more) -- fall back rather than sort
   // by a column that is about to disappear out from under it.
-  if (!seenAvailable && ui.fleetSort === "lastSeen") { ui.fleetSort = "name"; }
+  if (!columns.lastSeen && ui.fleetSort === "lastSeen") { ui.fleetSort = "name"; }
   var shown = shownRows(s);
 
   el("fleet-count").textContent =
     (filter || ui.fleetFilter !== "all") ? shown.length + " / " + rows.length : String(rows.length);
   el("fleet-empty").hidden = shown.length !== 0;
-  renderFleetControls(seenAvailable);
+  renderFleetControls(columns.lastSeen);
 
   // A selection or an expanded row that just filtered off-screen (by search
   // OR by a chip -- shownRows() already combines both) points at nothing on
@@ -1657,18 +1798,24 @@ function renderFleet(s) {
   // are all unchanged by it.
   var expandedLog = ui.expanded !== null ? ui.deviceLogs[String(ui.expanded)] : null;
   var logSignature = expandedLog ? (expandedLog.status + ":" + expandedLog.lines.length) : "";
-  var key = [rows.length, s.deviceCount, filter, ui.fleetFilter, ui.fleetSort, seenAvailable,
+  var key = [rows.length, s.deviceCount, filter, ui.fleetFilter, ui.fleetSort,
+             columns.lastSeen, columns.attention,
              ui.selected, ui.expanded, s.state, connectedId, logSignature,
              rows.length ? rows[0].id : "", rows.length ? rows[rows.length - 1].id : ""].join("|");
   if (key === ui.fleetKey) { return; }
   ui.fleetKey = key;
 
   var list = el("fleet-rows");
-  list.classList.toggle("has-last-seen", seenAvailable);
+  list.classList.toggle("has-last-seen", columns.lastSeen);
+  list.classList.toggle("has-attention", columns.attention);
   var frag = document.createDocumentFragment();
+  // The column names, only when there are rows under them to name: over an
+  // empty list (#fleet-empty's "No device matches.") a header would be
+  // labelling nothing.
+  if (shown.length) { frag.appendChild(fleetHead(columns)); }
   var selectedNode = null;
   for (var i = 0; i < shown.length; i++) {
-    var item = fleetRow(shown[i], connectedId, seenAvailable);
+    var item = fleetRow(shown[i], connectedId, columns);
     frag.appendChild(item);
     if (selectedNode === null && String(shown[i].id) === String(ui.selected)) {
       selectedNode = item;
@@ -1681,13 +1828,54 @@ function renderFleet(s) {
   if (selectedNode) { selectedNode.scrollIntoView({ block: "nearest" }); }
 }
 
-function fleetRow(row, connectedId, seenAvailable) {
+/* The column names. One <li> like any other row, laid out by the very same
+ * tracks (see .rows in style.css), which is what makes it a ruler: if the
+ * header and a row ever disagreed about where a column starts, the disagree-
+ * ment would be visible instead of hiding in the middle of 280 rows.
+ *
+ * aria-hidden, and not a real table header: this is a visual label for a list
+ * of buttons, and every row already carries the same fields spelled out in
+ * its own aria-label (see rowLabel). Announcing the words a second time, out
+ * of any structural relationship with the cells, would only add noise.
+ *
+ * Every column contributes a cell here too, including the two that have no
+ * word for it -- the status dot and the security marker are self-evident and
+ * would each need a paragraph, not a heading. A skipped cell would push the
+ * header out of step with the rows below it. */
+function fleetHead(columns) {
+  var item = document.createElement("li");
+  item.className = "rows-head";
+  item.setAttribute("aria-hidden", "true");
+  item.appendChild(node("span", "head-dot"));
+  if (columns.attention) { item.appendChild(node("span", "head-attn")); }
+  item.appendChild(node("span", "head-name eyebrow", "Name"));
+  item.appendChild(node("span", "head-note eyebrow", "Description"));
+  item.appendChild(node("span", "head-sn eyebrow", "Serial"));
+  item.appendChild(node("span", "head-lan eyebrow", "LAN"));
+  if (columns.lastSeen) { item.appendChild(node("span", "head-seen eyebrow", "Last seen")); }
+  return item;
+}
+
+/* One row. The cell ORDER is the reading order the columns were chosen for:
+ * state (the dot, and the security marker beside it), then identity in prose
+ * (name, then whatever else there is to say about it), then the two fields
+ * that are printed on the device and on the network (serial, lan), then when
+ * it was last heard from. Prose on the left where it can take the space that
+ * is left over, fixed-width data on the right where it lines up.
+ *
+ * Every cell a column exists for is ALWAYS appended, empty if it has nothing
+ * to say -- a row that skipped one would slide every column after it into the
+ * wrong track (display:none removes a grid item; see .rows in style.css). */
+function fleetRow(row, connectedId, columns) {
   var item = document.createElement("li");
   var expanded = String(ui.expanded) === String(row.id);
   var selected = String(ui.selected) === String(row.id);
   var held = heldByOther(row, connectedId);
-  var seen = seenAvailable ? lastSeenMeta(row.lastSeen) : null;
-  var label = rowLabel(row, { held: held, lastSeenText: seen ? seen.text : null });
+  var holder = held ? holderLabel(row) : null;
+  var security = securityFlag(row);
+  var seen = columns.lastSeen ? lastSeenMeta(row.lastSeen) : null;
+  var label = rowLabel(row, { held: holder, security: security,
+                              lastSeenText: seen ? seen.text : null });
 
   var button = node("button", "row");
   button.type = "button";
@@ -1713,18 +1901,38 @@ function fleetRow(row, connectedId, seenAvailable) {
   }
 
   button.appendChild(node("span", "dot"));
+  // The marker itself is conditional; the cell is not (see the comment above,
+  // and .row-attn in style.css). data-attn rather than a class, so the shape
+  // and its colour are decided entirely in the stylesheet.
+  if (columns.attention) {
+    var attnCell = node("span", "row-attn");
+    if (security) { attnCell.dataset.attn = "true"; }
+    button.appendChild(attnCell);
+  }
   button.appendChild(node("span", "row-name", row.name));
 
-  // held-by-someone-else is a fact about THIS row, so it rides in the same
-  // cell the description already occupies -- a plain textContent-only span
-  // could not carry both, so this one is built from two children instead.
+  /* Who has it, then what it is. Both are facts about this one row and both
+   * are prose, so they share the cell the description already had -- and in
+   * that order, because "connecting here disconnects Jan Peeters" changes
+   * what you do next and "chaufferie" does not. The description is not
+   * dropped for a held row, only pushed along: at a wide window both fit,
+   * and at a narrow one the ellipsis eats the less urgent end first, which
+   * is the whole reason this cell is allowed to truncate at all. */
   var noteCell = node("span", "row-note");
-  if (held) { noteCell.appendChild(node("span", "row-flag", "In use")); }
-  noteCell.appendChild(document.createTextNode(row.description || ""));
+  if (holder) {
+    noteCell.appendChild(node("span", "row-flag", "In use"));
+    noteCell.appendChild(document.createTextNode(holder));
+    if (row.description) {
+      noteCell.appendChild(document.createTextNode(MIDDOT + row.description));
+    }
+  } else {
+    noteCell.appendChild(document.createTextNode(row.description || ""));
+  }
   button.appendChild(noteCell);
 
+  button.appendChild(node("span", "row-sn mono", orDash(row.sn)));
   button.appendChild(node("span", "row-ip mono", subnetOf(row)));
-  if (seenAvailable) {
+  if (columns.lastSeen) {
     var seenCell = node("span", "row-seen mono", seen ? seen.text : DASH);
     if (seen) { seenCell.title = seen.title; }
     button.appendChild(seenCell);
@@ -1745,18 +1953,32 @@ function fleetDetail(row, held) {
   var facts = node("dl", "facts");
   facts.appendChild(fact("Description", row.description));
   facts.appendChild(fact("Serial", row.sn));
+  // Firmware is here and not in the row: the version barely changes between
+  // one login and the next, so it is not what anyone scans 280 rows for --
+  // the one part of it that IS scanned, "does this need a security update",
+  // is up in the row as its own marker. The rest belongs where you look once
+  // you have found the site.
+  facts.appendChild(fact("Firmware", firmwareText(row)));
   facts.appendChild(fact("LAN IP", row.lanIp));
   facts.appendChild(fact("Subnet mask", row.subnetMask));
   facts.appendChild(fact("VPN address", row.vpnIp));
+  // Only when there is someone to name -- the same rule droppedFact() follows
+  // on the connection card: a field that reads "—" on 279 rows out of 280
+  // buries the one time it says something. The row above names the first
+  // holder and counts the rest; this is where the rest are actually listed.
+  var holders = holdersOf(row);
+  if (holders.length) {
+    facts.appendChild(factList("Held by", holders.map(holderName)));
+  }
   wrap.appendChild(facts);
 
   // Same amber "needs attention, not broken" vocabulary as the card's own
   // route-conflict note (renderConnectedCard): nothing here is wrong, but
   // connectDevice is exclusive per Talk2M user and connecting from here would
-  // disconnect whoever this is.
+  // disconnect whoever this is -- including us, when the holder is this
+  // account's own user connected from somewhere that is not this window.
   if (held) {
-    var note = node("p", "card-note",
-      "Connected by another Talk2M user right now. Connecting here will disconnect them.");
+    var note = node("p", "card-note", holderNote(row));
     note.dataset.note = "warn";
     wrap.appendChild(note);
   }

@@ -268,7 +268,7 @@ test("a row says 'in use' only when connectedUsers actually reports someone", as
   assert.strictEqual(app.all("#fleet-rows .row-flag").length, 1);
   var flaggedRow = app.one("#fleet-rows .row-flag").closest(".row");
   assert.strictEqual(flaggedRow.dataset.id, "2");
-  assert.match(flaggedRow.getAttribute("aria-label"), /connected by another Talk2M user/);
+  assert.match(flaggedRow.getAttribute("aria-label"), /in use by user 58204/);
 });
 
 test("the device WE hold is never described as held by someone else", async function () {
@@ -281,9 +281,100 @@ test("the device WE hold is never described as held by someone else", async func
               routes: ["192.168.1.0/24"], routeMode: "subnet", conflict: null, since: 1 }
   });
   assert.strictEqual(app.all("#fleet-rows .row-flag").length, 0);
-  assert.doesNotMatch(app.one("#fleet-rows .row").getAttribute("aria-label"),
-    /another Talk2M user/);
+  assert.doesNotMatch(app.one("#fleet-rows .row").getAttribute("aria-label"), /in use/);
 });
+
+// -- and WHO is holding it ------------------------------------------------
+
+/* Talk2M's holder shape is {id, name, isMe} (backend._holder), and each of
+ * its three outcomes says something different to whoever is about to knock
+ * that session off. Getting any of them wrong is worse than saying nothing:
+ * naming the wrong person, or leaving a blank where a name should be, both
+ * read as fact. */
+
+test("a named holder is named, in the row and in its label", async function () {
+  var app = await fleetApp([
+    harness.device({ id: "1", name: "Aaa", description: "chaufferie",
+                     connectedUsers: [{ id: 58204, name: "Jan Peeters", isMe: false }] })
+  ]);
+  var note = app.one("#fleet-rows .row-note");
+  assert.strictEqual(note.textContent, "In useJan Peeters · chaufferie");
+  assert.match(app.one("#fleet-rows .row").getAttribute("aria-label"), /in use by Jan Peeters/);
+});
+
+test("our own user, connected from somewhere else, is not 'another Talk2M user'",
+  async function () {
+    // The device is held by THIS account's user, but not by this window --
+    // eCatcher on another machine, the CLI, a second browser. Connecting
+    // still knocks that session off, so the row still flags it; calling it
+    // someone else's would be a lie, and calling it free would be worse.
+    var app = await fleetApp([
+      harness.device({ id: "1", name: "Aaa",
+                       connectedUsers: [{ id: 77, name: "Ann De Keyser", isMe: true }] })
+    ]);
+    assert.strictEqual(app.all("#fleet-rows .row-flag").length, 1);
+    assert.match(app.one("#fleet-rows .row-note").textContent, /your other session/);
+    app.one('#fleet-rows .row[data-id="1"]').click();
+    await app.flush();
+    assert.match(app.one(".row-detail .card-note").textContent,
+      /another session right now\. Connecting here will disconnect it\./);
+  });
+
+test("an unresolved holder keeps its id -- never a blank, never a guessed name",
+  async function () {
+    // User.getInfos is role-gated like most of this API, so a holder Talk2M
+    // would not name arrives with name: null (backend._holder).
+    var app = await fleetApp([
+      harness.device({ id: "1", name: "Aaa",
+                       connectedUsers: [{ id: 93841, name: null, isMe: false }] })
+    ]);
+    assert.match(app.one("#fleet-rows .row-note").textContent, /user 93841/);
+  });
+
+test("more than one holder: ours wins the headline, the rest are a count",
+  async function () {
+    var app = await fleetApp([
+      harness.device({ id: "1", name: "Aaa", connectedUsers: [
+        { id: 58204, name: "Jan Peeters", isMe: false },
+        { id: 77, name: "Ann De Keyser", isMe: true }
+      ] })
+    ]);
+    // Same rule as cli.py's format_holders(): "you already have this open
+    // elsewhere" outranks naming whoever else also shows up connected.
+    assert.match(app.one("#fleet-rows .row-note").textContent, /your other session \+1/);
+    // ...and the expanded row lists every one of them, in the order Talk2M sent.
+    app.one('#fleet-rows .row[data-id="1"]').click();
+    await app.flush();
+    var held = app.all(".row-detail .facts dt").filter(function (dt) {
+      return dt.textContent === "Held by";
+    })[0];
+    assert.ok(held, "the detail names the field");
+    var values = [];
+    var sibling = held.parentNode.childNodes;
+    sibling.forEach(function (n) { if (n.tagName === "DD") { values.push(n.textContent); } });
+    assert.deepStrictEqual(values, ["Jan Peeters", "your other session"]);
+  });
+
+test("a holder can be searched for by name, like everything else on the row",
+  async function () {
+    var app = await fleetApp([
+      harness.device({ id: "1", name: "Aaa",
+                       connectedUsers: [{ id: 58204, name: "Jan Peeters", isMe: false }] }),
+      harness.device({ id: "2", name: "Bbb", connectedUsers: [] })
+    ]);
+    app.win.__setFilter("peeters");
+    await app.flush();
+    assert.deepStrictEqual(names(app), ["Aaa"]);
+  });
+
+test("a free device has no 'Held by' field at all, rather than a dash",
+  async function () {
+    var app = await fleetApp([harness.device({ id: "1", name: "Aaa", connectedUsers: [] })]);
+    app.one('#fleet-rows .row[data-id="1"]').click();
+    await app.flush();
+    var labels = app.all(".row-detail .facts dt").map(function (dt) { return dt.textContent; });
+    assert.strictEqual(labels.indexOf("Held by"), -1);
+  });
 
 test("the expanded detail warns before a knock-someone-off connect, never otherwise",
   async function () {

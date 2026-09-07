@@ -59,6 +59,42 @@
   --pad: 16px;            /* inside a card or a row */
   --column: 860px;        /* the single column of attention */
 
+  /* -- the fleet table's columns --------------------------------------- */
+  /* Every track below is a FIXED length or an fr share, and not one of them
+   * is `auto`. That is the whole layout decision: a .row is a <button> (one
+   * hit target, one accessible name for the whole row -- display:contents on
+   * one would destroy both), so every row is its own grid, and the only
+   * thing that can make 280 separate grids agree on where a column starts is
+   * tracks whose size cannot depend on the row's own content. `auto` sizes
+   * to the content of THAT row: one row ending "6 days ago" and the next
+   * ending "—" then disagree about where their last column begins, which is
+   * exactly the wobble this replaced.
+   *
+   * The fixed widths are the widest value each column can ever hold, set in
+   * the mono face at --fs-small where a character is 0.6em -- 7.2px -- plus
+   * about a character of slack:
+   *   serial     12 chars, "1904-0031-42"          ->  86px + slack ->  96px
+   *   lan        18 chars, "255.255.255.255/32"    -> 130px + slack -> 136px
+   *   last seen  14 chars, "60 minutes ago" (the longest string
+   *              lastSeenText() can produce)       -> 101px + slack -> 108px
+   * Sized so the ellipsis on those cells never fires: a name may be
+   * shortened and still identify a site, but an address, a serial or a
+   * version is either complete or misleading.
+   *
+   * px rather than ch, deliberately: `ch` in grid-template-columns is
+   * measured in the GRID CONTAINER's font, and the row is set in --sans at
+   * --fs-body while these cells are --mono at --fs-small. "12ch" here would
+   * be twelve characters of the wrong face, and on a system-ui whose digits
+   * are narrower than the mono face's it would silently truncate the one
+   * field that must never be truncated. */
+  --w-dot: 10px;          /* the status dot */
+  --w-attn: 10px;         /* the security-update marker */
+  --w-sn: 96px;           /* serial */
+  --w-lan: 136px;         /* lan network */
+  --w-seen: 108px;        /* last seen */
+  --w-name: minmax(0, 1.4fr);   /* prose: takes what is left, ellipsises */
+  --w-note: minmax(0, 1fr);     /* prose: holder + description */
+
   /* -- line and edge -------------------------------------------------- */
   --hair: 1px;            /* every border that is not a state rail */
   --rail: 2px;            /* the state rail: topbar underline, card edge */
@@ -806,30 +842,90 @@ body[data-surface="main"] #main {
   background: var(--surface);
   border: var(--hair) solid var(--border);
   border-radius: var(--radius);
+
+  /* THE COLUMN LIST LIVES HERE, once, on the list -- not on each row. Every
+   * .row and the header below read the same seven --t-* tracks, so a column
+   * cannot be one width on one row and another width on the next.
+   *
+   * Two of the seven are optional, and they are switched on and off by
+   * giving the track an EMPTY value: `--t-seen: ;` substitutes to nothing at
+   * all, so the template simply has one track fewer. That is what keeps this
+   * to a single grid-template-columns declaration for the whole table -- the
+   * four combinations of "has a last-seen column" and "has an attention
+   * column" would otherwise be four hand-written lists, four places for one
+   * of them to drift back to `auto`.
+   *
+   * A hidden cell and a blanked track must ALWAYS be changed together, in
+   * the same rule: display:none removes a grid ITEM, so hiding a cell
+   * without dropping its track (or dropping a track without hiding its cell)
+   * slides every column after it one place along. See the small-window block
+   * at the end of this file, which is the only place that happens. */
+  --t-dot: var(--w-dot);
+  --t-attn: ;             /* only under .has-attention, below */
+  --t-name: var(--w-name);
+  --t-note: var(--w-note);
+  --t-sn: var(--w-sn);
+  --t-lan: var(--w-lan);
+  --t-seen: ;             /* only under .has-last-seen, below */
+}
+
+/* The two conditional columns. .rows carries the modifier, never an
+ * individual .row: a column exists for the whole table or not at all, and
+ * app.js decides that from the whole fleet (anyLastSeen/anySecurityFlag),
+ * not from the rows that happen to be on screen. */
+.rows.has-last-seen { --t-seen: var(--w-seen); }
+.rows.has-attention { --t-attn: var(--w-attn); }
+
+.row, .rows-head {
+  display: grid;
+  grid-template-columns:
+    var(--t-dot) var(--t-attn) var(--t-name) var(--t-note)
+    var(--t-sn) var(--t-lan) var(--t-seen);
+  align-items: center;
+  gap: var(--gap);
+  padding: var(--gap-s) var(--pad);
 }
 
 .row {
-  display: grid;
-  grid-template-columns: 10px minmax(0, 1.1fr) minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--gap);
   width: 100%;
   text-align: left;
   background: transparent;
   border: 0;
   border-bottom: var(--hair) solid var(--border);
   border-radius: 0;
-  padding: var(--gap-s) var(--pad);
   font-size: var(--fs-body);
   transition: background var(--speed);
 }
 
-/* A fifth column, added only when app.js's anyLastSeen() found something to
- * put in it -- see renderFleet(). .rows carries the modifier, not each .row
- * individually, so the column either exists for the whole list or not at all;
- * a table with some rows five-wide and some four-wide would misalign. */
-.rows.has-last-seen .row {
-  grid-template-columns: 10px minmax(0, 1.1fr) minmax(0, 1fr) auto auto;
+/* The keyboard cursor scrolls its row into view with block:"nearest" (see
+ * renderFleet), and scrollIntoView knows nothing about position:sticky -- so
+ * without this, moving the cursor upwards parks it underneath the header,
+ * where it cannot be read at all. Declared on the <li>, which is the element
+ * renderFleet actually scrolls, not on the .row inside it. The value is the
+ * header's own height, built from the same tokens that draw it. */
+.rows > li {
+  scroll-margin-top: calc(var(--fs-micro) * 1.25 + var(--gap-s) * 2 + var(--hair));
+}
+
+/* The column names, in the section voice the rest of the window uses for a
+ * category. Sticky INSIDE the scrolling list rather than sitting above it:
+ * .rows is its own scroll container with its own scrollbar, so a header
+ * outside it would line up only for as long as the fleet was short enough
+ * not to need one. Hidden from assistive technology because it is a visual
+ * ruler and nothing else -- every row already carries the same fields
+ * spelled out in its own aria-label (see app.js's rowLabel). */
+.rows-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+  border-bottom: var(--hair) solid var(--border);
+}
+
+.rows-head span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rows li:last-child .row { border-bottom: 0; }
@@ -872,16 +968,52 @@ body[data-surface="main"] #main {
   white-space: nowrap;
 }
 
-.row-ip {
+/* The three data columns -- serial, lan network, last seen. Quieter than the
+ * name on purpose: the name is the one thing in a 280-row list set in the
+ * full ink, and these are what you read once you have found the row.
+ *
+ * They never wrap, and the overflow rule here is containment, not a display
+ * choice: their tracks are sized (see --w-sn/--w-lan/--w-seen) so that the
+ * ellipsis cannot fire for any value the data can produce, and if one ever
+ * did it must clip inside its own column rather than run across the next. */
+.row-sn, .row-ip, .row-seen {
   font-size: var(--fs-small);
   color: var(--text-dim);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.row-seen {
-  font-size: var(--fs-small);
-  color: var(--text-dim);
-  white-space: nowrap;
+/* "This site needs a security update" -- firmwareStatus.securityUpgradeAvail-
+ * able, the one thing in a fleet row that is neither identity nor address but
+ * a job to do. It gets a column of its own, second from the left, for the
+ * same reason cli.py's format_firmware() makes it a `!` PREFIX rather than a
+ * suffix: a marker in the same position on every row can be scanned straight
+ * down a list of 280, and a suffix's position drifts with the length of
+ * whatever sits before it.
+ *
+ * A triangle, not a second dot: the round dot next to it already means
+ * reachability, and two meanings wearing one shape would be worse than no
+ * marker at all. Amber, which is this window's "needs attention, nothing is
+ * broken" reading -- the same colour .row-flag and the card's conflict note
+ * already carry, and not a new one.
+ *
+ * The cell is present on every row once the column exists (an empty box of
+ * exactly the track's size); only the marker itself is conditional. A row
+ * that skipped the cell would push every column after it one place along. */
+.row-attn {
+  width: var(--w-attn);
+  height: 9px;
+}
+
+.row-attn[data-attn="true"]::before {
+  content: "";
+  display: block;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 9px solid var(--warn);
 }
 
 /* "Someone else is holding this tunnel" -- amber, the same "needs attention
@@ -1115,10 +1247,17 @@ body[data-surface="main"] #main {
   #log-body { max-height: 24vh; }
 }
 
+/* The two prose-and-time columns give way first, and the cell and its track
+ * go together -- blanking one without the other slides every column after it
+ * (see .rows above). What is left is the reason anyone opened this list: what
+ * the site is called, what is printed on its label, and which network a
+ * tunnel would land you on. The selectors repeat .has-last-seen so this wins
+ * on specificity rather than on being inside a media query, which adds none. */
 @media (max-width: 560px) {
-  .row, .rows.has-last-seen .row { grid-template-columns: 10px minmax(0, 1fr) auto; }
+  .rows, .rows.has-last-seen { --t-note: ; --t-seen: ; }
   .row-note { display: none; }
   .row-seen { display: none; }
+  .rows-head .head-note, .rows-head .head-seen { display: none; }
   .who { display: none; }
 }
 
