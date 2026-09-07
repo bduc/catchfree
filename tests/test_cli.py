@@ -1,3 +1,4 @@
+import argparse
 import io
 import json
 import os
@@ -285,6 +286,54 @@ class StatusTests(unittest.TestCase):
                              "--password", "p", "status"])
         self.assertEqual(code, 0)
         self.assertIn("idle", out.getvalue())
+
+
+class DisconnectNamesTheDeviceTests(unittest.TestCase):
+    """`disconnect` has to say WHICH site it dropped.
+
+    The fleet this is built for has hundreds of sites, so a bare
+    "disconnected" leaves the reader to guess which of them just went away --
+    and the name is only available before the teardown, because afterwards
+    the session is idle and the device is gone from the status.
+    """
+
+    def _disconnect(self, backend):
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            cli.cmd_disconnect(backend, argparse.Namespace())
+        return err.getvalue()
+
+    def test_names_the_device_it_dropped(self):
+        backend = FakeBackend()
+        backend.login("test-account", "test-user", "test-password")
+        backend.connect("MACHINE-042")
+        self.assertIn("disconnected MACHINE-042", self._disconnect(backend))
+
+    def test_it_really_did_disconnect(self):
+        # The name must not come at the cost of the actual teardown.
+        backend = FakeBackend()
+        backend.login("test-account", "test-user", "test-password")
+        backend.connect("MACHINE-042")
+        self._disconnect(backend)
+        self.assertEqual(backend.status()["state"], "idle")
+
+    def test_idle_still_says_nothing_to_disconnect(self):
+        backend = FakeBackend()
+        backend.login("test-account", "test-user", "test-password")
+        got = self._disconnect(backend)
+        self.assertIn("nothing to disconnect", got)
+        self.assertNotIn("disconnected ", got)
+
+    def test_a_nameless_device_does_not_invent_one(self):
+        class Nameless(FakeBackend):
+            def status(self):
+                return dict(super().status(), state="connected", device=None)
+
+        backend = Nameless()
+        backend.login("test-account", "test-user", "test-password")
+        got = self._disconnect(backend)
+        self.assertIn("disconnected", got)
+        self.assertNotIn("None", got)
 
 
 class FormatBytesTests(unittest.TestCase):

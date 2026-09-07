@@ -206,9 +206,20 @@ def cmd_status(backend, args):
 
 
 def cmd_disconnect(backend, _args):
-    was_connected = backend.status().get("state") != "idle"
+    # Read the device out of the status BEFORE tearing the tunnel down. A
+    # moment later the session is idle and there is nothing left to name, and
+    # "disconnected" on its own is a poor thing to read when a fleet has
+    # hundreds of sites in it and any of them could have been the one.
+    status = backend.status()
+    was_connected = status.get("state") != "idle"
+    device = status.get("device") or {}
+    name = device.get("name") or device.get("id")
     backend.disconnect()
-    if was_connected:
+    if was_connected and name is not None:
+        print("disconnected %s" % name, file=sys.stderr)
+    elif was_connected:
+        # Connected, but the backend did not say to what. Better a plain word
+        # than an invented name.
         print("disconnected", file=sys.stderr)
     else:
         # Through DirectBackend in particular this is a no-op -- there is no
