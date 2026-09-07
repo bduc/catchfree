@@ -177,6 +177,49 @@ class FakeBackendTests(unittest.TestCase):
         self.assertTrue(any(row["connectedUsers"] for row in rows),
                         "no canned device exercises the 'someone else has this open' case")
 
+    def test_every_holder_has_the_id_name_isMe_shape(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        for row in self.backend.fleet():
+            for holder in row["connectedUsers"]:
+                self.assertEqual(sorted(holder), ["id", "isMe", "name"])
+
+    def test_one_device_is_held_by_us(self):
+        # backend.FAKE_DEVICES: OVEN-12 -- FakeBackend's own login() reports
+        # FAKE_USER_ID as "us", and this is the device canned to be held by it.
+        from catchfree.backend import FAKE_USER_ID
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        holders = rows["OVEN-12"]["connectedUsers"]
+        self.assertEqual(len(holders), 1)
+        self.assertTrue(holders[0]["isMe"])
+        self.assertEqual(holders[0]["id"], FAKE_USER_ID)
+        self.assertIsNotNone(holders[0]["name"])
+
+    def test_one_device_is_held_by_a_named_colleague(self):
+        # PUMP-7 -- resolvable via backend.FAKE_USER_DIRECTORY, and not us.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        holders = rows["PUMP-7"]["connectedUsers"]
+        self.assertEqual(len(holders), 1)
+        self.assertFalse(holders[0]["isMe"])
+        self.assertEqual(holders[0]["name"], "Jan Peeters")
+
+    def test_one_device_is_held_by_an_unresolvable_holder(self):
+        # LINE-3 -- an id backend.FAKE_USER_DIRECTORY deliberately does not name.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        holders = rows["LINE-3"]["connectedUsers"]
+        self.assertEqual(len(holders), 1)
+        self.assertFalse(holders[0]["isMe"])
+        self.assertIsNone(holders[0]["name"])
+        self.assertIsNotNone(holders[0]["id"])
+
+    def test_at_least_one_device_is_free(self):
+        # MACHINE-042 -- deliberately kept free since most tests connect to it.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertEqual(rows["MACHINE-042"]["connectedUsers"], [])
+
     def test_last_seen_is_resolved_against_the_injected_clock(self):
         # backend.FAKE_DEVICES cans MACHINE-042's lastSeenAge as 180 seconds.
         import datetime

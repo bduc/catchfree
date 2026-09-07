@@ -60,18 +60,124 @@ def _last_seen(value):
     return None
 
 
-def _connected_users(info):
-    """DeviceConnectionInfo.connectedUserIds -> a list of user ids, never None.
+def _display_name(entry):
+    """One User.getInfos entry (or None/malformed) -> the name to show for it,
+    or None when there isn't a usable one.
 
-    Kept raw on purpose: this layer does not know which id (if any) is the
-    session's own user, so it cannot decide "someone else has this open" --
-    that belongs to whichever front-end is showing the row. Anything that is
-    not actually a list (absent, or a shape Talk2M has never been observed to
-    send) becomes [], the same "no news" value as an empty list, rather than
-    raising.
+    Prefers `fullName` ("Jan Peeters") over `userName` (a login handle, e.g.
+    "jpeeters") -- the human name is what actually answers "who has this
+    open". Falls back to userName when fullName is blank, and to None -- the
+    same "we do not know" convention `lastSeen`/`firmware` already use -- when
+    neither is usable, or when there was no entry to look at at all: a
+    role-gated User.getInfos (see _fetch_users), an id Talk2M's own answer
+    never mentioned, or a session that has not resolved anything yet. Never
+    invents a name and never falls back to the id here -- that is a rendering
+    decision for whichever front-end shows the row (see cli.py's
+    format_holders), not this function's to make.
+    """
+    if not isinstance(entry, dict):
+        return None
+    full = entry.get("fullName")
+    if isinstance(full, str) and full.strip():
+        return full
+    user_name = entry.get("userName")
+    if isinstance(user_name, str) and user_name.strip():
+        return user_name
+    return None
+
+
+def _holder(user_id, my_id, user_map):
+    """One connectedUserIds entry -> the shape every front end renders directly.
+
+    Always exactly {"id", "name", "isMe"}, in every state -- the holder shape
+    this task asks for. `name` is None when this id could not be resolved to a
+    person: no user_map fetched yet (my_id is also None before login), a
+    role-gated User.getInfos (see _fetch_users), or an id Talk2M's own answer
+    never mentioned. It stays None rather than a guess -- an unresolved holder
+    keeps its id and says so, never a blank and never an invented name. `isMe`
+    is decided purely by comparing `user_id` to `my_id` -- this session's own
+    user id, straight off StartupInfo.loggedUserInfo.id (see Talk2M.user_id in
+    protocol.py) -- never by comparing names, which is exactly the case an
+    unresolved name would get wrong.
+    """
+    try:
+        entry = (user_map or {}).get(user_id)
+    except TypeError:
+        # user_id itself is not hashable (e.g. a list) -- a shape Talk2M has
+        # never been observed to send inside connectedUserIds, but the same
+        # "degrade, do not raise" rule applies here as everywhere else in
+        # this module.
+        entry = None
+    return {
+        "id": user_id,
+        "name": _display_name(entry),
+        "isMe": my_id is not None and user_id == my_id,
+    }
+
+
+def _connected_users(info, my_id=None, user_map=None):
+    """DeviceConnectionInfo.connectedUserIds -> a list of holder dicts, never None.
+
+    Each element is `_holder()`'s shape. `my_id`/`user_map` default to None
+    for any caller that has not resolved anything yet -- every id then reads
+    as "not us, name unknown", the honest answer before a session exists at
+    all (see service.py's _expected_fleet_keys, which calls fleet_rows() with
+    neither). Anything that is not actually a list in connectedUserIds
+    (absent, or a shape Talk2M has never been observed to send) becomes [],
+    the same "no news" value as an empty list, rather than raising.
     """
     users = info.get("connectedUserIds")
-    return list(users) if isinstance(users, (list, tuple)) else []
+    ids = list(users) if isinstance(users, (list, tuple)) else []
+    return [_holder(user_id, my_id, user_map) for user_id in ids]
+
+
+def _all_connected_user_ids(startup):
+    """Every id that appears in connectedUserIds anywhere in this fleet, deduplicated.
+
+    Not every user on the account -- User.getInfos is only ever asked about
+    ids that actually show up holding a device: usually none, sometimes a
+    handful, never the whole account's user list (see this task and
+    _fetch_users below). Reads the same DeviceConnectionInfos fleet_rows()
+    itself reads, so the set this returns is exactly the set fleet_rows()
+    will need names for.
+    """
+    ids = set()
+    for info in (startup.get("DeviceConnectionInfos") or []):
+        if not isinstance(info, dict):
+            continue
+        users = info.get("connectedUserIds")
+        if isinstance(users, (list, tuple)):
+            ids.update(users)
+    return ids
+
+
+def _fetch_users(api, user_ids):
+    """Best-effort UserInfo for exactly `user_ids`, keyed by id ->
+    {"userName", "fullName"} -- the only two fields _display_name reads.
+
+    Deliberately narrower than the UserInfo Talk2M actually returns: `email`
+    and everything else on it never enters this map, let alone a fleet row
+    that travels to a browser -- see this task's privacy note and
+    DirectBackend._ensure_users' own docstring. Same contract as
+    _fetch_firmware/_fetch_log_categories: role-gated like everything else
+    this account may not be an admin for (whether THIS account can read user
+    info at all is untested), one job, and no per-key fault slot to fall into
+    -- so ANY failure (a fault, a shape Talk2M has never been observed to
+    send) degrades to {}, never raises. An empty user_ids skips the call
+    entirely, same as _fetch_firmware does for an empty device list.
+    """
+    if not user_ids:
+        return {}
+    try:
+        infos = api._call(api.api("User").getInfos, api.token, list(user_ids))
+        result = {}
+        for entry in infos or []:
+            if isinstance(entry, dict) and entry.get("id") is not None:
+                result[entry["id"]] = {"userName": entry.get("userName"),
+                                       "fullName": entry.get("fullName")}
+        return result
+    except Exception:
+        return {}
 
 
 def _unknown_firmware_status():
@@ -178,15 +284,20 @@ def _fetch_firmware(api, device_ids, language="en"):
         return {}
 
 
-def fleet_rows(startup, firmware_map=None):
-    """StartupInfo (+ an optional firmware map from _fetch_firmware) -> the fleet
-    as both front-ends want to show it.
+def fleet_rows(startup, firmware_map=None, my_id=None, user_map=None):
+    """StartupInfo (+ optional firmware/holder info) -> the fleet as every
+    front end wants to show it.
 
-    `firmware_map` is None for any caller that has not fetched firmware at all --
-    every existing caller before this field existed, and fleet_rows() itself when
-    called with just one argument (service.py's _expected_fleet_keys, in particular,
-    relies on this to still produce the full, current key set from a synthetic
-    StartupInfo with no firmware fetch behind it at all).
+    `firmware_map` is an optional map from _fetch_firmware. `my_id`/`user_map`
+    are this session's own user id and the id -> {"userName", "fullName"} map
+    from _fetch_users (see DirectBackend._ensure_users); together they are
+    what `_connected_users` needs to turn each row's raw connectedUserIds into
+    holder dicts (id, name, isMe -- see `_holder`). All three default to None
+    for any caller that has not fetched them at all -- every existing caller
+    before firmware/holder resolution existed, and fleet_rows() itself when
+    called with just one argument (service.py's _expected_fleet_keys, in
+    particular, relies on this to still produce the full, current key set
+    from a synthetic StartupInfo with nothing fetched behind it at all).
     """
     connections = {c["deviceId"]: c
                    for c in (startup.get("DeviceConnectionInfos") or [])}
@@ -204,7 +315,7 @@ def fleet_rows(startup, firmware_map=None):
             "vpnIp": info.get("vpnIp"),
             "status": STATUS_NAMES.get(info.get("connectionStatus"), "unknown"),
             "lastSeen": _last_seen(info.get("lastStatusDate")),
-            "connectedUsers": _connected_users(info),
+            "connectedUsers": _connected_users(info, my_id, user_map),
             "firmware": firmware,
             "firmwareStatus": firmware_status,
         })
@@ -458,6 +569,14 @@ class DirectBackend(Backend):
         # fetched yet; a list (possibly [], on a role-gated refusal -- see
         # _fetch_log_categories) once it has been.
         self._log_categories = None
+        # Same lifecycle again, for the ids that show up in connectedUsers:
+        # which of them need a name is fixed by the DeviceConnectionInfos
+        # snapshot fleet_rows() already reads off self._api.startup, so this is
+        # resolved once, lazily, and dropped by login()/logout(). None = not
+        # fetched yet; a dict (possibly {}, on a role-gated refusal, or simply
+        # because nobody has anything connected -- see _fetch_users) once it
+        # has been.
+        self._users = None
         self._sampler = stats_module.Sampler()
         # The daemon shares one DirectBackend across every client thread, and
         # Sampler.sample() mutates its baseline (self._last) without any
@@ -490,7 +609,8 @@ class DirectBackend(Backend):
                 # Re-attach. Replacing the session would orphan the tunnel it holds:
                 # openvpn still running, routes still installed, and Talk2M never
                 # told to disconnect the device.
-                return LoginResult("ok", fleet_rows(self._api.startup, self._ensure_firmware()),
+                return LoginResult("ok", fleet_rows(self._api.startup, self._ensure_firmware(),
+                                                    self._api.user_id, self._ensure_users()),
                                    None, self._api.user_id)
             raise Talk2MError(
                 "a tunnel is already up as %s" % self._user,
@@ -502,19 +622,23 @@ class DirectBackend(Backend):
             # Logging in again would just overwrite self._api.token, leaking the old
             # one against the account's session quota instead of closing it first.
             self._api.logout()
-        # A fresh login invalidates any firmware this backend cached for whoever
-        # was logged in before -- reachable above (the "went idle on its own"
-        # branch just above logs a *different* account back in without ever
-        # going through logout(), which is the usual place this gets cleared).
+        # A fresh login invalidates any firmware/users this backend cached for
+        # whoever was logged in before -- reachable above (the "went idle on
+        # its own" branch just above logs a *different* account back in
+        # without ever going through logout(), which is the usual place this
+        # gets cleared).
         self._firmware = None
         self._log_categories = None
+        self._users = None
         info = self._api.login(user, password, account, sms_code=sms_code, send_sms=send_sms)
         two_step = info.get("twoStepAuthenticationInfo")
         if two_step:
             return LoginResult("two_step_required", [], two_step)
         self._account, self._user = account, user
         self._session = self._session_factory(self._api, on_event=self._emit)
-        return LoginResult("ok", fleet_rows(info, self._ensure_firmware()), user_id=self._api.user_id)
+        return LoginResult("ok", fleet_rows(info, self._ensure_firmware(),
+                                            self._api.user_id, self._ensure_users()),
+                           user_id=self._api.user_id)
 
     def _require_session(self):
         if self._session is None:
@@ -535,9 +659,27 @@ class DirectBackend(Backend):
             self._firmware = _fetch_firmware(self._api, device_ids)
         return self._firmware
 
+    def _ensure_users(self):
+        """This session's id -> {"userName", "fullName"} map, resolving once
+        if nobody has yet.
+
+        Only the ids that appear in connectedUserIds anywhere in this fleet's
+        DeviceConnectionInfos are ever asked for (see _all_connected_user_ids)
+        -- usually none, sometimes a handful, never the whole account's user
+        list, and never `email` (see _fetch_users). Cached for the life of the
+        session, same lifecycle as _ensure_firmware/_ensure_log_categories:
+        login() and logout() are what reset self._users to None again, not
+        this method.
+        """
+        if self._users is None:
+            ids = _all_connected_user_ids(self._api.startup or {})
+            self._users = _fetch_users(self._api, ids)
+        return self._users
+
     def fleet(self):
         self._require_session()
-        return fleet_rows(self._api.startup, self._ensure_firmware())
+        return fleet_rows(self._api.startup, self._ensure_firmware(),
+                          self._api.user_id, self._ensure_users())
 
     # -- the device logbook
 
@@ -633,9 +775,10 @@ class DirectBackend(Backend):
         self._session = None
         # Invalidated, not carried into whatever session comes next -- a fresh
         # login() re-fetches rather than handing a new (possibly different)
-        # account a stranger's firmware map, or a stranger's log categories.
+        # account a stranger's firmware map, log categories, or holder names.
         self._firmware = None
         self._log_categories = None
+        self._users = None
 
     def release(self):
         # This session belongs to this process; nobody else could use it once we
@@ -643,6 +786,23 @@ class DirectBackend(Backend):
         # it against the account's session quota.
         self.logout()
 
+
+# This session's own Talk2M user id in fake mode -- matches the user_id every
+# FakeBackend.login() call below returns, and is what OVEN-12's own
+# connectedUsers entry (see FAKE_DEVICES) resolves "isMe" True against, so the
+# "held by us" case has something real to render.
+FAKE_USER_ID = 77
+
+# Stands in for what a real User.getInfos(token, [ids]) would answer for the
+# ids that show up in FAKE_DEVICES' connectedUsers (see backend._fetch_users)
+# -- userName/fullName only, the same two fields _fetch_users itself ever
+# keeps; no email here either. 93841 (LINE-3's holder) is deliberately left
+# out: its name must stay unresolved, so the "Talk2M never told us who that
+# is" path renders in the CLI and the GUI without needing a fault injected.
+FAKE_USER_DIRECTORY = {
+    FAKE_USER_ID: {"userName": "adk", "fullName": "Ann De Keyser"},
+    58204: {"userName": "jpeeters", "fullName": "Jan Peeters"},
+}
 
 FAKE_DEVICES = [
     # lastSeenAge is in seconds, relative to __init__'s clock reading (self._clock),
@@ -652,8 +812,16 @@ FAKE_DEVICES = [
     # resolved to an ISO string once, at construction, and held fixed after that --
     # a real backend's lastSeen is only as fresh as the last login's StartupInfo
     # snapshot, so two fleet() calls a moment apart must agree exactly.
-    # connectedUsers is left non-empty on one device so the "someone else has this
-    # open" case has something to render.
+    #
+    # connectedUsers spreads across the three cases a holder can be in: PUMP-7
+    # is held by someone else with a resolvable name (58204, Jan Peeters --
+    # see FAKE_USER_DIRECTORY), OVEN-12 is held by us (FAKE_USER_ID, so its
+    # isMe comes back True), and LINE-3 is held by an id FAKE_USER_DIRECTORY
+    # deliberately does not name, so "unknown holder" has something real to
+    # render too. MACHINE-042 and DRYER-2 stay free -- MACHINE-042 in
+    # particular, since it is the device most existing tests connect() to,
+    # and a device already "held" would be a confusing thing to also connect
+    # to in a demo.
     #
     # firmware/firmwareStatus mirror what _fetch_firmware would hand fleet_rows()
     # after a real pair of Firmwares calls -- status is DeviceFirmwareStatus's own
@@ -676,12 +844,12 @@ FAKE_DEVICES = [
                                               "securityUpgradeAvailable": True}},
     {"id": 3, "name": "LINE-3", "sn": "1811-0007", "description": "Packaging",
      "lanIp": "192.168.3.1", "subnetMask": "255.255.255.0", "online": True,
-     "lastSeenAge": 45, "connectedUsers": [],
+     "lastSeenAge": 45, "connectedUsers": [93841],
      "firmware": "13.2s0", "firmwareStatus": {"status": 1, "statusText": "Up to date",
                                               "securityUpgradeAvailable": False}},
     {"id": 4, "name": "OVEN-12", "sn": "2001-0114", "description": "Curing oven",
      "lanIp": "192.168.12.1", "subnetMask": "255.255.255.0", "online": True,
-     "lastSeenAge": 4 * 3600, "connectedUsers": [],
+     "lastSeenAge": 4 * 3600, "connectedUsers": [FAKE_USER_ID],
      "firmware": None, "firmwareStatus": {"status": None, "statusText": None,
                                           "securityUpgradeAvailable": None}},
     # Deliberately on a network a laptop is likely to be on, so the host-route
@@ -829,7 +997,7 @@ class FakeBackend(Backend):
             if (account, user) == (self._account, self._user):
                 # Re-attach, mirroring DirectBackend: replacing what we're
                 # holding would orphan the simulated tunnel.
-                return LoginResult("ok", self.fleet(), user_id=77)
+                return LoginResult("ok", self.fleet(), user_id=FAKE_USER_ID)
             raise Talk2MError(
                 "a tunnel is already up as %s" % self._user,
                 fault=Fault(None, "SessionBusy", "a tunnel is already up as %s" % self._user,
@@ -843,7 +1011,7 @@ class FakeBackend(Backend):
             })
         self._logged_in = True
         self._account, self._user = account, user
-        return LoginResult("ok", self.fleet(), user_id=77)
+        return LoginResult("ok", self.fleet(), user_id=FAKE_USER_ID)
 
     def _require_login(self):
         if not self._logged_in:
@@ -869,7 +1037,8 @@ class FakeBackend(Backend):
                 "vpnIp": "10.219.12.30" if connected else None,
                 "status": "online" if device["online"] else "offline",
                 "lastSeen": device.get("lastSeen"),
-                "connectedUsers": list(device.get("connectedUsers") or []),
+                "connectedUsers": [_holder(uid, FAKE_USER_ID, FAKE_USER_DIRECTORY)
+                                  for uid in (device.get("connectedUsers") or [])],
                 "firmware": device.get("firmware"),
                 "firmwareStatus": dict(device.get("firmwareStatus") or _unknown_firmware_status()),
             })

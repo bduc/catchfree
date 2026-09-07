@@ -297,6 +297,36 @@ def format_firmware(row):
     return ("!" + version) if status.get("securityUpgradeAvailable") else version
 
 
+def format_holders(row):
+    """`connectedUsers` (a list of backend._holder() dicts) -> one short field:
+    free / ours / someone else's.
+
+    "-" when nobody has the device open, or when the row predates the key
+    entirely (a stale daemon's fleet_rows(), same tolerance format_firmware
+    and format_last_seen already have). "you" when this session's own user is
+    one of the holders -- decided by the holder's own `isMe`, which backend.py
+    already decided by comparing ids, never by comparing names, so this
+    function does not need to and must not repeat that comparison itself.
+    Otherwise the first holder's name, or "user <id>" when Talk2M's own
+    UserInfo could not be resolved for it (see backend._fetch_users) -- never
+    a blank, and never a guessed name. A second (or third...) holder is
+    folded into a trailing "+N" rather than listed out: connectDevice is
+    exclusive per Talk2M user, so more than one holder at a time is the
+    unusual case, and this is a summary for a fixed-width table, not a full
+    accounting (`dump` is that). When one of several holders is us, "you"
+    still wins the headline -- the fact this session already has the device
+    is more actionable than naming whoever else also shows up connected.
+    """
+    holders = row.get("connectedUsers") or []
+    if not holders:
+        return "-"
+    mine = next((h for h in holders if h.get("isMe")), None)
+    headline = mine or holders[0]
+    label = "you" if headline.get("isMe") else (headline.get("name") or "user %s" % headline.get("id"))
+    extra = len(holders) - 1
+    return label if extra <= 0 else "%s +%d" % (label, extra)
+
+
 def format_table(header, rows, right=()):
     """Lay a table out to fit its own contents. Yields finished lines.
 
@@ -347,11 +377,20 @@ def cmd_list(backend, args):
     # firmware fields at all -- see format_firmware's own docstring -- still
     # lines the two live columns up the same way it always has.
     fleet = backend.fleet()
-    header = ("id", "name", "vpn ip", "lan", "firmware", "status", "last seen")
+    # held by trails every other column, appended rather than interleaved
+    # among the "what it is doing right now" group (status/last seen) it
+    # otherwise belongs with: it is the newest field here, and appending it
+    # keeps every adjacency already documented above (firmware next to
+    # status, status next to last seen) intact for a daemon whose
+    # fleet_rows() predates connectedUsers holder objects, or the whole key,
+    # entirely -- format_holders() already tolerates both, same as
+    # format_firmware/format_last_seen do for their own fields.
+    header = ("id", "name", "vpn ip", "lan", "firmware", "status", "last seen", "held by")
     rows = [(row["id"], row["name"], row.get("vpnIp") or "-", format_lan(row),
              format_firmware(row),
              "?" if row["status"] == "unknown" else row["status"],
-             format_last_seen(row.get("lastSeen")))
+             format_last_seen(row.get("lastSeen")),
+             format_holders(row))
             for row in fleet]
     for line in format_table(header, rows, right={0}):
         print(line)

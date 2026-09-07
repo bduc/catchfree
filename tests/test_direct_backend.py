@@ -262,16 +262,41 @@ class FleetRowsTests(unittest.TestCase):
         self.assertEqual(self._one_row({})["connectedUsers"], [])
         self.assertEqual(self._one_row({"connectedUserIds": None})["connectedUsers"], [])
 
-    def test_connected_users_is_carried_through_raw(self):
-        # fleet_rows must not try to work out "is that me" -- that belongs to
-        # whichever front-end is holding the session's own user id.
+    def test_connected_users_become_holder_dicts(self):
+        # Without my_id/user_map (both default to None -- the state before any
+        # session exists at all) every id reads as "not us, name unknown".
         row = self._one_row({"connectedUserIds": [12, 47]})
-        self.assertEqual(row["connectedUsers"], [12, 47])
+        self.assertEqual(row["connectedUsers"], [
+            {"id": 12, "name": None, "isMe": False},
+            {"id": 47, "name": None, "isMe": False},
+        ])
+
+    def test_holders_resolve_names_and_is_me_when_given(self):
+        startup = {
+            "deviceInfos": [{"id": 1, "name": "MACHINE-042"}],
+            "DeviceConnectionInfos": [
+                {"deviceId": 1, "connectedUserIds": [77, 12]}],
+        }
+        row = fleet_rows(startup, my_id=77,
+                         user_map={77: {"fullName": "Ann De Keyser"}})[0]
+        by_id = {h["id"]: h for h in row["connectedUsers"]}
+        self.assertEqual(by_id[77], {"id": 77, "name": "Ann De Keyser", "isMe": True})
+        # 12 was never in user_map: unresolved, and NOT us.
+        self.assertEqual(by_id[12], {"id": 12, "name": None, "isMe": False})
 
     def test_a_malformed_connected_users_does_not_raise(self):
         for bogus in (42, "not-a-list", {"nested": "dict"}):
             row = self._one_row({"connectedUserIds": bogus})
             self.assertEqual(row["connectedUsers"], [])
+
+    def test_an_unhashable_item_inside_connected_users_does_not_raise(self):
+        # A shape Talk2M has never been observed to send -- a list or dict as
+        # one of connectedUserIds' own entries -- but the same "degrade, do
+        # not raise" rule applies here as everywhere else in this module.
+        row = self._one_row({"connectedUserIds": [77, ["bogus"]]})
+        by_id = {repr(h["id"]): h for h in row["connectedUsers"]}
+        self.assertEqual(by_id["77"], {"id": 77, "name": None, "isMe": False})
+        self.assertIsNone(by_id["['bogus']"]["name"])
 
     def test_every_row_has_both_new_keys_even_with_no_connection_info_at_all(self):
         # A device Talk2M lists with no DeviceConnectionInfos entry at all --
@@ -664,6 +689,171 @@ class FirmwareTests(unittest.TestCase):
         self.assertNotIn("upgradeFirmware(", inspect.getsource(backend_module))
 
 
+STARTUP_WITH_HOLDERS = {
+    "token": "tok",
+    "loggedUserInfo": {"id": 77},
+    "accountPublicInfo": {"name": "Acme"},
+    "deviceInfos": [
+        {"id": 1, "name": "MACHINE-042", "sn": "1904-0031",
+         "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"},
+        {"id": 2, "name": "PUMP-7", "sn": "1904-0032",
+         "lanIp": "192.168.7.1", "subnetMask": "255.255.255.0"},
+    ],
+    "DeviceConnectionInfos": [
+        {"deviceId": 1, "vpnIp": None, "connectionStatus": 3, "connectedUserIds": [77]},
+        {"deviceId": 2, "vpnIp": None, "connectionStatus": 3, "connectedUserIds": [58204, 90210]},
+    ],
+}
+
+
+class UserFakeApi(FakeApi):
+    """FakeApi plus a controllable User.getInfos double, for the holder-name tests.
+
+    Same convention as FirmwareFakeApi/LogFakeApi above: `api()` returns self,
+    `_call(fn, *args)` just runs it, and every call is recorded so the
+    "requested once, only for ids that actually appear" tests can assert on it
+    exactly.
+    """
+
+    def __init__(self, response=None, user_infos=None, fail=False):
+        super().__init__(response)
+        self.user_infos = user_infos if user_infos is not None else []
+        self.fail = fail
+        self.calls = []
+
+    def api(self, remote_class):
+        assert remote_class == "User", remote_class
+        return self
+
+    @staticmethod
+    def _call(fn, *args):
+        return fn(*args)
+
+    def getInfos(self, token, user_ids):
+        self.calls.append((token, list(user_ids)))
+        if self.fail:
+            raise Talk2MError("Access denied.", fault=Fault(1002, "AccessDenied",
+                                                            "Access denied.", "", ""))
+        return self.user_infos
+
+
+def make_user_backend(response=None, **kwargs):
+    api = UserFakeApi(response=response, **kwargs)
+    backend = DirectBackend(api_factory=lambda server: api)
+    return backend, api
+
+
+class HolderTests(unittest.TestCase):
+    """DirectBackend's holder-name resolution: fetched once per session, only
+    for ids that actually appear in connectedUsers across the fleet, degrades
+    to an unknown name (never a blank, never a guess) on any failure, and
+    "is this us" is decided by id, never by name.
+    """
+
+    def test_only_ids_that_appear_in_connected_users_are_requested(self):
+        backend, api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 77, "userName": "adk", "fullName": "Ann De Keyser"},
+                       {"id": 58204, "userName": "jpeeters", "fullName": "Jan Peeters"}])
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(set(api.calls[0][1]), {77, 58204, 90210})
+
+    def test_names_resolve_from_the_batched_answer(self):
+        backend, _api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 58204, "userName": "jpeeters", "fullName": "Jan Peeters"}])
+        result = backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in result.fleet}
+        pump = {h["id"]: h for h in rows["PUMP-7"]["connectedUsers"]}
+        self.assertEqual(pump[58204]["name"], "Jan Peeters")
+
+    def test_an_unresolvable_id_keeps_its_id_and_reports_an_unknown_name(self):
+        # 90210 is in connectedUserIds but User.getInfos never mentions it.
+        backend, _api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 58204, "userName": "jpeeters", "fullName": "Jan Peeters"}])
+        result = backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in result.fleet}
+        pump = {h["id"]: h for h in rows["PUMP-7"]["connectedUsers"]}
+        self.assertIsNone(pump[90210]["name"])
+        self.assertEqual(pump[90210]["id"], 90210)
+        self.assertFalse(pump[90210]["isMe"])
+
+    def test_is_me_is_decided_by_id_not_by_name(self):
+        # An id that matches my_id is us even with a name that looks nothing
+        # like "me"; an id that does not match is never us, no matter what
+        # its name says.
+        backend, _api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 77, "userName": "someone-else-entirely",
+                        "fullName": "Someone Else Entirely"}])
+        result = backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in result.fleet}
+        machine = {h["id"]: h for h in rows["MACHINE-042"]["connectedUsers"]}
+        self.assertTrue(machine[77]["isMe"])
+        self.assertEqual(machine[77]["name"], "Someone Else Entirely")
+
+    def test_fetched_once_per_session_not_once_per_fleet_call(self):
+        backend, api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 77, "userName": "adk", "fullName": "Ann De Keyser"}])
+        backend.login("Acme", "bob", "hunter2")  # already populates the cache
+        backend.fleet()
+        backend.fleet()
+        backend.fleet()
+        self.assertEqual(len(api.calls), 1)
+
+    def test_no_connected_users_at_all_skips_the_call_entirely(self):
+        backend, api = make_user_backend(response={
+            "token": "tok", "loggedUserInfo": {"id": 77},
+            "accountPublicInfo": {"name": "Acme"},
+            "deviceInfos": [{"id": 1, "name": "MACHINE-042"}],
+            "DeviceConnectionInfos": [],
+        })
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(api.calls, [])
+
+    def test_the_cache_is_dropped_on_logout(self):
+        backend, api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 77, "userName": "adk", "fullName": "Ann De Keyser"}])
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(len(api.calls), 1)
+        backend.logout()
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(len(api.calls), 2,
+                         "logging back in must re-fetch, not reuse a stale cache")
+
+    def test_a_faulting_getInfos_leaves_the_fleet_intact(self):
+        backend, _api = make_user_backend(response=STARTUP_WITH_HOLDERS, fail=True)
+        result = backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in result.fleet}
+        self.assertEqual(len(result.fleet), 2, "a getInfos fault must not drop a device")
+        pump = {h["id"]: h for h in rows["PUMP-7"]["connectedUsers"]}
+        self.assertIsNone(pump[58204]["name"])
+        self.assertIsNone(pump[90210]["name"])
+        self.assertEqual(pump[58204]["id"], 58204)
+        self.assertEqual(rows["MACHINE-042"]["status"], "online")
+
+    def test_email_never_enters_the_cache(self):
+        # A fleet row travels to a browser; email is not needed to answer "who
+        # has this open" and must never be one of the fields kept off UserInfo.
+        backend, _api = make_user_backend(
+            response=STARTUP_WITH_HOLDERS,
+            user_infos=[{"id": 77, "userName": "adk", "fullName": "Ann De Keyser",
+                        "email": "ann@example.test"}])
+        backend.login("Acme", "bob", "hunter2")
+        self.assertNotIn("email", backend._ensure_users()[77])
+
+    def test_the_only_call_this_test_class_makes_is_getInfos(self):
+        import inspect
+        import re
+        from catchfree import backend as backend_module
+        found = set(re.findall(r'"User"\)\.(\w+)', inspect.getsource(backend_module)))
+        self.assertEqual(found, {"getInfos"})
+
+
 class LogFakeApi(FakeApi):
     """FakeApi plus Device.getLogLines / Device.addLogLine / Informations.getLogCategoryList.
 
@@ -912,6 +1102,7 @@ class DeviceLogWriteTests(unittest.TestCase):
             ("Informations", "getLogCategoryList"),
             ("Device", "getLogLines"),
             ("Device", "addLogLine"),
+            ("User", "getInfos"),
         })
 
 

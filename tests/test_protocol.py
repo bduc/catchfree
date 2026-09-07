@@ -121,6 +121,16 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(calls[0][1][0]["smsCode"], "123456")
         self.assertTrue(calls[0][1][2]["sendSmsToPrimaryPhone"])
 
+    def test_user_id_comes_from_logged_user_info_id_not_a_second_source(self):
+        # LoginResult.user_id (see backend.py) and Talk2M.user_id both trace
+        # back to exactly StartupInfo.loggedUserInfo.id -- there is no second,
+        # independent source of "who am I" anywhere in this client (this is
+        # also how backend.py resolves connectedUsers' own "isMe").
+        startup = dict(STARTUP, loggedUserInfo={"id": 99012, "userName": "someone"})
+        api, _calls, _urls = make_api({"Session.startAndGetInfoWithSecondStep": startup})
+        api.login("bob", "hunter2", "Acme")
+        self.assertEqual(api.user_id, 99012)
+
     def test_faults_become_translated_catchfree_errors(self):
         fault = xmlrpc.client.Fault(1050, "Incorrect Login")
         api, _calls, _urls = make_api({"Session.startAndGetInfoWithSecondStep": fault})

@@ -79,7 +79,8 @@ class LastSeenAndConnectedUsersTests(ServiceBackendTestCase):
     def test_connected_users_values_survive_intact(self):
         self.backend.login("Acme", "bob", "hunter2")
         rows = {row["name"]: row for row in self.backend.fleet()}
-        self.assertEqual(rows["PUMP-7"]["connectedUsers"], [58204])
+        self.assertEqual(rows["PUMP-7"]["connectedUsers"],
+                         [{"id": 58204, "name": "Jan Peeters", "isMe": False}])
         self.assertEqual(rows["MACHINE-042"]["connectedUsers"], [])
 
     def test_a_last_seen_value_parses_back_to_the_same_instant(self):
@@ -124,6 +125,56 @@ class FirmwareTests(ServiceBackendTestCase):
         rows = {row["name"]: row for row in self.backend.fleet()}
         self.assertIsNone(rows["OVEN-12"]["firmware"])
         self.assertIsNone(rows["OVEN-12"]["firmwareStatus"]["status"])
+
+
+class HolderTests(ServiceBackendTestCase):
+    """connectedUsers' holder shape (backend._holder: id/name/isMe) must
+    survive the daemon socket round trip exactly as FakeBackend produces it --
+    the free/us/named/unresolvable spread canned in backend.FAKE_DEVICES.
+    """
+
+    def test_a_free_device_has_no_holders(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertEqual(rows["MACHINE-042"]["connectedUsers"], [])
+
+    def test_a_named_holder_survives_the_socket(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertEqual(rows["PUMP-7"]["connectedUsers"],
+                         [{"id": 58204, "name": "Jan Peeters", "isMe": False}])
+
+    def test_a_holder_that_is_us_survives_the_socket(self):
+        from catchfree.backend import FAKE_USER_ID
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        holders = rows["OVEN-12"]["connectedUsers"]
+        self.assertEqual(len(holders), 1)
+        self.assertEqual(holders[0]["id"], FAKE_USER_ID)
+        self.assertTrue(holders[0]["isMe"])
+        self.assertIsNotNone(holders[0]["name"])
+
+    def test_an_unresolvable_holder_survives_the_socket(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        holders = rows["LINE-3"]["connectedUsers"]
+        self.assertEqual(len(holders), 1)
+        self.assertIsNone(holders[0]["name"])
+        self.assertFalse(holders[0]["isMe"])
+
+    def test_holder_shape_matches_a_direct_fake(self):
+        # Shape parity across the backends this task requires: what crosses
+        # the socket must be exactly what a FakeBackend in this same process
+        # would have produced.
+        self.backend.login("Acme", "bob", "hunter2")
+        direct = FakeBackend()
+        direct.login("Acme", "bob", "hunter2")
+        service_rows = {row["name"]: row for row in self.backend.fleet()}
+        direct_rows = {row["name"]: row for row in direct.fleet()}
+        self.assertEqual(service_rows["PUMP-7"]["connectedUsers"],
+                         direct_rows["PUMP-7"]["connectedUsers"])
+        self.assertEqual(service_rows["OVEN-12"]["connectedUsers"],
+                         direct_rows["OVEN-12"]["connectedUsers"])
 
 
 class ErrorTests(ServiceBackendTestCase):

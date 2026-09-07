@@ -160,6 +160,46 @@ class FormatFirmwareTests(unittest.TestCase):
         self.assertEqual(cli.format_firmware({"id": 1, "name": "OLD"}), "-")
 
 
+class FormatHoldersTests(unittest.TestCase):
+    """cli.format_holders: connectedUsers (a list of backend._holder() dicts)
+    -> one short column: free / ours / someone else's.
+    """
+
+    def test_no_holders_is_a_dash(self):
+        self.assertEqual(cli.format_holders({"connectedUsers": []}), "-")
+
+    def test_a_row_that_predates_the_key_is_a_dash(self):
+        # Same tolerance format_firmware/format_last_seen already have for a
+        # daemon whose fleet_rows() predates a field entirely.
+        self.assertEqual(cli.format_holders({"id": 1, "name": "OLD"}), "-")
+
+    def test_our_own_holder_reads_you(self):
+        row = {"connectedUsers": [{"id": 77, "name": "Ann De Keyser", "isMe": True}]}
+        self.assertEqual(cli.format_holders(row), "you")
+
+    def test_a_named_holder_shows_the_name_not_the_id(self):
+        row = {"connectedUsers": [{"id": 58204, "name": "Jan Peeters", "isMe": False}]}
+        self.assertEqual(cli.format_holders(row), "Jan Peeters")
+
+    def test_an_unresolved_holder_shows_the_id_never_a_blank_or_a_guess(self):
+        row = {"connectedUsers": [{"id": 93841, "name": None, "isMe": False}]}
+        self.assertEqual(cli.format_holders(row), "user 93841")
+
+    def test_a_second_holder_is_folded_into_a_count(self):
+        row = {"connectedUsers": [
+            {"id": 58204, "name": "Jan Peeters", "isMe": False},
+            {"id": 12, "name": None, "isMe": False},
+        ]}
+        self.assertEqual(cli.format_holders(row), "Jan Peeters +1")
+
+    def test_is_me_wins_the_headline_over_a_co_holder(self):
+        row = {"connectedUsers": [
+            {"id": 58204, "name": "Jan Peeters", "isMe": False},
+            {"id": 77, "name": "Ann De Keyser", "isMe": True},
+        ]}
+        self.assertEqual(cli.format_holders(row), "you +1")
+
+
 class CredentialTests(unittest.TestCase):
     def test_file_is_read(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -198,7 +238,7 @@ class ListOutputTests(unittest.TestCase):
         # The header names and their order are the contract; the widths are
         # not, because the table is laid out to fit whatever the fleet holds.
         self.assertEqual(lines[0].split(),
-                         "id name vpn ip lan firmware status last seen".split())
+                         "id name vpn ip lan firmware status last seen held by".split())
         self.assertTrue(any("MACHINE-042" in line for line in lines))
 
     def test_list_marks_a_pending_security_upgrade_distinctly_from_one_with_none(self):
@@ -228,7 +268,9 @@ class ListOutputTests(unittest.TestCase):
             ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 0)
         line = [l for l in out.splitlines() if "MACHINE-042" in l][0]
-        self.assertRegex(line.split()[-1], r"^\d+m$")
+        # -1 is now "held by" (MACHINE-042 is free -- see the held-by test
+        # below); last seen is the column just before it.
+        self.assertRegex(line.split()[-2], r"^\d+m$")
 
     def test_list_shows_a_dash_for_a_device_with_no_last_seen(self):
         # DRYER-2 is canned with lastSeenAge=None -- Talk2M does not guarantee
@@ -237,7 +279,22 @@ class ListOutputTests(unittest.TestCase):
             ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 0)
         line = [l for l in out.splitlines() if "DRYER-2" in l][0]
-        self.assertEqual(line.split()[-1], "-")
+        # -1 is "held by" (DRYER-2 is free, also "-" -- see the held-by test
+        # below); last seen is the column just before it.
+        self.assertEqual(line.split()[-2], "-")
+
+    def test_list_held_by_column_distinguishes_free_ours_and_someone_elses(self):
+        # backend.FAKE_DEVICES: MACHINE-042 is free, OVEN-12 is held by us,
+        # PUMP-7 is held by a named colleague, LINE-3 by an unresolvable id.
+        code, out, _err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertEqual(code, 0)
+        lines = out.strip().splitlines()[1:]
+        by_name = {line.split()[1]: line for line in lines}
+        self.assertTrue(by_name["MACHINE-042"].endswith(" -"))
+        self.assertTrue(by_name["OVEN-12"].endswith(" you"))
+        self.assertTrue(by_name["PUMP-7"].rstrip().endswith("Jan Peeters"))
+        self.assertTrue(by_name["LINE-3"].rstrip().endswith("user 93841"))
 
     def test_login_notice_goes_to_stderr_so_dump_stays_pipeable(self):
         _code, out, err = self._run(
@@ -383,10 +440,12 @@ class ListRenderingTests(unittest.TestCase):
             cli.cmd_list(UnknownStatusBackend(), None)
         line = [l for l in out.getvalue().splitlines() if "MYSTERY" in l][0]
         fields = line.split()
-        self.assertEqual(fields[-2], "?", "an unknown status should render as '?'")
-        # This row's dict has no "lastSeen" key at all, not just a None value --
-        # cmd_list must tolerate a row that predates this field, not KeyError.
-        self.assertEqual(fields[-1], "-", "a row with no lastSeen key must render '-'")
+        # This row's dict has no "lastSeen"/"connectedUsers" keys at all, not
+        # just None values -- cmd_list must tolerate a row that predates both
+        # fields, not KeyError.
+        self.assertEqual(fields[-3], "?", "an unknown status should render as '?'")
+        self.assertEqual(fields[-2], "-", "a row with no lastSeen key must render '-'")
+        self.assertEqual(fields[-1], "-", "a row with no connectedUsers key must render '-'")
 
 
 class StatusTests(unittest.TestCase):

@@ -113,7 +113,8 @@ class FleetRowShapeTests(SocketTestCase):
         self.assertIn("connectedUsers", rows["MACHINE-042"])
         self.assertIsInstance(rows["MACHINE-042"]["lastSeen"], str)
         self.assertIsInstance(rows["PUMP-7"]["connectedUsers"], list)
-        self.assertEqual(rows["PUMP-7"]["connectedUsers"], [58204])
+        self.assertEqual(rows["PUMP-7"]["connectedUsers"],
+                         [{"id": 58204, "name": "Jan Peeters", "isMe": False}])
         self.assertIsNone(rows["DRYER-2"]["lastSeen"])
 
     def test_firmware_and_firmware_status_cross_the_socket_as_plain_json(self):
