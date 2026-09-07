@@ -256,6 +256,22 @@ select {
 
 select:hover { border-color: var(--text-dim); }
 
+textarea {
+  font-family: inherit;
+  font-size: var(--fs-body);
+  color: var(--text);
+  background: var(--bg);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--gap-s) var(--gap);
+  width: 100%;
+  resize: vertical;
+  transition: border-color var(--speed), background var(--speed);
+}
+
+textarea:hover { border-color: var(--text-dim); }
+textarea::placeholder { color: var(--text-dim); }
+
 label {
   display: grid;
   gap: var(--gap-s);
@@ -476,6 +492,21 @@ body[data-surface="main"] #main {
 .card[data-card="idle"] {
   padding-top: var(--gap-s);
   padding-bottom: var(--gap-s);
+}
+
+/* The one exception to "idle collapses to a line": a note prompt open on it
+ * (see app.js's openNotePrompt() and renderCard()'s own data-note-prompt).
+ * The extra attribute selector gives this more specificity than the plain
+ * idle rules above (four selector terms against three), so it wins over
+ * both without needing !important, and regardless of source order. */
+.card[data-card="idle"][data-note-prompt="true"] {
+  padding-top: var(--pad);
+  padding-bottom: var(--pad);
+}
+
+.card[data-card="idle"][data-note-prompt="true"] .card-more {
+  grid-template-rows: 1fr;
+  opacity: 1;
 }
 
 .card::before {
@@ -922,6 +953,80 @@ body[data-surface="main"] #main {
   text-align: center;
   color: var(--text-dim);
   font-size: var(--fs-small);
+}
+
+/* -- the per-device logbook, inside a fleet row's own detail ------------ */
+
+.device-log {
+  display: grid;
+  gap: var(--gap-s);
+}
+
+.device-log-status {
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+}
+
+.device-log-lines {
+  list-style: none;
+  margin: 0;
+  padding: var(--gap-s) var(--gap);
+  max-height: 220px;
+  overflow-y: auto;
+  display: grid;
+  gap: var(--gap-s);
+  background: var(--bg);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--radius-s);
+}
+
+.device-log-line {
+  display: grid;
+  gap: 2px;
+  padding-bottom: var(--gap-s);
+  border-bottom: var(--hair) solid var(--border);
+}
+
+.device-log-line:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.device-log-time {
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+}
+
+.device-log-text {
+  font-size: var(--fs-small);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* -- the disconnect note -------------------------------------------------- */
+
+.note-prompt {
+  display: grid;
+  gap: var(--gap-s);
+}
+
+.note-prompt textarea { min-height: 4.5em; }
+
+.note-prompt label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 220px);
+  align-items: center;
+  gap: var(--gap-s);
+}
+
+/* Deliberately not .card-note/--warn: nothing here is a warning about the
+ * tunnel or the connection, it is a plain fact about what Save is about to
+ * do. --text-dim keeps it quiet, exactly as close to the button as the task
+ * this implements asks for. */
+.note-warning {
+  font-size: var(--fs-small);
+  color: var(--text-dim);
 }
 
 /* -- log --------------------------------------------------------------- */

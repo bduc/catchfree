@@ -58,7 +58,12 @@ var API = {
                         body.sms_code, body.send_sms);
   },
   get_settings: function (bridge) { return bridge.get_settings(); },
-  set_settings: function (bridge, body) { return bridge.set_settings(body.patch); }
+  set_settings: function (bridge, body) { return bridge.set_settings(body.patch); },
+  device_log: function (bridge, body) { return bridge.device_log(body.device_id, body.limit); },
+  add_device_log: function (bridge, body) {
+    return bridge.add_device_log(body.device_id, body.message, body.categories);
+  },
+  log_categories: function (bridge) { return bridge.log_categories(); }
 };
 
 /* A readable stream shaped like the one fetch() hands back for /events:
@@ -270,14 +275,30 @@ function makeWindow(doc, clock, options) {
  * promise that does not settle until the test lets it, and so the HTTP
  * request does not answer either.
  */
+// bridge.device_log()'s own default answer, when a test does not set
+// options.deviceLog / bridge.deviceLogResult: no entries, code 0 -- the same
+// shape backend.log_block() gives a device with an empty logbook.
+function emptyDeviceLog(deviceId) {
+  return {
+    ok: true,
+    result: { deviceId: deviceId, lines: [], moreData: false, startIndex: "0", endIndex: "0",
+             code: 0, message: "" }
+  };
+}
+
 function makeBridge(options) {
   options = options || {};
   var held = [];
   var heldStats = [];
+  var heldDeviceLog = [];
   var bridge = {
-    calls: { snapshot: 0, stats: 0, logs: 0, steps: 0, connect: 0, disconnect: 0, login: 0 },
+    calls: { snapshot: 0, stats: 0, logs: 0, steps: 0, connect: 0, disconnect: 0, login: 0,
+            device_log: 0, add_device_log: 0, log_categories: 0 },
     snapshotValue: options.snapshot || null,
     statsValue: options.stats || null,
+    deviceLogResult: options.deviceLog || null,
+    addDeviceLogResult: options.addDeviceLog || null,
+    logCategoriesResult: options.logCategories || null,
     steps: function () { bridge.calls.steps++; return Promise.resolve(options.steps || STEPS.slice()); },
     logs: function () { bridge.calls.logs++; return Promise.resolve({ ok: true, rows: options.logs || [] }); },
     snapshot: function () {
@@ -313,9 +334,51 @@ function makeBridge(options) {
     get_settings: function () { return Promise.resolve({ ok: true, settings: bridge.settings || {} }); },
     set_settings: function (patch) { bridge.savedSettings = patch; return Promise.resolve({ ok: true, settings: patch }); },
 
+    // The per-device logbook (see bridge.py's own device_log/add_device_log/
+    // log_categories). deviceLogIds records every id device_log() was ever
+    // called with, in order -- what a test checking "one fetch per expand,
+    // not per row" actually asserts on.
+    deviceLogIds: [],
+    device_log: function (deviceId, limit) {
+      bridge.calls.device_log++;
+      bridge.lastDeviceLogId = deviceId;
+      bridge.deviceLogIds.push(deviceId);
+      if (bridge.holdingDeviceLog) {
+        return new Promise(function (resolve) { heldDeviceLog.push(resolve); });
+      }
+      var value = typeof bridge.deviceLogResult === "function"
+        ? bridge.deviceLogResult(deviceId, limit) : bridge.deviceLogResult;
+      return Promise.resolve(value || emptyDeviceLog(deviceId));
+    },
+    add_device_log: function (deviceId, message, categories) {
+      bridge.calls.add_device_log++;
+      bridge.lastNote = { deviceId: deviceId, message: message, categories: categories };
+      var value = typeof bridge.addDeviceLogResult === "function"
+        ? bridge.addDeviceLogResult(deviceId, message, categories) : bridge.addDeviceLogResult;
+      return Promise.resolve(value || {
+        ok: true,
+        result: { written: true, deviceId: deviceId, message: message, categories: categories || [] }
+      });
+    },
+    log_categories: function () {
+      bridge.calls.log_categories++;
+      return Promise.resolve(bridge.logCategoriesResult || { ok: true, categories: [] });
+    },
+
     // -- the knobs -------------------------------------------------------
     holding: false,
     holdingStats: false,
+    holdingDeviceLog: false,
+    holdDeviceLog: function () { bridge.holdingDeviceLog = true; },
+    releaseDeviceLog: function () {
+      bridge.holdingDeviceLog = false;
+      var waiting = heldDeviceLog.splice(0, heldDeviceLog.length);
+      waiting.forEach(function (resolve) {
+        var value = typeof bridge.deviceLogResult === "function"
+          ? bridge.deviceLogResult() : bridge.deviceLogResult;
+        resolve(value || emptyDeviceLog(bridge.lastDeviceLogId));
+      });
+    },
     hold: function () { bridge.holding = true; },
     /* Lets every held snapshot() answer, with whatever snapshotValue is by
      * then -- the daemon's reply always reflects the state at the moment it

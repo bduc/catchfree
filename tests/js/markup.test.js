@@ -85,6 +85,38 @@ test("the page satisfies the policy the server sends", function () {
   assert.doesNotMatch(harness.readWeb("style.css"), /@import|url\(\s*['\"]?https?:/i);
 });
 
+test("a device log line containing markup renders as literal text, never a node",
+  async function () {
+    // The highest-risk text this page has ever shown: free text written by
+    // other people, AND by Talk2M itself, on a page with a Python bridge one
+    // fetch away that can open VPN tunnels to real machinery. If this line
+    // were ever handed to innerHTML, <script> would run and <img onerror>
+    // would fire the moment the row opened.
+    var hostile = "2026-08-19T07:41:02 USERLOG:DEV1:USR77:LOG><script>window.__pwned = "
+      + "true;</script><img src=x onerror=\"window.__pwned = true\">";
+    var bridge = harness.makeBridge({
+      snapshot: harness.snapshot({
+        fleet: [harness.device({ id: "1001", name: "Boulangerie Lambert" })]
+      }),
+      deviceLog: { ok: true, result: { deviceId: "1001", lines: [hostile], moreData: false,
+                                       startIndex: "0", endIndex: "1", code: 0, message: "" } }
+    });
+    var app = await harness.load({ bridge: bridge });
+    app.one('#fleet-rows .row[data-id="1001"]').click();
+    await app.flush();
+
+    // Nothing ran: the sandbox's own global was never touched.
+    assert.strictEqual(app.win.__pwned, undefined);
+    // No script or img element exists anywhere in the log panel -- the text
+    // is one text node, not markup that got parsed.
+    assert.strictEqual(app.all(".device-log-lines script").length, 0);
+    assert.strictEqual(app.all(".device-log-lines img").length, 0);
+    var textCell = app.one(".device-log-text");
+    assert.ok(textCell, "the line still rendered");
+    assert.match(textCell.textContent, /<script>window\.__pwned = true;<\/script>/,
+      "the markup survives as literal characters in the text");
+  });
+
 test("the fixture is gone, and nothing refers to one", function () {
   // The file this suite used to have a whole test file about: a hand-written
   // second implementation of bridge.py, which raced the real one and won.

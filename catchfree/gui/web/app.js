@@ -49,6 +49,22 @@ var ui = {
   // one row is ever selected, and only one is ever expanded.
   selected: null,
   expanded: null,
+  // Talk2M's own per-device logbook, keyed by device id (string), fetched
+  // only when that device's row is expanded -- see loadDeviceLog(). Each
+  // entry is {status: "loading"|"ok"|"empty"|"refused", lines, error}.
+  // Never fetched for the whole fleet: with ~280 sites, that would turn one
+  // render into 280 API calls.
+  deviceLogs: {},
+  // The note prompt offered on the card after a successful disconnect --
+  // {device: {id, name}, message, category, categories, pending, error} or
+  // null. See openNotePrompt()/requestDisconnect(). Never auto-filled: a
+  // note exists because a person wrote one.
+  notePrompt: null,
+  // The account's own log categories (bridge.log_categories()), fetched
+  // once, lazily, the first time a note prompt opens, and reused after that
+  // -- null means "not asked yet", an array (possibly empty) means "asked,
+  // and this is the answer". Never a hardcoded list.
+  noteCategories: null,
   lastFail: null,   // the last "fail" event, until the next attempt starts
   lastError: null,  // the last refused connect()/disconnect(), same lifetime
   lastDevice: null, // the device of the current or most recent attempt
@@ -269,6 +285,14 @@ window.catchfree = {
   logs: function (limit) { return call("logs", { limit: limit }); },
   connect: function (deviceId) { return call("connect", { device_id: deviceId }); },
   disconnect: function () { return call("disconnect"); },
+  device_log: function (deviceId, limit) {
+    return call("device_log", { device_id: deviceId, limit: limit });
+  },
+  add_device_log: function (deviceId, message, categories) {
+    return call("add_device_log",
+      { device_id: deviceId, message: message, categories: categories || [] });
+  },
+  log_categories: function () { return call("log_categories"); },
   login: function (account, user, password, smsCode, sendSms) {
     return call("login", {
       account: account, user: user, password: password,
@@ -521,6 +545,15 @@ function renderCard(s) {
 
   card.dataset.card = kind;
   document.body.dataset.card = kind;
+  // Only in the idle kind, and only while a prompt is actually open: this is
+  // read by style.css to keep the idle card's own detail box open for the
+  // note form, overriding the collapse that box gets in every other idle
+  // render (see the CSS rule right next to the plain idle one).
+  if (kind === "idle" && ui.notePrompt) {
+    card.dataset.notePrompt = "true";
+  } else {
+    delete card.dataset.notePrompt;
+  }
 
   if (kind === "idle") {
     renderIdleCard(shell, s);
@@ -587,9 +620,14 @@ function metaText(text, mono) {
   return node("span", mono ? "card-meta mono" : "card-meta", text);
 }
 
-// 1. idle -- and this is the one that has to be a single line.
+// 1. idle -- and this is the one that has to be a single line, UNLESS a note
+// prompt is open (see openNotePrompt/requestDisconnect): then the detail box
+// that is normally collapsed to nothing carries the form instead.
 function renderIdleCard(shell, s) {
   cardLine(shell, "Not connected", metaText(identity(s)));
+  if (ui.notePrompt) {
+    shell.more.appendChild(noteForm(ui.notePrompt));
+  }
 }
 
 /* account · user · N devices: the answer to "am I looking at the right
@@ -1612,8 +1650,15 @@ function renderFleet(s) {
     ui.expanded = null;
   }
 
+  // The expanded row's own device-log entry, folded into the key: fetching
+  // it (see loadDeviceLog) mutates ui.deviceLogs, not any of the fields
+  // already above, and without this a "loading" -> "ok" transition would
+  // never trigger a rebuild -- the row set, filter, sort and both cursors
+  // are all unchanged by it.
+  var expandedLog = ui.expanded !== null ? ui.deviceLogs[String(ui.expanded)] : null;
+  var logSignature = expandedLog ? (expandedLog.status + ":" + expandedLog.lines.length) : "";
   var key = [rows.length, s.deviceCount, filter, ui.fleetFilter, ui.fleetSort, seenAvailable,
-             ui.selected, ui.expanded, s.state, connectedId,
+             ui.selected, ui.expanded, s.state, connectedId, logSignature,
              rows.length ? rows[0].id : "", rows.length ? rows[rows.length - 1].id : ""].join("|");
   if (key === ui.fleetKey) { return; }
   ui.fleetKey = key;
@@ -1716,6 +1761,8 @@ function fleetDetail(row, held) {
     wrap.appendChild(note);
   }
 
+  wrap.appendChild(deviceLogPanel(row));
+
   var blocked = connectBlocked(row.status);
   var connect = node("button", "connect-btn", "Connect");
   connect.type = "button";
@@ -1725,6 +1772,106 @@ function fleetDetail(row, held) {
     connect.title = connectReason(row);
   }
   wrap.appendChild(connect);
+  return wrap;
+}
+
+// -- the per-device logbook -----------------------------------------------
+
+/* Talk2M's own line grammar, per eCatcher's parser (PROTOCOL.md's "The
+ * per-device logbook", read off decompiled code, not off the wire, but
+ * matched against real entries from the user's own account): an ISO-8601
+ * timestamp, a space, then everything else -- category, entity, message --
+ * left exactly as sent. Only the leading timestamp is ever pulled out for
+ * display; the rest is one field, unparsed, because a grammar built on an
+ * unconfirmed format would silently mangle the one thing worth reading. A
+ * line that does not match this shape is never dropped: deviceLogLine()
+ * below falls back to rendering it whole. `s` (dotAll) so an embedded
+ * newline in a person's own note -- real accounts have them -- stays inside
+ * the captured message instead of stopping the match short. */
+var LOG_LINE_TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?) (.*)$/s;
+
+/* One line, as a list item: a dim monospace timestamp plus the rest, or --
+ * when the line does not match -- the raw text alone. textContent only, on
+ * both branches: a log line is free text written by other people and by
+ * Talk2M itself, on a page with a Python bridge one fetch away, so there is
+ * no path from its content to a DOM node other than this one. */
+function deviceLogLine(raw) {
+  var item = node("li", "device-log-line");
+  var text = typeof raw === "string" ? raw : String(raw);
+  var match = LOG_LINE_TIMESTAMP.exec(text);
+  if (match) {
+    item.appendChild(node("span", "device-log-time mono", match[1]));
+    item.appendChild(node("span", "device-log-text", match[2]));
+  } else {
+    item.appendChild(node("span", "device-log-text", text));
+  }
+  return item;
+}
+
+/* Fetches one device's logbook -- ONLY when its row is expanded, and never
+ * for the rest of the fleet: with ~280 sites, doing this on every render
+ * would turn one page load into 280 API calls. Cached in ui.deviceLogs so an
+ * unrelated re-render while the row stays open (an unrelated event, a
+ * snapshot poll) repaints from what is already in hand instead of asking
+ * again; a fresh expand asks again, on the theory that "recent activity" is
+ * worth refreshing rather than pinning to whatever the first look saw. */
+function loadDeviceLog(deviceId) {
+  var key = String(deviceId);
+  ui.deviceLogs[key] = { status: "loading", lines: [], error: null };
+  if (ui.snapshot) { renderFleet(ui.snapshot); }
+  if (!window.catchfree || typeof window.catchfree.device_log !== "function") { return; }
+  Promise.resolve(window.catchfree.device_log(deviceId)).then(function (result) {
+    // The row could have been collapsed, or a different one expanded, while
+    // this was in flight -- an answer that arrives after that must not
+    // paint over whatever the fleet is showing now.
+    if (String(ui.expanded) !== key) { return; }
+    if (result && result.ok) {
+      var lines = (result.result && result.result.lines) || [];
+      ui.deviceLogs[key] = { status: lines.length ? "ok" : "empty", lines: lines, error: null };
+    } else {
+      // Role-gated, like most of this API (see backend.py): a refusal here
+      // must not break the row, the fleet, or anything else -- it replaces
+      // only this one panel.
+      ui.deviceLogs[key] = { status: "refused", lines: [], error: (result && result.error) || null };
+    }
+    if (ui.snapshot) { renderFleet(ui.snapshot); }
+  }, function () {
+    if (String(ui.expanded) !== key) { return; }
+    ui.deviceLogs[key] = {
+      status: "refused", lines: [],
+      error: { message: "Could not reach the catchfree service.", code: null, hint: "" }
+    };
+    if (ui.snapshot) { renderFleet(ui.snapshot); }
+  });
+}
+
+/* The panel itself, inside the expanded row: three outcomes, shown
+ * distinctly, plus the quiet "still asking" state in between --
+ * loadDeviceLog() is what drives ui.deviceLogs from one to the next. */
+function deviceLogPanel(row) {
+  var wrap = node("div", "device-log");
+  wrap.appendChild(node("p", "eyebrow", "Recent activity"));
+  var entry = ui.deviceLogs[String(row.id)];
+  if (!entry || entry.status === "loading") {
+    wrap.appendChild(node("p", "device-log-status", "Loading\u2026"));
+    return wrap;
+  }
+  if (entry.status === "refused") {
+    var box = node("p", "error");
+    fillFault(box, entry.error, "Could not read this device's log.");
+    wrap.appendChild(box);
+    return wrap;
+  }
+  if (!entry.lines.length) {
+    wrap.appendChild(node("p", "device-log-status", "No entries yet."));
+    return wrap;
+  }
+  var list = node("ul", "device-log-lines");
+  for (var i = 0; i < entry.lines.length; i++) {
+    list.appendChild(deviceLogLine(entry.lines[i]));
+  }
+  wrap.appendChild(list);
   return wrap;
 }
 
@@ -1747,6 +1894,12 @@ function requestConnect(id) {
   if (row && connectBlocked(row.status)) { return Promise.resolve(); }
   if (!window.catchfree || typeof window.catchfree.connect !== "function") { return Promise.resolve(); }
   if (row) { ui.lastDevice = { id: row.id, name: row.name }; }
+  // Starting a new attempt is "navigating away" from whatever the last
+  // disconnect offered a note for -- an open prompt left over from a
+  // previous device would otherwise sit here, unrelated to what is
+  // happening now, until someone happened to notice it. Discarded, not
+  // saved: the same rule Skip and Escape already apply.
+  ui.notePrompt = null;
   var attempt = ++ui.attempt;
   // Before the call, not after it: connect() does not return for 5 to 20
   // seconds and takes the daemon's socket with it, so this is the last chance
@@ -1771,6 +1924,15 @@ function requestConnect(id) {
  * ever runs from an explicit click -- it acts on real hardware. */
 function requestDisconnect() {
   if (!window.catchfree || typeof window.catchfree.disconnect !== "function") { return Promise.resolve(); }
+  // Captured BEFORE the teardown, exactly like cli.py's cmd_disconnect: once
+  // disconnect() returns, the session is idle and status.device is gone, so
+  // this is the only place left that still knows which device a note would
+  // belong to. Read from the status the card is showing right now --
+  // status.device, falling back to ui.lastDevice the same way the
+  // connecting/disconnecting cards already do -- never guessed from the
+  // fleet, which would risk naming the wrong site.
+  var status = (ui.snapshot && ui.snapshot.status) || {};
+  var disconnectedDevice = status.device || ui.lastDevice;
   ui.attempt++;
   // Same reason as requestConnect: the teardown holds the socket for a second
   // or two, and a Cancel/Disconnect that leaves the card unchanged for that
@@ -1784,9 +1946,169 @@ function requestDisconnect() {
       // the collapsed idle line rather than on a red box nobody asked for.
       ui.lastError = null;
       ui.lastFail = null;
+      // Only when disconnect() itself succeeded (see the branch above) AND
+      // there was a device to name: never after a refusal, and never when
+      // nothing was ever captured at all -- a failed disconnect must not
+      // also look like a missed opportunity to leave a note.
+      if (disconnectedDevice && disconnectedDevice.id !== null && disconnectedDevice.id !== undefined) {
+        openNotePrompt(disconnectedDevice);
+      }
     }
     return refresh();
   });
+}
+
+// -- the disconnect note --------------------------------------------------
+
+/* Offered once, on the idle card, right after requestDisconnect() actually
+ * tears a tunnel down -- never auto-filled: eCatcher's own prompt, and the
+ * reason this exists at all, is that a note is something a PERSON wrote,
+ * never a default line ("session ended") this file would be inventing on
+ * their behalf. */
+function openNotePrompt(device) {
+  ui.notePrompt = {
+    device: { id: device.id, name: device.name || "" },
+    message: "",
+    category: "",
+    categories: ui.noteCategories || [],
+    pending: false,
+    error: null
+  };
+  render();
+  if (ui.noteCategories !== null) { return; }   // already known, or already asked once
+  if (!window.catchfree || typeof window.catchfree.log_categories !== "function") { return; }
+  var opened = ui.notePrompt;
+  Promise.resolve(window.catchfree.log_categories()).then(function (result) {
+    if (!(result && result.ok)) { return; }   // the account's own list is a nicety, never invented
+    ui.noteCategories = result.categories || [];
+    if (ui.notePrompt === opened) {
+      opened.categories = ui.noteCategories;
+      render();
+    }
+  }, function () { /* a form with no category offered is still a usable one */ });
+}
+
+/* Save writes ui.notePrompt.message to Talk2M's own logbook for the device
+ * it was opened for -- the only write this front end makes. Inert while the
+ * message is blank, checked again here and not just trusted to the button's
+ * own disabled attribute (see wire()'s delegated click handler, which is
+ * exactly the defence-in-depth cardButton()/requestConnect() already apply
+ * to the offline/disabled guard). A failure here must read as exactly that,
+ * never as a failed disconnect -- the tunnel is already down by the time
+ * this can even run -- and the typed text is never discarded: it stays in
+ * ui.notePrompt.message and is what the next Save click, or the retry it
+ * effectively is, sends again. */
+function saveNote() {
+  var prompt = ui.notePrompt;
+  if (!prompt || prompt.pending) { return; }
+  var message = prompt.message.trim();
+  if (!message) { return; }
+  if (!window.catchfree || typeof window.catchfree.add_device_log !== "function") { return; }
+  prompt.pending = true;
+  prompt.error = null;
+  render();
+  var categories = prompt.category ? [prompt.category] : [];
+  return Promise.resolve(window.catchfree.add_device_log(prompt.device.id, message, categories))
+    .then(function (result) {
+      // Skipped, or a later disconnect already replaced this prompt, while
+      // the write was in flight: nothing left here to update.
+      if (ui.notePrompt !== prompt) { return; }
+      prompt.pending = false;
+      if (result && result.ok && result.result && result.result.written) {
+        ui.notePrompt = null;
+      } else if (result && result.ok) {
+        // written: false -- bridge.py's own answer for a message it decided
+        // was blank after all. Save was inert for that case; reaching this
+        // means it happened anyway, and the text is kept exactly like any
+        // other failure to write.
+        prompt.error = { message: "The message was empty.", code: null, hint: "" };
+      } else {
+        prompt.error = (result && result.error) || { message: "Could not save the note.", code: null, hint: "" };
+      }
+      render();
+    }, function () {
+      if (ui.notePrompt !== prompt) { return; }
+      prompt.pending = false;
+      prompt.error = { message: "Could not reach the catchfree service.", code: null, hint: "" };
+      render();
+    });
+}
+
+/* Skip, and Escape (see wire()'s keydown handler), do exactly this: nothing
+ * is sent, and the draft is gone. Effortless, on purpose -- see the module's
+ * own note on why Skip is the easy action and Save the deliberate one. */
+function skipNote() {
+  ui.notePrompt = null;
+  render();
+}
+
+/* The form itself: a message, the account's own categories (never a
+ * hardcoded list -- see openNotePrompt), and the one sentence that matters
+ * more than anything else on it -- there is no way to edit or delete this
+ * afterwards. Built fresh every render from ui.notePrompt, the same rule
+ * every other control on this card already follows. */
+function noteForm(prompt) {
+  var wrap = node("div", "note-prompt");
+  var deviceName = prompt.device.name || "this device";
+
+  wrap.appendChild(node("p", "eyebrow", "Leave a note for " + deviceName + "?"));
+
+  var textarea = document.createElement("textarea");
+  textarea.name = "note-message";
+  textarea.placeholder = "What happened at this site\u2026";
+  textarea.rows = 3;
+  textarea.value = prompt.message;
+  textarea.disabled = prompt.pending;
+  wrap.appendChild(textarea);
+
+  if (prompt.categories.length) {
+    var label = document.createElement("label");
+    label.appendChild(document.createTextNode("Category"));
+    var select = document.createElement("select");
+    select.name = "note-category";
+    select.disabled = prompt.pending;
+    var blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "No category";
+    select.appendChild(blank);
+    for (var i = 0; i < prompt.categories.length; i++) {
+      var opt = document.createElement("option");
+      opt.value = prompt.categories[i];
+      opt.textContent = prompt.categories[i];
+      select.appendChild(opt);
+    }
+    select.value = prompt.category || "";
+    label.appendChild(select);
+    wrap.appendChild(label);
+  }
+
+  if (prompt.error) {
+    var box = node("p", "error");
+    fillFault(box, prompt.error, "Could not save the note.");
+    wrap.appendChild(box);
+  }
+
+  // Quiet, but plain, and closest to the button it governs: Save is the
+  // deliberate action precisely because this is true.
+  wrap.appendChild(node("p", "note-warning",
+    "Saved to " + deviceName + "\u2019s permanent Talk2M log, visible to everyone on the "
+    + "account. There is no way to edit or delete it afterwards."));
+
+  var actions = node("div", "card-actions");
+  var save = node("button", null, prompt.pending ? "Saving\u2026" : "Save");
+  save.type = "button";
+  save.dataset.noteAction = "save";
+  save.disabled = prompt.pending || !prompt.message.trim();
+  actions.appendChild(save);
+
+  var skip = node("button", null, "Skip");
+  skip.type = "button";
+  skip.dataset.noteAction = "skip";
+  skip.disabled = prompt.pending;
+  actions.appendChild(skip);
+
+  wrap.appendChild(actions);
+  return wrap;
 }
 
 function requestRetry() {
@@ -2182,14 +2504,44 @@ function wire() {
   });
 
   /* One delegated listener for the card's controls, because renderCard
-   * replaces them on every event it draws. data-action is the whole
+   * replaces them on every event it draws. data-action is the connect-state
    * vocabulary: "disconnect" (Cancel and Disconnect are the same call) and
-   * "retry". */
+   * "retry". data-note-action is the disconnect note's own, separate
+   * vocabulary ("save"/"skip") -- checked second, and only when nothing
+   * with a data-action was hit, so the two can never both fire for one
+   * click. */
   el("card").addEventListener("click", function (event) {
-    var button = event.target.closest("[data-action]");
-    if (!button || button.disabled) { return; }
-    if (button.dataset.action === "disconnect") { requestDisconnect(); }
-    if (button.dataset.action === "retry") { requestRetry(); }
+    var action = event.target.closest("[data-action]");
+    if (action && !action.disabled) {
+      if (action.dataset.action === "disconnect") { requestDisconnect(); }
+      if (action.dataset.action === "retry") { requestRetry(); }
+      return;
+    }
+    var noteAction = event.target.closest("[data-note-action]");
+    if (!noteAction || noteAction.disabled) { return; }
+    if (noteAction.dataset.noteAction === "save") { saveNote(); }
+    if (noteAction.dataset.noteAction === "skip") { skipNote(); }
+  });
+
+  /* The note form's own two fields. Handled directly here rather than
+   * through a full render(): the textarea and select are rebuilt from
+   * scratch on every render() (see noteForm(), and cardShell()'s own
+   * comment on why the card's contents are always rebuilt, never patched),
+   * and rebuilding them on every keystroke would drop the cursor position
+   * and the field's own focus mid-sentence. So a keystroke only updates
+   * ui.notePrompt's own state and the one control that depends on it
+   * (Save's disabled attribute) -- the same shape setFilter()'s "input"
+   * listener on the search box already has. */
+  el("card").addEventListener("input", function (event) {
+    if (!ui.notePrompt || event.target.name !== "note-message") { return; }
+    ui.notePrompt.message = event.target.value;
+    var save = el("card").querySelector('[data-note-action="save"]');
+    if (save) { save.disabled = ui.notePrompt.pending || !ui.notePrompt.message.trim(); }
+  });
+
+  el("card").addEventListener("change", function (event) {
+    if (!ui.notePrompt || event.target.name !== "note-category") { return; }
+    ui.notePrompt.category = event.target.value;
   });
 
   el("fleet-rows").addEventListener("click", function (event) {
@@ -2205,7 +2557,13 @@ function wire() {
     // keyboard cursor to continue from. Clicking the row that is already
     // expanded collapses it -- an accordion, not a one-way switch.
     ui.selected = id;
-    ui.expanded = (String(ui.expanded) === String(id)) ? null : id;
+    var wasExpanded = String(ui.expanded) === String(id);
+    ui.expanded = wasExpanded ? null : id;
+    // Only on the transition INTO expanded -- never on a re-render that
+    // merely keeps a row open, and never for a row that just collapsed. See
+    // loadDeviceLog()'s own comment for why this is the one and only place
+    // a device's logbook is fetched.
+    if (!wasExpanded) { loadDeviceLog(id); }
     if (ui.snapshot) { renderFleet(ui.snapshot); }
   });
 
@@ -2227,6 +2585,15 @@ function wire() {
     }
 
     if (event.key === "Escape") {
+      // Highest priority: an open note prompt is the most recent thing on
+      // screen asking for attention, and Escape here must do exactly what
+      // Skip does -- write nothing -- never fall through to the search box
+      // or an expanded fleet row underneath it.
+      if (ui.notePrompt) {
+        event.preventDefault();
+        skipNote();
+        return;
+      }
       var search = el("search");
       if (search.value) {
         event.preventDefault();
