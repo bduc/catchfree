@@ -252,5 +252,89 @@ class FakeBackendTests(unittest.TestCase):
         self.assertTrue(seen["route"]["routes"])
 
 
+class FakeDeviceLogTests(unittest.TestCase):
+    """The canned per-device logbook: enough shape to build a front end against."""
+
+    def setUp(self):
+        self.backend = FakeBackend()
+        self.backend.login("Acme", "bob", "hunter2")
+
+    def test_reading_needs_a_session_like_every_other_call(self):
+        with self.assertRaises(Talk2MError):
+            FakeBackend().device_log(1)
+
+    def test_a_device_has_several_entries(self):
+        got = self.backend.device_log(1)
+        self.assertGreaterEqual(len(got["lines"]), 3)
+        self.assertEqual(got["deviceId"], 1)
+
+    def test_the_block_has_the_same_keys_as_the_real_one(self):
+        self.assertEqual(sorted(self.backend.device_log(1)),
+                         ["code", "deviceId", "endIndex", "lines", "message",
+                          "moreData", "startIndex"])
+
+    def test_the_entries_carry_more_than_one_category(self):
+        # The lines follow the grammar eCatcher's own parser reads (see
+        # src/ecatcher LogToEntries.convertLine): "<ISO timestamp>
+        # <CATEGORY>:<ENTITY>:...:<message>".
+        categories = {line.split(" ", 1)[1].split(":", 1)[0]
+                      for line in self.backend.device_log(1)["lines"]}
+        self.assertGreater(len(categories), 1, "every canned line is the same category")
+
+    def test_one_entry_is_long_enough_to_need_wrapping(self):
+        longest = max(len(line) for line in self.backend.device_log(1)["lines"])
+        self.assertGreater(longest, 100, "nothing here exercises a wrapping renderer")
+
+    def test_another_device_has_its_own_log(self):
+        self.assertNotEqual(self.backend.device_log(1)["lines"],
+                            self.backend.device_log(2)["lines"])
+
+    def test_a_device_with_nothing_logged_reads_as_empty_not_as_an_error(self):
+        # Every device answers; not every device has entries.
+        blocks = [self.backend.device_log(row["id"]) for row in self.backend.fleet()]
+        self.assertTrue(any(not block["lines"] for block in blocks),
+                        "no canned device exercises the empty log")
+
+    def test_an_unknown_device_is_refused(self):
+        with self.assertRaises(Talk2MError):
+            self.backend.device_log("NO-SUCH-SITE")
+
+    def test_a_written_note_shows_up_on_the_next_read(self):
+        self.backend.add_device_log(1, "replaced the PLC battery", categories=["USERLOG"])
+        lines = self.backend.device_log(1)["lines"]
+        self.assertTrue(any("replaced the PLC battery" in line for line in lines),
+                        "the round trip is not observable in fake mode")
+
+    def test_the_written_note_keeps_the_category_it_was_given(self):
+        self.backend.add_device_log(1, "checked the seals", categories=["ADMINLOG"])
+        written = [line for line in self.backend.device_log(1)["lines"]
+                   if "checked the seals" in line]
+        self.assertTrue(written[0].split(" ", 1)[1].startswith("ADMINLOG:"))
+
+    def test_an_empty_note_changes_nothing(self):
+        before = self.backend.device_log(1)["lines"]
+        for message in ("", "   ", None, 42):
+            self.assertFalse(self.backend.add_device_log(1, message)["written"])
+        self.assertEqual(self.backend.device_log(1)["lines"], before)
+
+    def test_the_write_result_matches_the_real_backend_shape(self):
+        result = self.backend.add_device_log("PUMP-7", " note ")
+        self.assertEqual(result, {"written": True, "deviceId": 2,
+                                  "message": "note", "categories": []})
+
+    def test_writing_needs_a_session_too(self):
+        with self.assertRaises(Talk2MError):
+            FakeBackend().add_device_log(1, "note")
+
+    def test_the_categories_are_the_ones_the_canned_lines_use(self):
+        categories = self.backend.log_categories()
+        self.assertIn("USERLOG", categories)
+        self.assertGreater(len(categories), 1)
+
+    def test_the_categories_need_a_session(self):
+        with self.assertRaises(Talk2MError):
+            FakeBackend().log_categories()
+
+
 if __name__ == "__main__":
     unittest.main()

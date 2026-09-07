@@ -365,7 +365,10 @@ class ReadAccessTests(unittest.TestCase):
 
     def test_account_data_is_owner_only(self):
         for method, params in (("fleet", {}), ("logs", {}), ("dump", {}),
-                               ("stats", {})):
+                               ("stats", {}),
+                               ("device_log", {"device": 1}),
+                               ("log_categories", {}),
+                               ("add_device_log", {"device": 1, "message": "note"})):
             with self.assertRaises(Talk2MError, msg="%s was readable by a non-owner" % method):
                 self.service.call(method, params, BOB)
 
@@ -535,6 +538,86 @@ class SdNotifyTests(unittest.TestCase):
             self.assertTrue(daemon.sd_notify("READY=1"))
         listener.settimeout(2)
         self.assertEqual(listener.recv(64), b"READY=1")
+
+
+class RecordingLogBackend(FakeBackend):
+    """Records every add_device_log the daemon actually makes."""
+
+    def __init__(self):
+        super().__init__()
+        self.writes = []
+
+    def add_device_log(self, device_id, message, categories=()):
+        self.writes.append((device_id, message, list(categories)))
+        return super().add_device_log(device_id, message, categories=categories)
+
+
+class DeviceLogMethodTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = RecordingLogBackend()
+        self.service = daemon.Service(backend_factory=lambda: self.backend)
+        self.service.call("login", CREDS, ALICE)
+
+    def test_the_three_methods_are_advertised(self):
+        methods = self.service.call("hello", {}, ALICE)["methods"]
+        for name in ("device_log", "add_device_log", "log_categories"):
+            self.assertIn(name, methods)
+
+    def test_the_owner_can_read_a_device_log(self):
+        block = self.service.call("device_log", {"device": 1}, ALICE)
+        self.assertEqual(block["deviceId"], 1)
+        self.assertTrue(block["lines"])
+
+    def test_a_read_needs_a_device(self):
+        with self.assertRaises(Talk2MError):
+            self.service.call("device_log", {}, ALICE)
+
+    def test_a_write_needs_a_device(self):
+        with self.assertRaises(Talk2MError):
+            self.service.call("add_device_log", {"message": "note"}, ALICE)
+        self.assertEqual(self.backend.writes, [])
+
+    def test_the_owner_can_write_one_note(self):
+        result = self.service.call(
+            "add_device_log",
+            {"device": 1, "message": "replaced the PLC battery", "categories": ["USERLOG"]},
+            ALICE)
+        self.assertTrue(result["written"])
+        self.assertEqual(self.backend.writes,
+                         [(1, "replaced the PLC battery", ["USERLOG"])])
+
+    def test_an_empty_note_never_becomes_a_write(self):
+        before = self.service.call("device_log", {"device": 1}, ALICE)["lines"]
+        for message in ("", "   ", None, 42, ["a"]):
+            result = self.service.call("add_device_log",
+                                       {"device": 1, "message": message}, ALICE)
+            self.assertFalse(result["written"], "%r was written" % (message,))
+        self.assertEqual(self.service.call("device_log", {"device": 1}, ALICE)["lines"],
+                         before, "an empty note changed the log")
+
+    def test_categories_that_are_not_a_list_are_refused_not_coerced(self):
+        with self.assertRaises(Talk2MError):
+            self.service.call("add_device_log",
+                              {"device": 1, "message": "note", "categories": "USERLOG"},
+                              ALICE)
+        self.assertEqual(self.backend.writes, [])
+
+    def test_a_stranger_cannot_write_a_note(self):
+        with self.assertRaises(Talk2MError):
+            self.service.call("add_device_log",
+                              {"device": 1, "message": "note"}, BOB)
+        self.assertEqual(self.backend.writes, [],
+                         "a non-owner reached the one write this project makes")
+
+    def test_the_categories_are_readable_by_the_owner(self):
+        self.assertIn("USERLOG", self.service.call("log_categories", {}, ALICE))
+
+    def test_a_crafted_method_name_never_reaches_an_attribute(self):
+        # The dispatch gate is METHODS, not getattr on whatever arrived.
+        for name in ("_require_owner", "do_add_device_log", "add_device_log ",
+                     "__class__", "shutdown"):
+            with self.assertRaises(Talk2MError, msg="%r was dispatched" % name):
+                self.service.call(name, {}, ALICE)
 
 
 if __name__ == "__main__":

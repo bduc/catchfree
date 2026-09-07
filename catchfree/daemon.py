@@ -23,7 +23,7 @@ from typing import NamedTuple
 
 from . import rpc
 from . import __version__
-from .backend import DirectBackend, idle_status
+from .backend import DEVICE_LOG_LINES, DirectBackend, idle_status
 from .errors import Fault, Talk2MError
 from .service import DEFAULT_SOCKET, METHODS
 from .session import State
@@ -343,6 +343,44 @@ class Service:
         with self._lock:
             secrets = list(self._secrets)
         return [rpc.scrub(_event_frame(e), secrets) for e in backend.logs(limit)]
+
+    def do_device_log(self, params, peer):
+        # Owner-only, exactly like do_logs and do_stats: a device's logbook names
+        # the customer site, who was there and what they did to it, which is the
+        # same class of thing do_status already withholds from a stranger.
+        backend = self._require_owner(peer)
+        device = params.get("device")
+        if device is None:
+            raise Talk2MError("device_log needs a device")
+        return backend.device_log(device, limit=params.get("limit", DEVICE_LOG_LINES))
+
+    def do_add_device_log(self, params, peer):
+        """The one write this daemon makes. Owner-only, and never on its own.
+
+        Nothing in this process ever calls it: it happens because a client asked,
+        which happens because a person typed a note and confirmed it. There is no
+        automatic "session ended" line, no default text, and no retry -- Talk2M
+        offers no way to delete or edit a line once it is written.
+
+        The message is validated by the backend (backend.log_message), which
+        refuses whitespace and anything that is not text; `categories` is checked
+        here instead, because a JSON string is iterable and would otherwise be
+        silently spread into one category per character on its way through.
+        """
+        backend = self._require_owner(peer)
+        device = params.get("device")
+        if device is None:
+            raise Talk2MError("add_device_log needs a device")
+        categories = params.get("categories")
+        if categories is None:
+            categories = []
+        if not isinstance(categories, list):
+            raise Talk2MError("add_device_log categories must be a list")
+        return backend.add_device_log(device, params.get("message"),
+                                      categories=categories)
+
+    def do_log_categories(self, params, peer):
+        return self._require_owner(peer).log_categories()
 
     def do_dump(self, params, peer):
         backend = self._require_owner(peer)

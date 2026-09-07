@@ -21,7 +21,8 @@ import threading
 from typing import NamedTuple, Tuple
 
 from . import __version__, rpc
-from .backend import Backend, LoginResult, fleet_rows
+from .backend import (Backend, DEVICE_LOG_LINES, LoginResult, fleet_rows,
+                      log_categories_of, log_message, nothing_written)
 from .errors import Fault, Talk2MError
 from .session import Event
 
@@ -34,7 +35,8 @@ DEFAULT_SOCKET = "/run/catchfree/sock"
 # binary has not, which is exactly the skew check_skew() exists to catch (see
 # CLAUDE.md's "updating the checkout does not update the daemon").
 METHODS = ("hello", "login", "fleet", "connect", "disconnect",
-           "status", "stats", "logs", "dump", "logout")
+           "status", "stats", "logs", "device_log", "add_device_log",
+           "log_categories", "dump", "logout")
 
 # The fix, spelled out once. Reused verbatim by describe_skew() (the
 # unmissable-but-non-blocking warning) and by _call()'s rewrite of an
@@ -488,6 +490,28 @@ class ServiceBackend(Backend):
         return [Event(e.get("step", ""), e.get("status", ""),
                       e.get("message", ""), e.get("detail", ""))
                 for e in self._call("logs", {"limit": limit})]
+
+    def device_log(self, device_id, limit=DEVICE_LOG_LINES):
+        return self._call("device_log", {"device": device_id, "limit": limit})
+
+    def add_device_log(self, device_id, message, categories=()):
+        """The one write, over the socket. Refused here as well as in the daemon.
+
+        The empty-message check is deliberately duplicated rather than left to
+        the daemon alone: this is the only write catchfree makes, the daemon
+        runs as root, and a frame that never leaves this process is a frame
+        that cannot be misrouted, logged, or replayed by anything in between.
+        The daemon still checks -- see its do_add_device_log -- because this
+        client is not the only thing that can open that socket.
+        """
+        text = log_message(message)
+        if not text:
+            return nothing_written()
+        return self._call("add_device_log", {"device": device_id, "message": text,
+                                             "categories": log_categories_of(categories)})
+
+    def log_categories(self):
+        return self._call("log_categories")
 
     def subscribe(self, callback):
         # The callback is registered locally no matter what. A front-end is

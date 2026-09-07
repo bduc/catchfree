@@ -1192,5 +1192,78 @@ class SkewTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class DeviceLogBridgeTests(unittest.TestCase):
+    """What the GUI will call. No web asset touches this yet -- that is the follow-up."""
+
+    def setUp(self):
+        self.backend = FakeBackend()
+        self.backend.login("Acme", "bob", "hunter2")
+        self.bridge = Bridge(self.backend)
+
+    def test_reading_answers_an_envelope_that_json_encodes(self):
+        result = self.bridge.device_log(1)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["result"]["lines"])
+        json.dumps(result)
+
+    def test_a_refusal_is_an_envelope_not_an_exception(self):
+        result = self.bridge.device_log("NO-SUCH-SITE")
+        self.assertFalse(result["ok"])
+        self.assertEqual(sorted(result["error"]), sorted(bridge_module.ERROR_ENVELOPE["error"]))
+
+    def test_a_bug_in_the_backend_is_still_an_envelope(self):
+        class Boom(FakeBackend):
+            def device_log(self, device_id, limit=50):
+                raise RuntimeError("boom")
+
+        backend = Boom()
+        backend.login("Acme", "bob", "hunter2")
+        with redirect_stderr(io.StringIO()) as err:
+            result = Bridge(backend).device_log(1)
+        self.assertFalse(result["ok"])
+        self.assertIn("boom", err.getvalue())
+
+    def test_writing_answers_an_envelope(self):
+        result = self.bridge.add_device_log(1, "replaced the PLC battery",
+                                            categories=["USERLOG"])
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["result"]["written"])
+        json.dumps(result)
+
+    def test_an_empty_note_reports_that_nothing_was_written(self):
+        result = self.bridge.add_device_log(1, "   ")
+        self.assertTrue(result["ok"], "not writing is not an error")
+        self.assertFalse(result["result"]["written"])
+
+    def test_a_refused_write_is_an_envelope(self):
+        class Denied(FakeBackend):
+            def add_device_log(self, device_id, message, categories=()):
+                raise Talk2MError("Access denied.",
+                                  fault=Fault(1002, "AccessDenied", "Access denied.",
+                                              "ask an account admin", ""))
+
+        backend = Denied()
+        backend.login("Acme", "bob", "hunter2")
+        result = Bridge(backend).add_device_log(1, "note")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "AccessDenied")
+
+    def test_the_categories_come_back_as_a_list(self):
+        result = self.bridge.log_categories()
+        self.assertTrue(result["ok"])
+        self.assertIn("USERLOG", result["categories"])
+        json.dumps(result)
+
+    def test_the_categories_degrade_to_an_envelope_when_refused(self):
+        class Denied(FakeBackend):
+            def log_categories(self):
+                raise Talk2MError("Access denied.")
+
+        backend = Denied()
+        backend.login("Acme", "bob", "hunter2")
+        result = Bridge(backend).log_categories()
+        self.assertFalse(result["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

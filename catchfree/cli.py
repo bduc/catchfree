@@ -13,7 +13,7 @@ import time
 import webbrowser
 import xmlrpc.client
 
-from .backend import DirectBackend, FakeBackend
+from .backend import DEVICE_LOG_LINES, DirectBackend, FakeBackend, log_message
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
@@ -74,8 +74,26 @@ def build_parser():
     status.add_argument("--stats", action="store_true",
                         help="also show traffic counters and latency")
     status.set_defaults(func=cmd_status)
-    sub.add_parser("disconnect", help="tear down the tunnel the service is holding") \
-        .set_defaults(func=cmd_disconnect)
+    disconnect = sub.add_parser("disconnect",
+                                help="tear down the tunnel the service is holding")
+    disconnect.add_argument("--note", metavar="TEXT",
+                            help="after disconnecting, add this line to the device's "
+                                 "Talk2M log. Without it nothing is written. The line "
+                                 "is permanent and visible to everyone on the account.")
+    disconnect.add_argument("--category", action="append", metavar="NAME",
+                            help="log category for --note; repeatable. "
+                                 "`catchfree log --categories` lists what this "
+                                 "account defines.")
+    disconnect.set_defaults(func=cmd_disconnect)
+    device_log = sub.add_parser("log", help="show a device's Talk2M log")
+    device_log.add_argument("device", nargs="?", help="device name or id")
+    device_log.add_argument("--limit", type=int, default=DEVICE_LOG_LINES,
+                            help="how many recent lines to show (default %d)"
+                                 % DEVICE_LOG_LINES)
+    device_log.add_argument("--categories", action="store_true",
+                            help="list the log categories this account defines, "
+                                 "instead of a device's log")
+    device_log.set_defaults(func=cmd_device_log)
     sub.add_parser("logout", help="end the Talk2M session (the service keeps running)") \
         .set_defaults(func=cmd_logout)
     dump = sub.add_parser("dump", help="dump everything the API exposes as JSON")
@@ -397,15 +415,19 @@ def cmd_status(backend, args):
             print("  latency  %s ms  loss %s%%" % (rtt, loss))
 
 
-def cmd_disconnect(backend, _args):
+def cmd_disconnect(backend, args):
     # Read the device out of the status BEFORE tearing the tunnel down. A
     # moment later the session is idle and there is nothing left to name, and
     # "disconnected" on its own is a poor thing to read when a fleet has
-    # hundreds of sites in it and any of them could have been the one.
+    # hundreds of sites in it and any of them could have been the one. The same
+    # reading is also the only thing that still knows which device a --note
+    # belongs to, for exactly the same reason -- hence `target` below, captured
+    # here and used after the teardown.
     status = backend.status()
     was_connected = status.get("state") != "idle"
     device = status.get("device") or {}
     name = device.get("name") or device.get("id")
+    target = device.get("id") if device.get("id") is not None else device.get("name")
     backend.disconnect()
     if was_connected and name is not None:
         print("disconnected %s" % name, file=sys.stderr)
@@ -418,6 +440,90 @@ def cmd_disconnect(backend, _args):
         # tunnel to have been holding -- and saying "disconnected" regardless
         # would claim an action that never happened.
         print("nothing to disconnect", file=sys.stderr)
+    _write_disconnect_note(backend, args, target, name, was_connected)
+
+
+def _write_disconnect_note(backend, args, target, label, was_connected):
+    """`--note`, after the tunnel is already down. The only write catchfree makes.
+
+    Three things this must never do, all of them for the same reason -- a line
+    written to a Talk2M device log is permanent, visible to everyone on the
+    account, and (as far as the SDK exposes) cannot be deleted or edited:
+
+    - fire without --note. No note, no call, not even a "session ended" line.
+    - write text nobody typed. An empty or whitespace-only --note writes
+      nothing (backend.log_message decides that, once, for every backend).
+    - turn a failed note into a failed disconnect. The teardown has ALREADY
+      happened by the time this runs, so every failure here is reported as
+      exactly what it is: the tunnel is down, and the note is not saved.
+      Hence the bare `except Exception` -- letting a Talk2MError out would
+      reach main()'s handler, print "error: ..." and exit non-zero, which any
+      script (and any person) would read as the disconnect having failed.
+      The text is echoed back so it is not lost with the only copy of it.
+    """
+    note = log_message(getattr(args, "note", None))
+    if not note:
+        return
+    categories = getattr(args, "category", None) or []
+    if target is None:
+        _note_not_saved(note, "there is no device to log it against", was_connected)
+        return
+    try:
+        result = backend.add_device_log(target, note, categories=categories)
+    except Exception as exc:                     # see the docstring
+        _note_not_saved(note, str(exc), was_connected)
+        return
+    if result.get("written"):
+        print("noted on %s" % (label if label is not None else result.get("deviceId")),
+              file=sys.stderr)
+    else:
+        _note_not_saved(note, "the service declined to write it", was_connected)
+
+
+def _note_not_saved(note, why, was_connected):
+    """Say what happened to the tunnel AND that the note is not saved -- with the text.
+
+    Both facts, in that order, because they are separate outcomes and only one
+    of them failed. The text is echoed because this is the only copy of it: the
+    person typed it into a shell that has already moved on, and there is nowhere
+    on the account to read it back from.
+    """
+    print("warning: %s, but the note could not be saved: %s\n"
+          "         %s"
+          % ("the tunnel is down" if was_connected else "there was no tunnel to close",
+             why, note), file=sys.stderr)
+
+
+def cmd_device_log(backend, args):
+    """`catchfree log <device>` -- Talk2M's own record for one site.
+
+    Not `logs`: this is the account's permanent, server-side logbook, the same
+    one eCatcher shows and writes to, not this client's connect-event stream.
+    Lines go to stdout so the command can be piped and grepped; everything else
+    (an empty log, a truncated one, a non-zero block code) goes to stderr for
+    the same reason.
+    """
+    if getattr(args, "categories", False):
+        for category in backend.log_categories():
+            print(category)
+        return
+    if not args.device:
+        # Raised rather than printed, so this exits non-zero like any other
+        # refusal -- `catchfree log` with no argument did not show a log.
+        raise Talk2MError("log needs a device name or id (or --categories)")
+    block = backend.device_log(args.device, limit=args.limit)
+    for line in block["lines"]:
+        print(line)
+    if not block["lines"]:
+        print("no log entries for %s" % args.device, file=sys.stderr)
+    if block["moreData"]:
+        print("(more above; raise --limit to see further back)", file=sys.stderr)
+    if block["code"]:
+        # eCatcher only trusts `lines` when code == 0, so a caller has to be
+        # able to see that this answer is a partial one.
+        print("warning: Talk2M answered code %s%s" % (
+            block["code"], ": %s" % block["message"] if block["message"] else ""),
+            file=sys.stderr)
 
 
 def cmd_logout(backend, _args):

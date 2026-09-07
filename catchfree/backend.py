@@ -22,6 +22,13 @@ from .session import ConnectSession, Event, State, STEPS
 STATUS_NAMES = {1: "disabled", 2: "offline", 3: "online", 4: "waking", 5: "approval"}
 LOG_LIMIT = 500
 
+# How many of a device's most recent logbook lines device_log() asks for when
+# nobody says otherwise. eCatcher's own logbook panel reads 10 and its activity
+# page reads 1000 (src/ecatcher LogbookReadMessagesWorker, Ewon.getNormalEwonLogs);
+# 50 sits between them -- enough history to answer "what happened at this site
+# lately" in one screen without pulling a year of status noise across the socket.
+DEVICE_LOG_LINES = 50
+
 
 class LoginResult(NamedTuple):
     status: str                    # "ok" or "two_step_required"
@@ -204,6 +211,120 @@ def fleet_rows(startup, firmware_map=None):
     return sorted(rows, key=lambda row: row["name"].lower())
 
 
+# -- the per-device logbook -------------------------------------------------
+#
+# Talk2M keeps a log per device, and eCatcher prompts for a note when a session
+# ends (src/ecatcher's LeaveAMessageDialogLogout). Three calls are involved, and
+# exactly one of them writes:
+#
+#   Device.getLogLines(token, deviceList, categoryList, fromIndex, count)
+#       -> LogLinesBlock {startIndex, endIndex, lines, moreData, message, code}
+#   Informations.getLogCategoryList()   -> the categories THIS account defines
+#   Device.addLogLine(token, deviceId, categoryList, message)   -- the write
+#
+# addLogLine is the single documented exception to CLAUDE.md's "only ever call
+# the getters" rule, at the user's explicit request. Everything below exists to
+# keep that exception as narrow as it can be: nothing here writes unless a human
+# typed text and a front end passed it in, an empty or non-text message never
+# reaches Talk2M at all, and a refused write is never retried -- the SDK exposes
+# no way to delete or edit a line once it is in (checked: Devices/Device.java
+# and Users/User.java have getLog/getLogLines/addLogLine and nothing else), so
+# every line written here is permanent and visible to the whole account.
+
+
+def log_message(message):
+    """The exact text a write would put in the log, or "" for anything that must not be.
+
+    The one place "is this worth writing" is decided, so every backend and the
+    daemon can agree without three copies of the rule. Two things are refused,
+    both silently and both by returning "":
+
+    - whitespace-only text, because "the user pressed OK on an empty box" is not
+      a note, and
+    - anything that is not a str at all. A message arrives as JSON from an
+      unprivileged client, so it can be a number, a list, an object or a bool;
+      none of those are a maintenance note, and str()-ing one into the account's
+      permanent log would be inventing content nobody typed.
+    """
+    return message.strip() if isinstance(message, str) else ""
+
+
+def log_categories_of(categories):
+    """The category list a write may carry: non-empty strings, stripped.
+
+    Never invented and never defaulted -- an account's categories come from
+    Informations.getLogCategoryList (see log_categories() below), and an empty
+    list means "no category", which is what addLogLine gets when a caller does
+    not choose one. Non-strings are dropped rather than coerced, same reasoning
+    as log_message: this is a value a crafted socket frame controls.
+    """
+    if not isinstance(categories, (list, tuple)):
+        return []
+    return [category.strip() for category in categories
+            if isinstance(category, str) and category.strip()]
+
+
+def nothing_written():
+    """The result of a write that deliberately did not happen.
+
+    Same keys as a successful one, on purpose -- a front end reads `written`
+    and never has to ask which shape it got.
+    """
+    return {"written": False, "deviceId": None, "message": "", "categories": []}
+
+
+def log_block(device_id, block):
+    """A LogLinesBlock from Talk2M -> the shape every front end gets.
+
+    `lines` are raw strings, exactly as Talk2M sends them, deliberately not
+    parsed into fields here. eCatcher's own parser (src/ecatcher's
+    LogToEntries.convertLine) reads them as
+    "<ISO-8601 UTC timestamp> <CATEGORY>:<ENTITY>:...:<message>", where an
+    entity is DEV<id>/USR<id>/ACC<id>/POO<id>/GRP<id> -- but that grammar has
+    not been checked against a live account, and a parser built on an unverified
+    format would silently mangle the one thing a person actually wants to read.
+    Raw text is honest; structure can come later, once the format is confirmed.
+
+    `code` and `message` come straight through because eCatcher itself gates on
+    them (it only trusts `lines` when code == 0), so a caller has to be able to
+    see a partial answer for what it is. Anything Talk2M has never been observed
+    to send degrades to the empty reading rather than raising -- same rule as
+    _last_seen and _connected_users.
+    """
+    block = block if isinstance(block, dict) else {}
+    lines = block.get("lines")
+    code = block.get("code")
+    return {
+        "deviceId": device_id,
+        "lines": [line for line in lines if isinstance(line, str)]
+                 if isinstance(lines, (list, tuple)) else [],
+        "moreData": bool(block.get("moreData")),
+        "startIndex": block.get("startIndex") or "",
+        "endIndex": block.get("endIndex") or "",
+        "code": code if isinstance(code, int) and not isinstance(code, bool) else 0,
+        "message": block.get("message") or "",
+    }
+
+
+def _fetch_log_categories(api):
+    """The account's own log categories, best effort, keyed to nothing.
+
+    Same contract as _fetch_firmware: role-gated like everything else this
+    account may not be an admin for, one job, and no per-key fault slot to fall
+    into -- so ANY failure degrades to [], never raises. An empty list is a
+    usable answer here (addLogLine accepts no categories at all), which is why
+    this can degrade quietly where a read of the log itself cannot.
+
+    Takes no token: Informations.getLogCategoryList has no arguments at all
+    (see src/xmlrpc-client's Commons/impl/InformationsImpl.java).
+    """
+    try:
+        categories = api._call(api.api("Informations").getLogCategoryList)
+    except Exception:
+        return []
+    return log_categories_of(list(categories) if isinstance(categories, (list, tuple)) else [])
+
+
 def idle_status():
     """The status every backend reports when nothing is connected.
 
@@ -259,6 +380,35 @@ class Backend(abc.ABC):
         """-> recent Events, oldest first."""
 
     @abc.abstractmethod
+    def device_log(self, device_id, limit=DEVICE_LOG_LINES):
+        """-> Talk2M's logbook for one device, as log_block() shapes it.
+
+        Not logs(): that is this client's own connect-event stream, held in
+        memory and gone when the session ends. This is the account's permanent,
+        server-side record of what was done at a site, shared by everyone on
+        the account and by eCatcher.
+        """
+
+    @abc.abstractmethod
+    def add_device_log(self, device_id, message, categories=()):
+        """Write one line to a device's logbook. -> the nothing_written() shape.
+
+        THE ONLY WRITE THIS PROJECT MAKES. It must only ever run because a
+        person typed something and confirmed it: no caller may synthesise a
+        message, and an empty or non-text one writes nothing at all (see
+        log_message). There is no way to delete or edit a line afterwards.
+        """
+
+    @abc.abstractmethod
+    def log_categories(self):
+        """-> the log categories this account defines, as a list of strings.
+
+        Never a hardcoded list: it is whatever Informations.getLogCategoryList
+        answers. [] is a legitimate answer, and is also what a role-gated
+        refusal degrades to.
+        """
+
+    @abc.abstractmethod
     def subscribe(self, callback):
         """Call callback(Event) for every event from now on."""
 
@@ -302,6 +452,12 @@ class DirectBackend(Backend):
         # whichever of login() or fleet() needs it first, and reused for the rest
         # of the session -- see _ensure_firmware's own docstring for why.
         self._firmware = None
+        # Same lifecycle as self._firmware above, for the same reason: an
+        # account's log categories do not change during a session, so they are
+        # fetched once, lazily, and dropped by login()/logout(). None = not
+        # fetched yet; a list (possibly [], on a role-gated refusal -- see
+        # _fetch_log_categories) once it has been.
+        self._log_categories = None
         self._sampler = stats_module.Sampler()
         # The daemon shares one DirectBackend across every client thread, and
         # Sampler.sample() mutates its baseline (self._last) without any
@@ -351,6 +507,7 @@ class DirectBackend(Backend):
         # branch just above logs a *different* account back in without ever
         # going through logout(), which is the usual place this gets cleared).
         self._firmware = None
+        self._log_categories = None
         info = self._api.login(user, password, account, sms_code=sms_code, send_sms=send_sms)
         two_step = info.get("twoStepAuthenticationInfo")
         if two_step:
@@ -381,6 +538,68 @@ class DirectBackend(Backend):
     def fleet(self):
         self._require_session()
         return fleet_rows(self._api.startup, self._ensure_firmware())
+
+    # -- the device logbook
+
+    def _device_id(self, device_id):
+        """A name or an id -> the id Talk2M wants, or a refusal.
+
+        Resolved against this session's own StartupInfo, which means a name that
+        is not in this account's fleet never reaches getLogLines and -- much more
+        importantly -- never reaches addLogLine. A typo cannot post a permanent
+        note to a stranger's device.
+        """
+        return self._api.find_device(device_id)["id"]
+
+    def device_log(self, device_id, limit=DEVICE_LOG_LINES):
+        self._require_session()
+        resolved = self._device_id(device_id)
+        # eCatcher's own call shape (src/ecatcher's Ewon.getEwonLog): a device
+        # LIST holding one id, no category filter, an empty fromIndex, and a
+        # NEGATIVE count -- which is how this API spells "the last N lines".
+        # -max(1, ...) so a zero or already-negative limit arriving from a
+        # socket frame still means that, and can never flip the walk forwards
+        # into the oldest lines in the log.
+        count = -max(1, abs(int(limit)))
+        block = self._api._call(self._api.api("Device").getLogLines,
+                                self._api.token, [resolved], [], "", count)
+        return log_block(resolved, block)
+
+    def add_device_log(self, device_id, message, categories=()):
+        """The one write. See Backend.add_device_log and this module's logbook note.
+
+        Deliberately has no retry and no fallback: a failure raises, once, and
+        the caller reports it. Retrying a write to a log nothing can delete is
+        how one note quietly becomes two.
+        """
+        self._require_session()
+        text = log_message(message)
+        if not text:
+            # Refused before anything else happens -- no device lookup, no
+            # token read, and above all no call.
+            return nothing_written()
+        chosen = log_categories_of(categories)
+        resolved = self._device_id(device_id)
+        self._api._call(self._api.api("Device").addLogLine,
+                        self._api.token, resolved, chosen, text)
+        return {"written": True, "deviceId": resolved,
+                "message": text, "categories": chosen}
+
+    def _ensure_log_categories(self):
+        """This session's log categories, fetching them once if nobody has yet.
+
+        Cached exactly like _ensure_firmware, including caching a failed fetch's
+        [] -- a role-gated refusal is not going to start succeeding mid-session,
+        and re-asking on every render would cost a round trip per poll to learn
+        the same "no".
+        """
+        if self._log_categories is None:
+            self._log_categories = _fetch_log_categories(self._api)
+        return self._log_categories
+
+    def log_categories(self):
+        self._require_session()
+        return list(self._ensure_log_categories())
 
     def connect(self, device_id):
         return self._require_session().connect(device_id)
@@ -414,8 +633,9 @@ class DirectBackend(Backend):
         self._session = None
         # Invalidated, not carried into whatever session comes next -- a fresh
         # login() re-fetches rather than handing a new (possibly different)
-        # account a stranger's firmware map.
+        # account a stranger's firmware map, or a stranger's log categories.
         self._firmware = None
+        self._log_categories = None
 
     def release(self):
         # This session belongs to this process; nobody else could use it once we
@@ -476,6 +696,52 @@ FAKE_DEVICES = [
                                            "securityUpgradeAvailable": False}},
 ]
 
+# The canned logbook, keyed by device id. Written in the grammar eCatcher's own
+# parser reads (src/ecatcher's LogToEntries.convertLine):
+#
+#   <ISO-8601 UTC timestamp> <CATEGORY>:<ENTITY>:...:<message>
+#
+# where an entity is DEV<id>/USR<id>/ACC<id>/POO<id>/GRP<id>, and a line a person
+# left behind (rather than one Talk2M generated) has a message starting "LOG>"
+# (LogEntry.isALogbookEntry). The categories are the ones eCatcher itself uses:
+# USERLOG/OPERATORLOG/ADMINLOG for messages people leave, USER_EWON_CONNECTION
+# and EWONSTATUS for the traffic Talk2M writes on its own
+# (model/LogAccountCategoryEnum.java). None of this has been checked against a
+# live account -- see log_block()'s docstring on why the lines stay raw --  so
+# the point of these is to be shaped like the real thing, not to be it.
+#
+# MACHINE-042 carries the variety: three categories, an entry long enough to
+# force any renderer to wrap or ellipsise (eCatcher's own logbook line truncates
+# at 100 characters), and a multi-line one. PUMP-7 has a short history, LINE-3
+# only machine-generated traffic, and OVEN-12/DRYER-2 nothing at all -- a device
+# whose log is simply empty is the common case and needs rendering too.
+FAKE_DEVICE_LOG = {
+    1: [
+        "2026-08-19T07:41:02 EWONSTATUS:DEV1:eWON Status ONLINE",
+        "2026-08-19T08:03:55 USER_EWON_CONNECTION:DEV1:USR77:User [bob] connected to eWON",
+        "2026-08-19T09:12:44 USERLOG:DEV1:USR77:LOG>swapped the PLC battery (BR2032) and "
+        "re-ran the filler calibration; counter 1 was 4 units light on every cycle, which "
+        "is what the operator had been reporting since Monday. Left the old battery taped "
+        "to the inside of the cabinet door.",
+        "2026-08-27T13:20:09 OPERATORLOG:DEV1:USR58204:LOG>filler still stops on a full "
+        "hopper about once a shift.\nNo alarm on the HMI when it happens.",
+        "2026-09-02T06:55:31 ADMINLOG:DEV1:USR77:LOG>firmware left at 13.2s0 on purpose "
+        "until the line is idle at the weekend",
+    ],
+    2: [
+        "2026-07-04T11:02:18 EWONSTATUS:DEV2:eWON Status OFFLINE",
+        "2026-07-04T11:44:50 USERLOG:DEV2:USR58204:LOG>transfer pump seals replaced, "
+        "pressure back to 4.2 bar",
+    ],
+    3: [
+        "2026-09-01T05:30:00 EWONSTATUS:DEV3:eWON Status ONLINE",
+        "2026-09-01T05:30:41 USER_EWON_CONNECTION:DEV3:USR77:User [bob] disconnected from eWON",
+    ],
+}
+
+_FAKE_LOG_CATEGORIES = ["USERLOG", "OPERATORLOG", "ADMINLOG",
+                        "USER_EWON_CONNECTION", "EWONSTATUS"]
+
 _FAKE_STEP_MESSAGES = {
     "endpoint": ("Choosing a VPN endpoint", "client.vpn12.talk2m.com:1194/udp"),
     "tunnel": ("Bringing the tunnel up", "tap0 = 10.219.12.44"),
@@ -523,6 +789,10 @@ class FakeBackend(Backend):
                     now - age, tz=datetime.timezone.utc).isoformat())
         self._subscribers = []
         self._log = collections.deque(maxlen=LOG_LIMIT)
+        # Copied per instance, not shared: add_device_log() appends to it, and
+        # a write in one test (or one demo session) must not show up in the next.
+        self._device_log = {device["id"]: list(FAKE_DEVICE_LOG.get(device["id"]) or [])
+                            for device in self._devices}
         self._logged_in = False
         self._sms_sent = False
         self._connected = None
@@ -610,6 +880,42 @@ class FakeBackend(Backend):
             if str(device["id"]) == str(name_or_id) or device["name"] == name_or_id:
                 return device
         raise Talk2MError("no device named %r in account Acme" % (name_or_id,))
+
+    # -- the device logbook
+
+    def device_log(self, device_id, limit=DEVICE_LOG_LINES):
+        self._require_login()
+        device = self._find_device(device_id)
+        lines = self._device_log.get(device["id"]) or []
+        count = max(1, abs(int(limit)))
+        # The last `count` lines, and moreData when the log has more behind
+        # them -- mirroring what a negative count means to the real API.
+        return log_block(device["id"], {"lines": lines[-count:],
+                                        "moreData": len(lines) > count,
+                                        "startIndex": "0", "endIndex": str(len(lines)),
+                                        "code": 0, "message": ""})
+
+    def add_device_log(self, device_id, message, categories=()):
+        self._require_login()
+        text = log_message(message)
+        if not text:
+            return nothing_written()
+        chosen = log_categories_of(categories)
+        device = self._find_device(device_id)
+        # Rendered into the same grammar as the canned lines, so a front end
+        # built against fake mode sees the round trip in the form it will
+        # actually get back from Talk2M -- a written note is just another line.
+        stamp = datetime.datetime.fromtimestamp(
+            self._clock(), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        self._device_log.setdefault(device["id"], []).append(
+            "%s %s:DEV%d:USR77:LOG>%s"
+            % (stamp, chosen[0] if chosen else "USERLOG", device["id"], text))
+        return {"written": True, "deviceId": device["id"],
+                "message": text, "categories": chosen}
+
+    def log_categories(self):
+        self._require_login()
+        return list(_FAKE_LOG_CATEGORIES)
 
     def connect(self, device_id):
         self._require_login()

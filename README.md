@@ -58,6 +58,29 @@ Ctrl-C, which then tears the tunnel down (removes the route, disconnects the dev
 tunnel). `--backend direct` stays attached regardless of `--wait`: there the process itself is the
 tunnel, so once it exits there is nothing left to return to.
 
+### The per-device log
+
+Talk2M keeps a logbook per device — the account's own record of what was done at a site, shared with
+everyone on the account and with eCatcher.
+
+```bash
+catchfree log MACHINE-042            # recent lines, on stdout so it pipes
+catchfree log MACHINE-042 --limit 5
+catchfree log --categories           # the categories this account defines
+catchfree disconnect --note "replaced the PLC battery"
+catchfree disconnect --note "checked the seals" --category USERLOG
+```
+
+`--note` is the only thing in catchfree that writes to your Talk2M account, and it is the eCatcher
+behaviour it mirrors: a note when a session ends. It happens only when you pass `--note`; a plain
+`catchfree disconnect` writes nothing, and an empty or whitespace-only note writes nothing either.
+The note goes to the device you were connected to, after the tunnel is down. **A line cannot be
+deleted or edited afterwards** — the API offers no way to — and everyone on the account can read it.
+
+If the note fails to post (these calls are role-gated, so a non-admin user may simply be refused),
+the disconnect still happened and is reported as such; the warning names both facts and echoes the
+text back so it is not lost.
+
 Two-factor accounts: `--send-sms` requests a code, then pass it with `--sms-code`. Unattended use
 needs a user without 2FA.
 

@@ -183,6 +183,44 @@ shows on its Fleet/Users/Pools/Account pages, and what `catchfree.py dump` colle
 Many are role-gated: an account admin sees all of it, a plain user gets faults on the account-level
 ones. `dump` records the fault per key rather than aborting.
 
+### The per-device logbook
+
+Talk2M keeps a log per device. Three calls, and one of them is the only write catchfree makes.
+
+```
+Device.getLogLines(token, deviceList, categoryList, fromIndex, count) -> LogLinesBlock
+Informations.getLogCategoryList()                                     -> StringList
+Device.addLogLine(token, deviceId, categoryList, message)             -> void   [WRITE]
+```
+
+`LogLinesBlock` = `{startIndex, endIndex, lines, moreData, message, code}`. `lines` is a plain
+string list; eCatcher only trusts it when `code == 0`.
+
+**`count` is negative for "the most recent N".** `getLogLines(token, [id], [], "", -50)` is eCatcher's
+own call for a device's recent history (`Ewon.getEwonLog`): an empty `fromIndex`, and a negative
+count meaning "walk backwards from the end". A positive count with the previous block's `endIndex`
+is how it pages forwards. An empty `categoryList` means no filter.
+
+A line's own format, per eCatcher's parser (`gui/pages/common/LogToEntries.convertLine`):
+
+```
+<yyyy-MM-ddTHH:mm:ss, UTC> <CATEGORY>:<ENTITY>:<ENTITY>:…:<message>
+```
+
+Entities are `DEV<id>`, `USR<id>`, `ACC<id>`, `POO<id>`, `GRP<id>`, resolved to names client-side.
+A message left by a person starts `LOG>` (`LogEntry.isALogbookEntry`). Categories eCatcher itself
+uses (`model/LogAccountCategoryEnum`): `USERLOG`, `OPERATORLOG`, `ADMINLOG` for messages people
+leave, `USERSTATUS`, `EWONSTATUS`, `USER_EWON_CONNECTION`, `INFO`, `ERROR`, `DEBUG`, `SUPPORT`,
+`NONE` for what Talk2M writes itself. Ask `getLogCategoryList` rather than assuming this list — it
+is what the account defines. (`LogAccountCategoryEnum` marks the three `*LOG` categories
+`isBase64Encoded`, but the decompiled constructor drops the flag and nothing in eCatcher decodes a
+log line, so lines appear to be plain text. Unverified.)
+
+`addLogLine` writes one line, immediately and permanently: `Devices/Device.java` and
+`Users/User.java` expose `getLog`, `getLogLines` and `addLogLine` and **nothing that deletes or
+edits one**. eCatcher's own use is the disconnect prompt (`LeaveAMessageDialogLogout`), which sends
+exactly one category — the "recipient" of the message — and the text as typed.
+
 ## 3. The connect sequence
 
 From `StartConnectionWorker.tryIt()` + `ConnectionController`:
@@ -270,6 +308,7 @@ For the NAP/443 case, stunnel wraps it: see `conf\stunnel.conf` + `Talk2MClientS
 | `startAndGetInfoWithSecondStep` login, token, `userCertificate`, `deviceInfos` | **live-verified** with real credentials (`list`, on Windows, 2026-09-04) |
 | `getVpnServerEndPointInfo`, `connectDevice`, routing | **live-verified** (2026-09-04) |
 | OpenVPN tunnel on Linux | **live-verified** — tunnel up, device connected, LAN routed (2026-09-04) |
+| `getLogLines` / `getLogCategoryList` / `addLogLine` | **not verified** — implemented from the SDK interfaces and eCatcher's call sites only. Never called against the account; whether this user's role permits either of them is unknown, and the line format above is read off eCatcher's parser, not off the wire |
 
 The full chain of section 3 has been executed end to end against production Talk2M, from a Linux
 host with no eCatcher and no Windows involved. Not yet exercised: the NAP/stunnel (443) fallback,

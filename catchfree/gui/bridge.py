@@ -36,6 +36,7 @@ import sys
 import threading
 
 from .. import stats as stats_module
+from ..backend import DEVICE_LOG_LINES
 from ..errors import Talk2MError
 from ..service import ServiceBackend, check_skew, describe_skew
 from ..session import State, STEPS
@@ -705,6 +706,31 @@ class Bridge(object):
             _diagnostic("logs", exc)
             return _error(exc)
 
+    def device_log(self, device_id, limit=DEVICE_LOG_LINES):
+        """Talk2M's own logbook for one device. Read-only, like everything above.
+
+        No web asset calls this yet -- the disconnect prompt is a separate
+        follow-up -- but it is the read half of the same wire contract that
+        prompt will use, and it belongs next to the write below so the two are
+        reviewed as one thing.
+        """
+        try:
+            return {"ok": True, "result": self._backend.device_log(device_id, limit=limit)}
+        except Talk2MError as exc:
+            return _error(exc)
+        except Exception as exc:
+            _diagnostic("device_log", exc)
+            return _error(exc)
+
+    def log_categories(self):
+        try:
+            return {"ok": True, "categories": list(self._backend.log_categories())}
+        except Talk2MError as exc:
+            return _error(exc)
+        except Exception as exc:
+            _diagnostic("log_categories", exc)
+            return _error(exc)
+
     # -- settings: local config, not the Talk2M session -- no Backend call at all
 
     def get_settings(self):
@@ -824,6 +850,29 @@ class Bridge(object):
             return _error(exc)
         except Exception as exc:
             _diagnostic("disconnect", exc)
+            return _error(exc)
+
+    def add_device_log(self, device_id, message, categories=None):
+        """Write one line to a device's Talk2M logbook. The only write here.
+
+        Everything else on this object either reads, or acts on a tunnel this
+        process can undo. This one is permanent: the line is visible to everyone
+        on the account and the SDK exposes no way to delete or edit it. So it
+        must only ever be reached from a control a person filled in and
+        submitted -- never from a render, a poll, a snapshot(), or a close().
+
+        `written: False` in an ok envelope is not an error: it is what an empty
+        or whitespace-only message gets, and a front end should read it as "you
+        left the box blank", not as a failure to report.
+        """
+        try:
+            result = self._backend.add_device_log(device_id, message,
+                                                  categories=categories or ())
+            return {"ok": True, "result": result}
+        except Talk2MError as exc:
+            return _error(exc)
+        except Exception as exc:
+            _diagnostic("add_device_log", exc)
             return _error(exc)
 
     def close(self):

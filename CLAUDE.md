@@ -25,7 +25,22 @@ executable entry point; `python3 -m catchfree` is the same program.
   - Do **not** call `connectDevice`/`disconnectDevice`/`wakeup` casually. They act on real hardware
     and disconnect whoever that Talk2M user currently has connected.
   - Everything under `Devices`, `Users`, `UserGroup`, `DevicePool`, `Account` also has `add`,
-    `update`, `delete`, `enable`, `disable` methods. Only ever call the getters.
+    `update`, `delete`, `enable`, `disable` methods. Only ever call the getters — with one
+    documented exception, below.
+- **`Device.addLogLine` is the one write, and the only one.** The user asked for eCatcher's
+  "leave a message when you disconnect" (`catchfree disconnect --note`), so this deliberately
+  breaks the getters-only rule, as narrowly as it can be broken. Rules for it:
+  - It fires only because a person typed text and confirmed it. Never on a timer, never as a
+    side effect of connecting, disconnecting, rendering or polling, and never with default text —
+    there is no automatic "session ended" line.
+  - An empty, whitespace-only or non-string message writes nothing at all (`backend.log_message`
+    decides this once, and `ServiceBackend`, the daemon and the CLI all go through it).
+  - A refused write is reported, never retried. One note must not become two.
+  - The line is permanent: `Devices/Device.java` and `Users/User.java` expose `getLog`,
+    `getLogLines` and `addLogLine` and nothing else — no delete, no edit, at any level.
+    It is visible to everyone on the account.
+  - No other write may be added anywhere. `tests/test_direct_backend.py` pins the exact set of
+    API calls `backend.py` makes, so a new one fails the suite rather than review.
 - **Don't redistribute `src/`** — decompiled HMS code, local reference only, gitignored.
 - **The daemon runs as root.** Everything it can reach must stay standard-library only, and
   `rpc.scrub` runs on everything leaving the process — it is the only process holding both the
@@ -82,7 +97,7 @@ Verified the hard way; do not re-derive:
 | `catchfree/session.py` | `ConnectSession`: the connect state machine, emits events |
 | `catchfree/dump.py` | `collect()`: everything the read-only API exposes |
 | `catchfree/stats.py` | interface counters from `/sys/class/net`, rates by differencing samples, latency/loss via `ping` |
-| `catchfree/backend.py` | `Backend` interface + `DirectBackend` + `FakeBackend` |
+| `catchfree/backend.py` | `Backend` interface + `DirectBackend` + `FakeBackend`; also the per-device Talk2M logbook, including `add_device_log` — the one write |
 | `catchfree/rpc.py` | wire format (newline-delimited JSON) and `scrub`, the redaction every frame leaving the daemon passes through |
 | `catchfree/daemon.py` | `catchfreed`: the privileged service — owns the `Backend`, the socket, the idle reaper |
 | `catchfree/service.py` | `ServiceBackend`: the `Backend` interface spoken over the daemon's socket, for unprivileged clients |

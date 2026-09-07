@@ -449,5 +449,70 @@ class SkewTests(ServiceBackendTestCase):
         self.assertIn("0.0.1", message)
 
 
+class DeviceLogOverTheSocketTests(ServiceBackendTestCase):
+    def setUp(self):
+        super().setUp()
+        self.backend.login("Acme", "bob", "hunter2")
+
+    def _rpc_names(self):
+        """Every method name this client actually puts on the wire, from now on."""
+        seen = []
+        original = self.backend._call
+
+        def spy(method, params=None):
+            seen.append(method)
+            return original(method, params)
+
+        self.backend._call = spy
+        return seen
+
+    def test_reading_matches_what_a_direct_fake_would_answer(self):
+        direct = FakeBackend()
+        direct.login("Acme", "bob", "hunter2")
+        self.assertEqual(self.backend.device_log(1), direct.device_log(1))
+
+    def test_free_form_text_crosses_the_socket_intact(self):
+        # Log text is whatever a person typed. Newlines, quotes, backslashes,
+        # colons and non-ASCII all have to survive JSON both ways, unchanged.
+        note = 'ligne "d\'essai": remplacé le\nrelais 24V \\ 50% — ok ✓'
+        self.assertTrue(self.backend.add_device_log(1, note)["written"])
+        lines = self.backend.device_log(1)["lines"]
+        self.assertTrue(any(note in line for line in lines),
+                        "the note did not survive the round trip: %r" % (lines,))
+
+    def test_the_write_result_crosses_intact(self):
+        result = self.backend.add_device_log(1, "  swapped the battery  ",
+                                             categories=["USERLOG"])
+        self.assertEqual(result, {"written": True, "deviceId": 1,
+                                  "message": "swapped the battery",
+                                  "categories": ["USERLOG"]})
+
+    def test_an_empty_note_never_even_reaches_the_socket(self):
+        seen = self._rpc_names()
+        for message in ("", "   ", "\n", None, 7):
+            self.assertFalse(self.backend.add_device_log(1, message)["written"])
+        self.assertEqual(seen, [], "an empty note was sent to the root daemon")
+
+    def test_the_categories_cross_the_socket(self):
+        self.assertIn("USERLOG", self.backend.log_categories())
+
+    def test_a_stranger_cannot_read_or_write_the_log(self):
+        self.service._owner = daemon.Peer(pid=1, uid=os.getuid() + 1, gid=0)
+        with self.assertRaises(Talk2MError):
+            self.backend.device_log(1)
+        with self.assertRaises(Talk2MError):
+            self.backend.add_device_log(1, "note")
+        with self.assertRaises(Talk2MError):
+            self.backend.log_categories()
+
+    def test_a_failing_log_call_leaves_the_tunnel_alone(self):
+        self.backend.connect("MACHINE-042")
+        with self.assertRaises(Talk2MError):
+            self.backend.device_log("NO-SUCH-SITE")
+        self.assertEqual(self.backend.status()["state"], "connected")
+        self.assertEqual(len(self.backend.fleet()), 5)
+        self.backend.disconnect()
+
+
 if __name__ == "__main__":
     unittest.main()

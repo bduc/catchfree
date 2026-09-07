@@ -440,6 +440,29 @@ class DispatchTests(ServerTestCase):
                      "connect", "disconnect", "login"]:
             self.assertIn(name, self.server.api, name)
 
+    def test_the_device_logbook_is_reachable(self):
+        # The web assets do not call these yet -- the prompt is a follow-up --
+        # but the wire contract they will use lands with the backend work.
+        for name in ["device_log", "add_device_log", "log_categories"]:
+            self.assertIn(name, self.server.api, name)
+
+    def test_reading_a_device_log_over_the_api(self):
+        response = _api(self.server, "device_log", {"device_id": 1})
+        self.assertEqual(response.status, 200)
+        self.assertTrue(response.json()["result"]["lines"])
+
+    def test_writing_a_note_over_the_api(self):
+        response = _api(self.server, "add_device_log",
+                        {"device_id": 1, "message": "replaced the PLC battery",
+                         "categories": ["USERLOG"]})
+        self.assertEqual(response.status, 200)
+        self.assertTrue(response.json()["result"]["written"])
+
+    def test_a_note_cannot_smuggle_an_extra_argument(self):
+        response = _api(self.server, "add_device_log",
+                        {"device_id": 1, "message": "note", "sneaky": 1})
+        self.assertEqual(response.status, 400)
+
 
 # -- the Bridge behind it, unchanged ---------------------------------------
 

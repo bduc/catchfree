@@ -5,6 +5,7 @@ from unittest import mock
 
 from catchfree import stats
 from catchfree.backend import DirectBackend, LoginResult, fleet_rows
+from catchfree.errors import Fault, Talk2MError
 
 STARTUP = {
     "token": "tok",
@@ -661,6 +662,300 @@ class FirmwareTests(unittest.TestCase):
         import inspect
         from catchfree import backend as backend_module
         self.assertNotIn("upgradeFirmware(", inspect.getsource(backend_module))
+
+
+class LogFakeApi(FakeApi):
+    """FakeApi plus Device.getLogLines / Device.addLogLine / Informations.getLogCategoryList.
+
+    Same convention as FirmwareFakeApi above: `api()` returns self, `_call(fn,
+    *args)` just runs it, and every call is appended to self.calls as a
+    (method name, *args) tuple -- which is what the addLogLine tests assert
+    against exactly, because that one is the only write this project makes.
+    """
+
+    def __init__(self, response=None, block=None, categories=None,
+                 fail_lines=False, fail_add=False, fail_categories=False):
+        super().__init__(response)
+        self.block = block if block is not None else {
+            "startIndex": "10", "endIndex": "12", "moreData": False,
+            "message": "", "code": 0,
+            "lines": ["2026-09-05T09:12:44 USERLOG:DEV1:USR77:LOG>swapped the PLC battery"],
+        }
+        self.categories = categories if categories is not None else ["USERLOG", "ADMINLOG"]
+        self.fail_lines = fail_lines
+        self.fail_add = fail_add
+        self.fail_categories = fail_categories
+        self.calls = []
+
+    def api(self, remote_class):
+        assert remote_class in ("Device", "Informations"), remote_class
+        return self
+
+    @staticmethod
+    def _call(fn, *args):
+        return fn(*args)
+
+    def find_device(self, name_or_id):
+        for device in self.startup.get("deviceInfos") or []:
+            if str(device["id"]) == str(name_or_id) or device["name"] == name_or_id:
+                return device
+        raise Talk2MError("no device named %r" % (name_or_id,))
+
+    # -- the two Device calls
+
+    def getLogLines(self, token, device_list, categories, from_index, count):
+        self.calls.append(("getLogLines", token, list(device_list), list(categories),
+                           from_index, count))
+        if self.fail_lines:
+            raise Talk2MError("Access denied.", fault=Fault(1002, "AccessDenied",
+                                                            "Access denied.", "", ""))
+        return self.block
+
+    def addLogLine(self, token, device_id, categories, message):
+        self.calls.append(("addLogLine", token, device_id, list(categories), message))
+        if self.fail_add:
+            raise Talk2MError("Access denied.", fault=Fault(1002, "AccessDenied",
+                                                            "Access denied.", "", ""))
+
+    # -- Informations
+
+    def getLogCategoryList(self):
+        self.calls.append(("getLogCategoryList",))
+        if self.fail_categories:
+            raise Talk2MError("Access denied.")
+        return self.categories
+
+    # -- helpers for the assertions
+
+    def named(self, name):
+        return [call for call in self.calls if call[0] == name]
+
+
+def make_log_backend(**kwargs):
+    api = LogFakeApi(**kwargs)
+    backend = DirectBackend(api_factory=lambda server: api,
+                            session_factory=lambda the_api, on_event: FakeSession(the_api, on_event))
+    backend.login("Acme", "bob", "hunter2")
+    return backend, api
+
+
+class DeviceLogReadTests(unittest.TestCase):
+    def test_it_asks_for_the_most_recent_lines_of_exactly_one_device(self):
+        # eCatcher's own call (src/ecatcher Ewon.getEwonLog): a device LIST with
+        # one id in it, no category filter, an empty fromIndex, and a NEGATIVE
+        # count, which is what "the last N lines" means to this API.
+        backend, api = make_log_backend()
+        backend.device_log(1)
+        self.assertEqual(api.named("getLogLines"),
+                         [("getLogLines", "tok", [1], [], "", -50)])
+
+    def test_the_limit_is_the_number_of_lines_asked_for(self):
+        backend, api = make_log_backend()
+        backend.device_log(1, limit=10)
+        self.assertEqual(api.named("getLogLines")[0][-1], -10)
+
+    def test_a_limit_can_never_flip_the_walk_forwards(self):
+        # A negative or zero limit arriving from a socket frame must still mean
+        # "the most recent N", never a forward walk from the start of the log.
+        backend, api = make_log_backend()
+        backend.device_log(1, limit=-25)
+        backend.device_log(1, limit=0)
+        self.assertEqual([call[-1] for call in api.named("getLogLines")], [-25, -1])
+
+    def test_a_device_name_is_resolved_to_its_id(self):
+        backend, api = make_log_backend()
+        backend.device_log("PUMP-7")
+        self.assertEqual(api.named("getLogLines")[0][2], [2])
+
+    def test_an_unknown_device_never_reaches_the_api(self):
+        backend, api = make_log_backend()
+        with self.assertRaises(Talk2MError):
+            backend.device_log("NO-SUCH-SITE")
+        self.assertEqual(api.calls, [])
+
+    def test_the_block_comes_back_with_one_stable_shape(self):
+        backend, _api = make_log_backend()
+        got = backend.device_log(1)
+        self.assertEqual(sorted(got), ["code", "deviceId", "endIndex", "lines",
+                                       "message", "moreData", "startIndex"])
+        self.assertEqual(got["deviceId"], 1)
+        self.assertEqual(got["lines"], [
+            "2026-09-05T09:12:44 USERLOG:DEV1:USR77:LOG>swapped the PLC battery"])
+        self.assertIs(got["moreData"], False)
+
+    def test_a_block_talk2m_has_never_been_observed_to_send_still_has_the_shape(self):
+        # Same rule as _last_seen/_connected_users: an upstream surprise degrades
+        # to an empty reading, it does not take the call down.
+        backend, _api = make_log_backend(block={"lines": None})
+        got = backend.device_log(1)
+        self.assertEqual(got["lines"], [])
+        self.assertEqual(got["startIndex"], "")
+        self.assertEqual(got["code"], 0)
+
+    def test_a_role_denied_read_leaves_the_fleet_and_the_tunnel_alone(self):
+        # These calls may well be role-gated on this account (several dump calls
+        # already are). A refusal is a refusal for the log, nothing else.
+        backend, _api = make_log_backend(fail_lines=True)
+        with self.assertRaises(Talk2MError):
+            backend.device_log(1)
+        self.assertEqual(len(backend.fleet()), 2)
+        self.assertEqual(backend.status()["state"], "idle")
+
+    def test_reading_the_log_before_login_is_refused(self):
+        api = LogFakeApi()
+        backend = DirectBackend(api_factory=lambda server: api)
+        with self.assertRaises(Talk2MError):
+            backend.device_log(1)
+        self.assertEqual(api.calls, [])
+
+
+class DeviceLogWriteTests(unittest.TestCase):
+    """The one write this project makes. Every assertion here is exact."""
+
+    def test_the_write_reaches_the_api_with_exactly_these_arguments(self):
+        backend, api = make_log_backend()
+        backend.add_device_log(1, "replaced the PLC battery", categories=["USERLOG"])
+        self.assertEqual(api.calls,
+                         [("addLogLine", "tok", 1, ["USERLOG"], "replaced the PLC battery")])
+
+    def test_it_writes_exactly_once(self):
+        backend, api = make_log_backend()
+        backend.add_device_log(1, "one note")
+        self.assertEqual(len(api.named("addLogLine")), 1)
+
+    def test_no_categories_is_an_empty_list_not_an_invented_one(self):
+        # CLAUDE.md: the account's categories come from getLogCategoryList, they
+        # are never guessed here.
+        backend, api = make_log_backend()
+        backend.add_device_log(1, "one note")
+        self.assertEqual(api.named("addLogLine")[0][3], [])
+
+    def test_an_empty_message_writes_nothing_at_all(self):
+        backend, api = make_log_backend()
+        for message in ("", "   ", "\n\t ", None):
+            result = backend.add_device_log(1, message)
+            self.assertFalse(result["written"], "%r was written" % (message,))
+        self.assertEqual(api.calls, [], "an empty note reached Talk2M")
+
+    def test_a_message_that_is_not_text_writes_nothing(self):
+        # A crafted socket frame can carry any JSON value here; none of them are
+        # a maintenance note, and none of them get coerced into one.
+        backend, api = make_log_backend()
+        for message in (42, ["a"], {"a": 1}, True):
+            self.assertFalse(backend.add_device_log(1, message)["written"])
+        self.assertEqual(api.calls, [])
+
+    def test_the_message_written_is_the_stripped_one(self):
+        backend, api = make_log_backend()
+        result = backend.add_device_log(1, "  replaced the PLC battery \n")
+        self.assertEqual(api.named("addLogLine")[0][4], "replaced the PLC battery")
+        self.assertEqual(result["message"], "replaced the PLC battery")
+
+    def test_the_result_says_what_was_written_and_where(self):
+        backend, _api = make_log_backend()
+        result = backend.add_device_log("PUMP-7", "checked the seals", categories=["ADMINLOG"])
+        self.assertEqual(result, {"written": True, "deviceId": 2,
+                                  "message": "checked the seals",
+                                  "categories": ["ADMINLOG"]})
+
+    def test_a_not_written_result_has_the_same_keys(self):
+        backend, _api = make_log_backend()
+        self.assertEqual(sorted(backend.add_device_log(1, "  ")),
+                         sorted(backend.add_device_log(1, "real")))
+
+    def test_categories_that_are_not_text_are_dropped(self):
+        backend, api = make_log_backend()
+        backend.add_device_log(1, "note", categories=["USERLOG", 7, None, "  ", " ADMINLOG "])
+        self.assertEqual(api.named("addLogLine")[0][3], ["USERLOG", "ADMINLOG"])
+
+    def test_an_unknown_device_is_never_written_to(self):
+        backend, api = make_log_backend()
+        with self.assertRaises(Talk2MError):
+            backend.add_device_log("NO-SUCH-SITE", "note")
+        self.assertEqual(api.calls, [])
+
+    def test_writing_before_login_is_refused_without_a_call(self):
+        api = LogFakeApi()
+        backend = DirectBackend(api_factory=lambda server: api)
+        with self.assertRaises(Talk2MError):
+            backend.add_device_log(1, "note")
+        self.assertEqual(api.calls, [])
+
+    def test_a_refused_write_does_not_retry(self):
+        # A retry loop is how one note becomes two on a log nothing can delete.
+        backend, api = make_log_backend(fail_add=True)
+        with self.assertRaises(Talk2MError):
+            backend.add_device_log(1, "note")
+        self.assertEqual(len(api.named("addLogLine")), 1)
+
+    def test_a_refused_write_leaves_the_fleet_and_the_tunnel_alone(self):
+        backend, _api = make_log_backend(fail_add=True)
+        with self.assertRaises(Talk2MError):
+            backend.add_device_log(1, "note")
+        self.assertEqual(len(backend.fleet()), 2)
+        self.assertEqual(backend.status()["state"], "idle")
+
+    def test_addLogLine_is_the_only_api_call_in_this_module_that_writes(self):
+        # The source-level companion to the upgradeFirmware guard above.
+        # addLogLine is the ONE documented exception to CLAUDE.md's "only ever
+        # call the getters"; every other Talk2M call this module makes has to
+        # stay a getter, so the whole set is pinned rather than a blacklist of
+        # the write names somebody happened to think of.
+        import inspect
+        import re
+        from catchfree import backend as backend_module
+        found = set(re.findall(r'api\(["\'](\w+)["\']\)\.(\w+)',
+                               inspect.getsource(backend_module)))
+        self.assertEqual(found, {
+            ("Firmwares", "getDevicesFirmwareInformationAndFleetDescription"),
+            ("Firmwares", "getFirmwaresInformation"),
+            ("Informations", "getLogCategoryList"),
+            ("Device", "getLogLines"),
+            ("Device", "addLogLine"),
+        })
+
+
+class LogCategoryTests(unittest.TestCase):
+    def test_the_account_is_asked_for_its_own_categories(self):
+        backend, api = make_log_backend(categories=["USERLOG", "OPERATORLOG"])
+        self.assertEqual(backend.log_categories(), ["USERLOG", "OPERATORLOG"])
+        self.assertEqual(api.named("getLogCategoryList"), [("getLogCategoryList",)])
+
+    def test_it_is_fetched_once_and_cached_for_the_session(self):
+        backend, api = make_log_backend()
+        backend.log_categories()
+        backend.log_categories()
+        backend.log_categories()
+        self.assertEqual(len(api.named("getLogCategoryList")), 1)
+
+    def test_the_cache_is_dropped_on_logout(self):
+        backend, api = make_log_backend()
+        backend.log_categories()
+        backend.logout()
+        backend.login("Acme", "bob", "hunter2")
+        backend.log_categories()
+        self.assertEqual(len(api.named("getLogCategoryList")), 2,
+                         "logging back in must re-fetch, not reuse a stale cache")
+
+    def test_a_role_denied_category_list_degrades_to_empty_and_is_not_retried(self):
+        # Same contract as _fetch_firmware: a fleet-wide, role-gated read that
+        # fails must not raise into a caller and must not be re-attempted on
+        # every render.
+        backend, api = make_log_backend(fail_categories=True)
+        self.assertEqual(backend.log_categories(), [])
+        self.assertEqual(backend.log_categories(), [])
+        self.assertEqual(len(api.named("getLogCategoryList")), 1)
+
+    def test_a_shape_talk2m_has_never_been_observed_to_send_degrades_to_empty(self):
+        backend, _api = make_log_backend(categories="not-a-list")
+        self.assertEqual(backend.log_categories(), [])
+
+    def test_the_categories_before_login_are_refused(self):
+        api = LogFakeApi()
+        backend = DirectBackend(api_factory=lambda server: api)
+        with self.assertRaises(Talk2MError):
+            backend.log_categories()
+        self.assertEqual(api.calls, [])
 
 
 if __name__ == "__main__":

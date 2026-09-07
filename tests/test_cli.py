@@ -1483,3 +1483,185 @@ class FormatTableTests(unittest.TestCase):
     def test_none_renders_as_a_dash(self):
         lines = list(cli.format_table(("a", "b"), [(None, None)]))
         self.assertEqual(lines[1].split(), ["-", "-"])
+
+
+class LogSubcommandTests(unittest.TestCase):
+    """`catchfree log <device>` -- the read side, on stdout so it can be piped."""
+
+    def test_the_subcommand_parses(self):
+        args = cli.build_parser().parse_args(["log", "MACHINE-042", "--limit", "5"])
+        self.assertEqual(args.cmd, "log")
+        self.assertEqual(args.device, "MACHINE-042")
+        self.assertEqual(args.limit, 5)
+
+    def _run(self, backend, argv):
+        out, err = io.StringIO(), io.StringIO()
+        args = cli.build_parser().parse_args(["log"] + argv)
+        with redirect_stdout(out), redirect_stderr(err):
+            cli.cmd_device_log(backend, args)
+        return out.getvalue(), err.getvalue()
+
+    def test_it_prints_the_lines_it_was_given(self):
+        backend = FakeBackend()
+        backend.login("test-account", "test-user", "test-password")
+        out, _err = self._run(backend, ["MACHINE-042"])
+        expected = backend.device_log("MACHINE-042")["lines"]
+        # Compared whole, not line by line: one canned entry carries an embedded
+        # newline (Talk2M log text is free-form), and it must print as it is
+        # rather than being flattened or escaped on the way out.
+        self.assertEqual(out, "".join(line + "\n" for line in expected))
+
+    def test_an_empty_log_says_so_on_stderr_and_prints_nothing(self):
+        class Empty(FakeBackend):
+            def device_log(self, device_id, limit=50):
+                block = super().device_log(device_id, limit=limit)
+                return dict(block, lines=[])
+
+        backend = Empty()
+        backend.login("test-account", "test-user", "test-password")
+        out, err = self._run(backend, ["MACHINE-042"])
+        self.assertEqual(out, "")
+        self.assertIn("no log entries", err)
+
+    def test_more_data_is_mentioned_without_polluting_stdout(self):
+        class Truncated(FakeBackend):
+            def device_log(self, device_id, limit=50):
+                return dict(super().device_log(device_id, limit=limit), moreData=True)
+
+        backend = Truncated()
+        backend.login("test-account", "test-user", "test-password")
+        out, err = self._run(backend, ["MACHINE-042", "--limit", "1"])
+        self.assertIn("more", err)
+        for line in out.splitlines():
+            self.assertNotIn("(more", line, "the note about truncation reached stdout")
+
+    def test_the_limit_is_passed_through(self):
+        seen = {}
+
+        class Watching(FakeBackend):
+            def device_log(self, device_id, limit=50):
+                seen["limit"] = limit
+                return super().device_log(device_id, limit=limit)
+
+        backend = Watching()
+        backend.login("test-account", "test-user", "test-password")
+        self._run(backend, ["MACHINE-042", "--limit", "7"])
+        self.assertEqual(seen["limit"], 7)
+
+
+class NoteRecordingBackend(FakeBackend):
+    """A connected fake that records every add_device_log the CLI makes."""
+
+    def __init__(self, fail=False):
+        super().__init__()
+        self.writes = []
+        self.fail = fail
+
+    def status(self):
+        return dict(super().status(), state="connected",
+                    device={"id": 1, "name": "MACHINE-042"})
+
+    def add_device_log(self, device_id, message, categories=()):
+        self.writes.append((device_id, message, list(categories)))
+        if self.fail:
+            raise Talk2MError("Access denied.",
+                              fault=describe_fault(1002, "AccessDenied"))
+        return super().add_device_log(device_id, message, categories=categories)
+
+
+class DisconnectNoteTests(unittest.TestCase):
+    """`catchfree disconnect --note` -- the write, and every way it must not fire."""
+
+    def _run(self, backend, argv=()):
+        args = cli.build_parser().parse_args(["disconnect"] + list(argv))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            cli.cmd_disconnect(backend, args)
+        return err.getvalue()
+
+    def test_the_flags_parse(self):
+        args = cli.build_parser().parse_args(
+            ["disconnect", "--note", "replaced the PLC battery",
+             "--category", "USERLOG", "--category", "ADMINLOG"])
+        self.assertEqual(args.note, "replaced the PLC battery")
+        self.assertEqual(args.category, ["USERLOG", "ADMINLOG"])
+
+    def test_without_a_note_nothing_is_ever_written(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        err = self._run(backend)
+        self.assertIn("disconnected MACHINE-042", err)
+        self.assertEqual(backend.writes, [],
+                         "a plain disconnect wrote to the account's log")
+
+    def test_a_note_is_written_exactly_once_after_the_teardown(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        backend.connect("MACHINE-042")
+        err = self._run(backend, ["--note", "replaced the PLC battery"])
+        self.assertEqual(backend.writes, [(1, "replaced the PLC battery", [])])
+        self.assertIn("disconnected MACHINE-042", err)
+        self.assertIn("noted", err)
+
+    def test_the_note_goes_to_the_device_the_status_named_before_the_teardown(self):
+        # The status is read before disconnect() for the name; the same reading
+        # is the only thing that still knows which device the note belongs to.
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        self._run(backend, ["--note", "note"])
+        self.assertEqual(backend.writes[0][0], 1)
+
+    def test_categories_are_forwarded(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        self._run(backend, ["--note", "note", "--category", "USERLOG"])
+        self.assertEqual(backend.writes[0][2], ["USERLOG"])
+
+    def test_a_whitespace_only_note_writes_nothing(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        self._run(backend, ["--note", "   \n "])
+        self.assertEqual(backend.writes, [])
+
+    def test_a_failed_note_still_reports_the_disconnect_as_done(self):
+        backend = NoteRecordingBackend(fail=True)
+        backend.login("test-account", "test-user", "test-password")
+        err = self._run(backend, ["--note", "replaced the PLC battery"])
+        self.assertIn("disconnected MACHINE-042", err)
+        self.assertIn("could not be saved", err)
+        self.assertIn("replaced the PLC battery", err,
+                      "the note text was lost with nowhere to read it back from")
+
+    def test_a_failed_note_never_reads_as_a_failed_disconnect(self):
+        backend = NoteRecordingBackend(fail=True)
+        backend.login("test-account", "test-user", "test-password")
+        backend.connect("MACHINE-042")
+        err = self._run(backend, ["--note", "note"])
+        self.assertNotIn("nothing to disconnect", err)
+        # Both facts, in that order: the tunnel is down, the note is not saved.
+        self.assertLess(err.index("disconnected MACHINE-042"), err.index("could not be saved"))
+
+    def test_a_note_with_nothing_connected_is_reported_not_silently_dropped(self):
+        backend = FakeBackend()
+        backend.login("test-account", "test-user", "test-password")
+        err = self._run(backend, ["--note", "replaced the PLC battery"])
+        self.assertIn("nothing to disconnect", err)
+        self.assertIn("could not be saved", err)
+        self.assertIn("replaced the PLC battery", err)
+
+    def test_a_note_failure_does_not_take_the_command_down(self):
+        # main() must exit 0: the disconnect -- the thing the command is for --
+        # happened. A non-zero exit here would read as a failed teardown.
+        class Failing(NoteRecordingBackend):
+            def __init__(self):
+                super().__init__(fail=True)
+
+        with mock.patch.object(cli, "make_backend",
+                              lambda name, server, socket_path=None, service_up=None:
+                              Failing()):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["--backend", "fake", "--account", "A", "--user", "u",
+                                 "--password", "p", "disconnect", "--note", "a note"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("could not be saved", err.getvalue())

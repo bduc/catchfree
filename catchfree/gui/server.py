@@ -620,6 +620,18 @@ class GuiServer:
                                      "sms_code", "send_sms")),
             "connect": (bridge.connect, ("device_id",)),
             "disconnect": (bridge.disconnect, ()),
+            # The per-device logbook. No control in the shipped page calls
+            # these three yet -- the disconnect prompt is a follow-up -- but
+            # they are the wire contract it will use, and add_device_log in
+            # particular is the ONE call in this whole project that writes to
+            # the Talk2M account. It is reachable only with the capability
+            # token, the same token that already permits login and connect,
+            # and Bridge refuses an empty message before the backend ever
+            # sees it.
+            "device_log": (bridge.device_log, ("device_id", "limit")),
+            "add_device_log": (bridge.add_device_log,
+                               ("device_id", "message", "categories")),
+            "log_categories": (bridge.log_categories, ()),
         }
 
     # -- addresses
