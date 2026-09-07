@@ -102,11 +102,48 @@ Fleet list and filters first, because that is what was asked for:
 - **The CLI stays standard-library only** and must never import `catchfree.desktop`. It ships as a
   zipapp.
 - **`catchfreed` stays standard-library only.** No Qt anywhere near the root process.
-- **PySide6 is optional.** `catchfree list|status|connect|dump|web` must all work on a box with no Qt
-  at all, and `catchfree gui` must degrade with an actionable message naming what to install — the
-  same rule that governed pywebview, and the reason `catchfree web` remains the answer on a server.
+- **PySide6 is optional, and its absence must fail softly.** See the section below; this is a
+  requirement, not an aspiration.
 - The device log's write guards are unchanged: `addLogLine` is still the only write, still never
   automatic, still never synthesised.
+
+## Missing libraries must fail softly
+
+catchfree is a working CLI on a bare server with no desktop packages, and it stays one. This was got
+right for pywebview and must be got right again; it is repeated here because the earlier version was
+deleted along with pywebview and the requirement outlived the code.
+
+- `import catchfree.cli` must succeed with **no Qt installed anywhere**. Nothing outside the
+  `catchfree/desktop/` modules may import PySide6, and those imports live inside the function that
+  needs them, never at module scope.
+- `catchfree --help` lists `gui` whether or not it can run. `list`, `status`, `connect`, `disconnect`,
+  `dump`, `log`, `logout` and `web` are entirely unaffected by its absence.
+- `catchfree gui` with something missing prints a short actionable message naming **which** piece is
+  absent and the exact command that fixes it, then exits non-zero. **No traceback ever reaches the
+  user.** A Qt import failure or a plugin failure is not a crash report; it is a missing package.
+- `catchfree gui --check` reports what is and is not available and exits 0/1 without opening
+  anything. That is what someone runs to find out why it will not start, and what a bug report pastes.
+- **There are three distinct failure modes here, not one**, and they surface at different moments and
+  need different advice:
+  1. **PySide6 is not installed** — an `ImportError`, at import time.
+     → `sudo apt install python3-pyside6.qtwidgets`
+  2. **PySide6 is installed but Qt cannot start a GUI** — no display, or no platform plugin for this
+     session. This surfaces when `QApplication` is constructed, not at import, and Qt's own message
+     ("could not load the Qt platform plugin") names nothing a person can act on. Detect it before
+     constructing a window if that can be done cheaply, and catch it around the construction
+     otherwise. Over SSH with no display this is the expected case, and the right advice is
+     `catchfree web`, which needs no display at all.
+  3. **Qt starts but there is no system tray** — `QSystemTrayIcon.isSystemTrayAvailable()` is false.
+     This is a bare window manager, or a Plasma session whose tray has been removed. It is **not** a
+     fatal condition: the window must still open, with the tray silently skipped and one line saying
+     so. Quitting must then still be possible from the window, or the app becomes unquittable.
+     This is the Qt analogue of "pywebview installed but no WebKit runtime", and it is the one most
+     likely to be missed, because it only appears on a machine that is not this one.
+- Structure the check so a future front end degrades the same way rather than hard-wiring it to
+  PySide6.
+- Tests must cover every one of those paths **without uninstalling anything** — inject the failure
+  and assert on the message and the exit code, and assert that `import catchfree.cli` needs no
+  third-party module.
 
 ## Risks worth stating now
 
