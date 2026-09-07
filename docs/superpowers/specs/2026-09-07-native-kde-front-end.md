@@ -1,0 +1,127 @@
+# A native KDE front end, and the rename that makes room for it
+
+Date: 2026-09-07
+Status: approved, not yet implemented
+Relates to: `2026-09-07-gui-over-loopback-http.md`, which stands — the browser UI is not going away.
+
+## What the user asked for
+
+A native-feeling KDE application: a system tray icon, and a real window carrying the fleet list and
+its filters. The existing browser UI is renamed from `gui` to `web` and continues to exist.
+
+## Why this is cheap, and why it was always going to be possible
+
+`catchfree/gui/bridge.py` is 956 lines, imports nothing outside the standard library and
+`catchfree.*`, and exposes every operation a front end needs: `snapshot`, `login`, `startup_login`,
+`fleet`, `connect`, `disconnect`, `status`, `stats`, `logs`, `steps`, `device_log`,
+`add_device_log`, `log_categories`, `get_settings`, `set_settings`, `close`.
+
+It has no idea a browser exists. That was the point of the seam and it has held through three
+delivery mechanisms now — pywebview, loopback HTTP, and next Qt. A Qt front end calls it
+**in-process**: no HTTP server, no capability token, no `Host`/`Origin` checks, no CSP, no browser.
+All of that machinery exists to make a *network* surface safe, and a Qt app does not have one.
+
+| | lines | fate under Qt |
+|---|---|---|
+| `bridge.py` | 956 | reused unchanged |
+| `server.py` | 865 | web delivery only |
+| `web/app.js` + `web/style.css` | 4,266 | replaced by widgets |
+
+Qt also removes a large part of what those 4,266 lines hand-build: `QAbstractTableModel` +
+`QSortFilterProxyModel` give sorting, filtering and keyboard navigation over 280 rows as library
+behaviour rather than as code we maintain and test.
+
+## Verified before committing to this
+
+- **The KDE tray protocol is live on this session.** `org.kde.StatusNotifierWatcher` (kded6) and
+  `org.kde.StatusNotifierHost` (plasmashell) are both on the user bus. This matters specifically
+  because the session is **Wayland**, where the legacy XEmbed system tray does not work at all.
+  `QSystemTrayIcon` speaks StatusNotifierItem, which is what Plasma implements.
+- **Bindings are packaged**: `python3-pyside6.qtwidgets` 6.8.2 and `python3-pyqt6` 6.9.1 in apt.
+  Neither installed today.
+
+## PySide6, not PyQt6
+
+PyQt6 is GPLv3 or a commercial licence; PySide6 is LGPL and is Qt's own binding. The repository has
+no licence file, so nothing forces the choice today — but PyQt6 would effectively make this GPLv3 the
+moment it is published, and PySide6 would not. The API difference is trivial. Choosing the one that
+does not constrain a decision nobody has taken yet.
+
+## Layout
+
+The current `catchfree/gui/` conflates a shared brain with one delivery mechanism. Split it:
+
+| path | what | deps |
+|---|---|---|
+| `catchfree/bridge.py` | every front-end decision. Moves up out of `gui/` | stdlib |
+| `catchfree/web/server.py` | the loopback HTTP server | stdlib |
+| `catchfree/web/assets/` | `index.html`, `style.css`, `app.js` | — |
+| `catchfree/desktop/tray.py` | the tray icon and its menu | PySide6 |
+| `catchfree/desktop/window.py` | the fleet window | PySide6 |
+| `catchfree/desktop/model.py` | `QAbstractTableModel` over fleet rows | PySide6 |
+
+Commands:
+
+- `catchfree web` — what `catchfree gui` does today, unchanged apart from the name, including
+  `--daemon`/`--open`/`--stop`.
+- `catchfree gui` — the native application: tray icon, and the window.
+
+A clean break, no alias. Nothing is deployed anywhere but this machine, and an alias that lingers is
+a second name to keep working forever.
+
+## The tray
+
+The part that earns its keep: state visible without opening anything.
+
+- The icon carries the state and nothing else — green connected, amber connecting, grey idle, red
+  failed. The same rule the web UI's palette follows.
+- Menu: the current connection with its uptime and throughput, Disconnect, a short list of recent
+  sites to connect to, Open catchfree, Quit.
+- It is a long-lived unprivileged process holding a `ServiceBackend`, exactly like any other client.
+  It does **not** hold a tunnel; `catchfreed` does. Quitting the tray must not drop a tunnel, for the
+  same reason closing a terminal does not.
+- Events arrive through `Bridge`'s existing bounded queue and pump thread. Qt has its own event loop,
+  so the callback must hand work across with a queued signal rather than touching widgets from the
+  pump thread — the one genuinely new concurrency question this introduces, and the one to get right.
+
+## The window
+
+Fleet list and filters first, because that is what was asked for:
+
+- `QTableView` over a `QAbstractTableModel` of fleet rows: name, serial, description, LAN, last seen,
+  holder, firmware. Sorting comes from `QSortFilterProxyModel`, not from us.
+- The same filters the web UI has — All / Online / Offline / Connected — and the same search across
+  name, description, serial and LAN IP.
+- The connection card above it: the five-step checklist while connecting, and the live statistics
+  when connected.
+- Native fonts, native HiDPI, native keyboard. That is the whole point; do not restyle Qt into
+  looking like the web UI.
+
+## What must not regress
+
+- **The CLI stays standard-library only** and must never import `catchfree.desktop`. It ships as a
+  zipapp.
+- **`catchfreed` stays standard-library only.** No Qt anywhere near the root process.
+- **PySide6 is optional.** `catchfree list|status|connect|dump|web` must all work on a box with no Qt
+  at all, and `catchfree gui` must degrade with an actionable message naming what to install — the
+  same rule that governed pywebview, and the reason `catchfree web` remains the answer on a server.
+- The device log's write guards are unchanged: `addLogLine` is still the only write, still never
+  automatic, still never synthesised.
+
+## Risks worth stating now
+
+- **A tray icon is a long-lived process holding a Talk2M session.** The idle reaper's behaviour, and
+  what happens when the session expires under a tray that is sitting in the corner doing nothing,
+  needs deciding rather than discovering.
+- **Wayland.** Tray works, verified. Window positioning, `activateWindow()` and raising an existing
+  window from a second launch are all more restricted under Wayland than X11, and are the likely
+  source of small irritations.
+- **Two front ends drift.** The web UI and the Qt window will render the same data, and the CLI a
+  third view of it. `bridge.py` is the guard against that — anything that decides something belongs
+  there, not in a view. Every rule that has already been settled once (null renders as a dash, a
+  fake backend must announce itself, `isMe` means "your other session") applies to the Qt window too
+  and should be tested there rather than assumed.
+- **Verification.** Qt cannot be driven the way a browser can. `QTest` and `pytest-qt` exist, and an
+  offscreen platform plugin (`QT_QPA_PLATFORM=offscreen`) makes a windowless run possible in tests —
+  but the lesson of this week stands: whatever cannot be exercised headlessly must be exercised by a
+  person before it is called finished.
