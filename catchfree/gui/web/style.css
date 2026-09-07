@@ -57,7 +57,13 @@
   --gap-l: 20px;
   --gap-xl: 32px;
   --pad: 16px;            /* inside a card or a row */
-  --column: 860px;        /* the single column of attention */
+  /* The single column of attention. Not a constant: at 860px on a wide
+   * window the fleet table was ellipsising descriptions and holder names
+   * with 500px of empty page beside it, which is a worse read than a
+   * slightly wider column. It grows with the window and stops at 1180px,
+   * beyond which a table row becomes a long trip for the eye from the name
+   * on the left to the last-seen on the right. */
+  --column: clamp(0px, calc(100vw - 2 * var(--gap-xl)), 1180px);
 
   /* -- the fleet table's columns --------------------------------------- */
   /* Every track below is a FIXED length or an fr share, and not one of them
