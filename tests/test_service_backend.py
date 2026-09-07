@@ -101,6 +101,31 @@ class LastSeenAndConnectedUsersTests(ServiceBackendTestCase):
         self.assertIsNone(rows["DRYER-2"]["lastSeen"])
 
 
+class FirmwareTests(ServiceBackendTestCase):
+    """`firmware`/`firmwareStatus` must survive the daemon socket round trip
+    exactly like lastSeen/connectedUsers did before them (see the class above).
+    """
+
+    def test_both_fields_are_present_and_typed_after_crossing_the_socket(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        for row in self.backend.fleet():
+            self.assertIn("firmware", row)
+            self.assertIn("firmwareStatus", row)
+            self.assertIsInstance(row["firmwareStatus"], dict)
+
+    def test_a_security_upgrade_flag_survives_intact(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertTrue(rows["PUMP-7"]["firmwareStatus"]["securityUpgradeAvailable"])
+        self.assertFalse(rows["MACHINE-042"]["firmwareStatus"]["securityUpgradeAvailable"])
+
+    def test_an_unknown_firmware_stays_none_across_the_socket(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertIsNone(rows["OVEN-12"]["firmware"])
+        self.assertIsNone(rows["OVEN-12"]["firmwareStatus"]["status"])
+
+
 class ErrorTests(ServiceBackendTestCase):
     def test_a_refusal_becomes_a_talk2m_error_with_its_hint(self):
         with self.assertRaises(Talk2MError) as caught:

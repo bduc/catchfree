@@ -116,6 +116,22 @@ class FleetRowShapeTests(SocketTestCase):
         self.assertEqual(rows["PUMP-7"]["connectedUsers"], [58204])
         self.assertIsNone(rows["DRYER-2"]["lastSeen"])
 
+    def test_firmware_and_firmware_status_cross_the_socket_as_plain_json(self):
+        # Same raw-wire check as above, for the two newer keys: a security
+        # upgrade flag and a None firmware both have to survive rpc.scrub and
+        # a JSON encode/decode pair, not just fleet_rows() in isolation.
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        frame = self.send(fh, 2, "fleet")
+        self.assertTrue(frame["ok"])
+        rows = {row["name"]: row for row in frame["result"]}
+        self.assertIn("firmware", rows["MACHINE-042"])
+        self.assertIn("firmwareStatus", rows["MACHINE-042"])
+        self.assertIsInstance(rows["MACHINE-042"]["firmwareStatus"], dict)
+        self.assertTrue(rows["PUMP-7"]["firmwareStatus"]["securityUpgradeAvailable"])
+        self.assertIsNone(rows["OVEN-12"]["firmware"])
+        self.assertIsNone(rows["OVEN-12"]["firmwareStatus"]["securityUpgradeAvailable"])
+
 
 class SubscribeTests(SocketTestCase):
     def test_events_stream_while_requests_still_work(self):

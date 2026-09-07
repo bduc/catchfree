@@ -67,13 +67,126 @@ def _connected_users(info):
     return list(users) if isinstance(users, (list, tuple)) else []
 
 
-def fleet_rows(startup):
-    """StartupInfo -> the fleet as both front-ends want to show it."""
+def _unknown_firmware_status():
+    """The `firmwareStatus` a row gets when nothing is known about it -- a
+    device the firmware calls never mentioned, or a total fetch failure (see
+    _fetch_firmware).
+
+    None in every slot, deliberately: `securityUpgradeAvailable: False` here
+    would read as "checked, and no, this device is fine", a claim this
+    function is in no position to make. Only a real answer from Talk2M earns
+    a `True` or a `False`; "we do not know" gets `None`, the same convention
+    `lastSeen`/`_last_seen` already uses for "Talk2M did not say".
+    """
+    return {"status": None, "statusText": None, "securityUpgradeAvailable": None}
+
+
+def _firmware_fields(firmware_map, device_id):
+    """(firmware name, firmwareStatus) for one device out of a map _fetch_firmware built.
+
+    `firmware_map` is None (no fetch attempted -- see DirectBackend._ensure_firmware,
+    called lazily), or {} / missing this device (the fetch ran but failed, or Talk2M's
+    answer simply never mentioned this id) -- all three collapse to the same "unknown"
+    pair here, because a caller cannot tell them apart and should not need to.
+    """
+    entry = (firmware_map or {}).get(device_id)
+    if not isinstance(entry, dict):
+        return None, _unknown_firmware_status()
+    status = entry.get("firmwareStatus")
+    if not isinstance(status, dict):
+        status = _unknown_firmware_status()
+    return entry.get("firmware"), status
+
+
+def _fetch_firmware(api, device_ids, language="en"):
+    """Best-effort per-device firmware info, keyed by device id -> {"firmware", "firmwareStatus"}.
+
+    Two Firmwares round trips, the same two calls eCatcher itself makes before it can
+    show a firmware column (src/ecatcher's Ewon.getDeviceFirmwareInfo, then
+    fetchFirmwaresInfos): getDevicesFirmwareInformationAndFleetDescription for the
+    per-device status and current version id, then getFirmwaresInformation to resolve
+    that version id to the human-readable name eCatcher's own fleet view shows.
+
+    `currentFirwareVersionId` -- HMS's own typo, in DeviceFirmwareInfo.java -- is the
+    key actually on the wire; the correctly-spelled version does not exist and reading
+    it would just always return None.
+
+    Both calls are role-gated like everything else this account might not be admin
+    for (see dump.py's own `_collect`), and unlike dump.py there is no per-key fault
+    slot to fall back into here: this function has exactly one job, handing
+    fleet_rows() a firmware map, so on ANY failure of the first call -- a fault, a
+    timeout, a shape Talk2M has never been observed to send -- the whole map degrades
+    to {}. A failure of only the second call (the name lookup) is narrower and is
+    handled on its own: every device still gets its real status/statusText/security
+    flag from the first call, just `firmware: None` instead of a version string.
+    Either way this never raises -- fleet_rows() renders an unknown device exactly as
+    it would one this call never heard of, and a failure to read firmware must never
+    stop someone opening a tunnel.
+
+    Never calls Firmwares.upgradeFirmware, and nothing here should ever grow a call
+    that does -- see CLAUDE.md and this project's read-only rule for every getter that
+    is not one of the two named above.
+    """
+    if not device_ids:
+        return {}
+    try:
+        info = api._call(api.api("Firmwares").getDevicesFirmwareInformationAndFleetDescription,
+                         api.token, list(device_ids), language)
+        entries = (info or {}).get("deviceFirmwareInfoList") or []
+        by_device = {}
+        version_ids = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("deviceId") is None:
+                continue
+            by_device[entry["deviceId"]] = entry
+            version_id = entry.get("currentFirwareVersionId")  # sic -- see docstring
+            if version_id is not None:
+                version_ids.add(version_id)
+        names = {}
+        if version_ids:
+            try:
+                firmwares = api._call(api.api("Firmwares").getFirmwaresInformation,
+                                      api.token, list(version_ids), language)
+            except Exception:
+                # The name lookup is a nice-to-have on top of status/statusText, which
+                # already came back fine above -- a device still gets a real status
+                # and a real security flag, just no version string to show.
+                firmwares = []
+            for fw in firmwares or []:
+                if isinstance(fw, dict) and fw.get("firmwareId") is not None:
+                    names[fw["firmwareId"]] = fw.get("name")
+        result = {}
+        for device_id, entry in by_device.items():
+            version_id = entry.get("currentFirwareVersionId")
+            result[device_id] = {
+                "firmware": names.get(version_id) if version_id is not None else None,
+                "firmwareStatus": {
+                    "status": entry.get("status"),
+                    "statusText": entry.get("statusText"),
+                    "securityUpgradeAvailable": bool(entry.get("securityUpgradeVersion")),
+                },
+            }
+        return result
+    except Exception:
+        return {}
+
+
+def fleet_rows(startup, firmware_map=None):
+    """StartupInfo (+ an optional firmware map from _fetch_firmware) -> the fleet
+    as both front-ends want to show it.
+
+    `firmware_map` is None for any caller that has not fetched firmware at all --
+    every existing caller before this field existed, and fleet_rows() itself when
+    called with just one argument (service.py's _expected_fleet_keys, in particular,
+    relies on this to still produce the full, current key set from a synthetic
+    StartupInfo with no firmware fetch behind it at all).
+    """
     connections = {c["deviceId"]: c
                    for c in (startup.get("DeviceConnectionInfos") or [])}
     rows = []
     for device in startup.get("deviceInfos") or []:
         info = connections.get(device["id"], {})
+        firmware, firmware_status = _firmware_fields(firmware_map, device["id"])
         rows.append({
             "id": device["id"],
             "name": device["name"],
@@ -85,6 +198,8 @@ def fleet_rows(startup):
             "status": STATUS_NAMES.get(info.get("connectionStatus"), "unknown"),
             "lastSeen": _last_seen(info.get("lastStatusDate")),
             "connectedUsers": _connected_users(info),
+            "firmware": firmware,
+            "firmwareStatus": firmware_status,
         })
     return sorted(rows, key=lambda row: row["name"].lower())
 
@@ -182,6 +297,11 @@ class DirectBackend(Backend):
         self._log = collections.deque(maxlen=LOG_LIMIT)
         self._account = None
         self._user = None
+        # None = not fetched for this session yet; a dict (possibly {}, on total
+        # failure -- see _fetch_firmware) once it has been. Populated lazily, by
+        # whichever of login() or fleet() needs it first, and reused for the rest
+        # of the session -- see _ensure_firmware's own docstring for why.
+        self._firmware = None
         self._sampler = stats_module.Sampler()
         # The daemon shares one DirectBackend across every client thread, and
         # Sampler.sample() mutates its baseline (self._last) without any
@@ -214,8 +334,8 @@ class DirectBackend(Backend):
                 # Re-attach. Replacing the session would orphan the tunnel it holds:
                 # openvpn still running, routes still installed, and Talk2M never
                 # told to disconnect the device.
-                return LoginResult("ok", fleet_rows(self._api.startup), None,
-                                   self._api.user_id)
+                return LoginResult("ok", fleet_rows(self._api.startup, self._ensure_firmware()),
+                                   None, self._api.user_id)
             raise Talk2MError(
                 "a tunnel is already up as %s" % self._user,
                 fault=Fault(None, "SessionBusy", "a tunnel is already up as %s" % self._user,
@@ -226,22 +346,41 @@ class DirectBackend(Backend):
             # Logging in again would just overwrite self._api.token, leaking the old
             # one against the account's session quota instead of closing it first.
             self._api.logout()
+        # A fresh login invalidates any firmware this backend cached for whoever
+        # was logged in before -- reachable above (the "went idle on its own"
+        # branch just above logs a *different* account back in without ever
+        # going through logout(), which is the usual place this gets cleared).
+        self._firmware = None
         info = self._api.login(user, password, account, sms_code=sms_code, send_sms=send_sms)
         two_step = info.get("twoStepAuthenticationInfo")
         if two_step:
             return LoginResult("two_step_required", [], two_step)
         self._account, self._user = account, user
         self._session = self._session_factory(self._api, on_event=self._emit)
-        return LoginResult("ok", fleet_rows(info), user_id=self._api.user_id)
+        return LoginResult("ok", fleet_rows(info, self._ensure_firmware()), user_id=self._api.user_id)
 
     def _require_session(self):
         if self._session is None:
             raise Talk2MError("not logged in")
         return self._session
 
+    def _ensure_firmware(self):
+        """This session's firmware map, fetching it once if nobody has yet.
+
+        Firmware barely changes and both calls behind it (see _fetch_firmware)
+        are fleet-wide, so fetching again on every fleet() would double this
+        backend's round trips to Talk2M for something that almost never has
+        anything new to say. Cached for the life of the session; login() and
+        logout() are what reset self._firmware to None again, not this method.
+        """
+        if self._firmware is None:
+            device_ids = [d["id"] for d in (self._api.startup or {}).get("deviceInfos") or []]
+            self._firmware = _fetch_firmware(self._api, device_ids)
+        return self._firmware
+
     def fleet(self):
         self._require_session()
-        return fleet_rows(self._api.startup)
+        return fleet_rows(self._api.startup, self._ensure_firmware())
 
     def connect(self, device_id):
         return self._require_session().connect(device_id)
@@ -273,6 +412,10 @@ class DirectBackend(Backend):
         self.disconnect()
         self._api.logout()
         self._session = None
+        # Invalidated, not carried into whatever session comes next -- a fresh
+        # login() re-fetches rather than handing a new (possibly different)
+        # account a stranger's firmware map.
+        self._firmware = None
 
     def release(self):
         # This session belongs to this process; nobody else could use it once we
@@ -291,18 +434,36 @@ FAKE_DEVICES = [
     # snapshot, so two fleet() calls a moment apart must agree exactly.
     # connectedUsers is left non-empty on one device so the "someone else has this
     # open" case has something to render.
+    #
+    # firmware/firmwareStatus mirror what _fetch_firmware would hand fleet_rows()
+    # after a real pair of Firmwares calls -- status is DeviceFirmwareStatus's own
+    # numbering (Commons/types/DeviceFirmwareStatus.java: 1 up to date, 2 security
+    # issues, 3 not supported, 4 unknown), and statusText is written the way HMS's
+    # own wording reads, not invented here. PUMP-7 is the one canned device with a
+    # security upgrade pending, so that path renders in the CLI and the GUI without
+    # touching a real account; OVEN-12 is the one with firmware left at None -- the
+    # "the calls ran but never mentioned this device" case _firmware_fields()
+    # collapses to the same unknown status as a total fetch failure.
     {"id": 1, "name": "MACHINE-042", "sn": "1904-0031", "description": "Filling line 1",
      "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0", "online": True,
-     "lastSeenAge": 180, "connectedUsers": []},
+     "lastSeenAge": 180, "connectedUsers": [],
+     "firmware": "13.2s0", "firmwareStatus": {"status": 1, "statusText": "Up to date",
+                                              "securityUpgradeAvailable": False}},
     {"id": 2, "name": "PUMP-7", "sn": "1904-0032", "description": "Transfer pump",
      "lanIp": "192.168.7.1", "subnetMask": "255.255.255.0", "online": False,
-     "lastSeenAge": 6 * 86400, "connectedUsers": [58204]},
+     "lastSeenAge": 6 * 86400, "connectedUsers": [58204],
+     "firmware": "10.2s0", "firmwareStatus": {"status": 2, "statusText": "Security update available",
+                                              "securityUpgradeAvailable": True}},
     {"id": 3, "name": "LINE-3", "sn": "1811-0007", "description": "Packaging",
      "lanIp": "192.168.3.1", "subnetMask": "255.255.255.0", "online": True,
-     "lastSeenAge": 45, "connectedUsers": []},
+     "lastSeenAge": 45, "connectedUsers": [],
+     "firmware": "13.2s0", "firmwareStatus": {"status": 1, "statusText": "Up to date",
+                                              "securityUpgradeAvailable": False}},
     {"id": 4, "name": "OVEN-12", "sn": "2001-0114", "description": "Curing oven",
      "lanIp": "192.168.12.1", "subnetMask": "255.255.255.0", "online": True,
-     "lastSeenAge": 4 * 3600, "connectedUsers": []},
+     "lastSeenAge": 4 * 3600, "connectedUsers": [],
+     "firmware": None, "firmwareStatus": {"status": None, "statusText": None,
+                                          "securityUpgradeAvailable": None}},
     # Deliberately on a network a laptop is likely to be on, so the host-route
     # fallback has something to trigger on in the GUI. lastSeenAge is None --
     # Talk2M does not guarantee lastStatusDate is populated for every device,
@@ -310,7 +471,9 @@ FAKE_DEVICES = [
     # unchecked until a real account disagreed.
     {"id": 5, "name": "DRYER-2", "sn": "2001-0115", "description": "Dryer, on a colliding LAN",
      "lanIp": "192.168.1.1", "subnetMask": "255.255.255.0", "online": True,
-     "lastSeenAge": None, "connectedUsers": []},
+     "lastSeenAge": None, "connectedUsers": [],
+     "firmware": "9.1", "firmwareStatus": {"status": 3, "statusText": "Firmware update not supported",
+                                           "securityUpgradeAvailable": False}},
 ]
 
 _FAKE_STEP_MESSAGES = {
@@ -437,6 +600,8 @@ class FakeBackend(Backend):
                 "status": "online" if device["online"] else "offline",
                 "lastSeen": device.get("lastSeen"),
                 "connectedUsers": list(device.get("connectedUsers") or []),
+                "firmware": device.get("firmware"),
+                "firmwareStatus": dict(device.get("firmwareStatus") or _unknown_firmware_status()),
             })
         return sorted(rows, key=lambda row: row["name"].lower())
 

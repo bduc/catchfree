@@ -257,6 +257,28 @@ def format_lan(row):
         return "%s/%s" % (lan_ip, mask)
 
 
+def format_firmware(row):
+    """`firmware`/`firmwareStatus` -> one short field: version, security flag folded in.
+
+    "which of my sites need a security update" is the actual question this data
+    answers (see backend._fetch_firmware), so that fact has to be visible in a
+    fixed-width table without a column of its own -- a `!` prefix does that: it
+    lands in the same character position on every row (this column is
+    left-aligned), so scanning straight down catches it the way scanning the
+    `status` column already catches "offline" without reading the whole word.
+    A prefix rather than a suffix on purpose, for that same reason: a suffix's
+    position drifts with the length of the version string above and below it.
+
+    `None` (genuinely unknown -- see backend._unknown_firmware_status) renders
+    as "-", the same "not measured" convention as format_bytes/format_last_seen.
+    Uses .get() throughout: a row from a daemon whose fleet_rows() predates
+    these two keys entirely must still render, not KeyError.
+    """
+    version = row.get("firmware") or "-"
+    status = row.get("firmwareStatus") or {}
+    return ("!" + version) if status.get("securityUpgradeAvailable") else version
+
+
 def format_table(header, rows, right=()):
     """Lay a table out to fit its own contents. Yields finished lines.
 
@@ -298,10 +320,18 @@ def cmd_list(backend, args):
     # last seen trails status rather than sitting up by id/name: it qualifies
     # status ("online, seen 3m ago") more than it identifies the device, and
     # appending it keeps the id/name/vpn ip/lan columns readers already know
-    # in the order they already know them.
+    # in the order they already know them. firmware sits just before status,
+    # not after it: id/name/vpn ip/lan/firmware all describe what the device
+    # *is* (network identity plus what it is running), fairly static between
+    # one `list` and the next, while status/last seen describe what it is
+    # *doing right now*. That also keeps status and last seen adjacent to
+    # each other exactly as before, so a row a stale daemon built without
+    # firmware fields at all -- see format_firmware's own docstring -- still
+    # lines the two live columns up the same way it always has.
     fleet = backend.fleet()
-    header = ("id", "name", "vpn ip", "lan", "status", "last seen")
+    header = ("id", "name", "vpn ip", "lan", "firmware", "status", "last seen")
     rows = [(row["id"], row["name"], row.get("vpnIp") or "-", format_lan(row),
+             format_firmware(row),
              "?" if row["status"] == "unknown" else row["status"],
              format_last_seen(row.get("lastSeen")))
             for row in fleet]

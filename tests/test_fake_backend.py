@@ -197,6 +197,41 @@ class FakeBackendTests(unittest.TestCase):
         second = self.backend.fleet()
         self.assertEqual(first, second)
 
+    def test_every_fleet_row_carries_both_firmware_keys(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        for row in self.backend.fleet():
+            self.assertIn("firmware", row)
+            self.assertIn("firmwareStatus", row)
+            self.assertIsInstance(row["firmwareStatus"], dict)
+            for key in ("status", "statusText", "securityUpgradeAvailable"):
+                self.assertIn(key, row["firmwareStatus"])
+
+    def test_at_least_one_device_has_a_pending_security_upgrade(self):
+        # backend.FAKE_DEVICES: PUMP-7 -- exercises the path a real account's
+        # security-issues device would take.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertTrue(rows["PUMP-7"]["firmwareStatus"]["securityUpgradeAvailable"])
+        self.assertIsNotNone(rows["PUMP-7"]["firmware"])
+
+    def test_at_least_one_device_has_an_unknown_firmware(self):
+        # backend.FAKE_DEVICES: OVEN-12 -- exercises the "firmware calls never
+        # mentioned this device" / total-failure path without needing a fault
+        # injected.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertIsNone(rows["OVEN-12"]["firmware"])
+        self.assertIsNone(rows["OVEN-12"]["firmwareStatus"]["status"])
+        self.assertIsNone(rows["OVEN-12"]["firmwareStatus"]["securityUpgradeAvailable"])
+
+    def test_a_device_with_no_security_upgrade_says_so_explicitly_not_unknown(self):
+        # MACHINE-042 has a real, known-good firmware status -- False, not None,
+        # is the correct answer: this is not the "we never found out" case.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertFalse(rows["MACHINE-042"]["firmwareStatus"]["securityUpgradeAvailable"])
+        self.assertIsNotNone(rows["MACHINE-042"]["firmwareStatus"]["status"])
+
     def test_status_fills_in_progressively_like_the_real_session(self):
         self.backend.login("Acme", "bob", "hunter2")
         seen = {}

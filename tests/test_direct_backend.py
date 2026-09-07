@@ -50,6 +50,62 @@ class FakeApi:
         self.logged_out = True
 
 
+class FirmwareFakeApi(FakeApi):
+    """FakeApi plus a controllable Firmwares double, for the firmware-fetch tests.
+
+    `api()`/`_call()` mirror the shape backend._fetch_firmware actually calls
+    through (see protocol.py's Talk2M.api/_call and dump.py's tests, which use
+    the same convention): `api.api("Firmwares")` returns a namespace object,
+    `api._call(fn, *args)` just runs `fn(*args)`. Returning self from api() and
+    putting the two Firmwares methods directly on this class satisfies both
+    without a second class.
+    """
+
+    def __init__(self, response=None, firmware_info=None, firmware_names=None,
+                fail_info=False, fail_names=False):
+        super().__init__(response)
+        # The raw getDevicesFirmwareInformationAndFleetDescription result --
+        # {"fleetGeneralDescription": ..., "deviceFirmwareInfoList": [...]}.
+        self.firmware_info = firmware_info if firmware_info is not None else {
+            "fleetGeneralDescription": "", "deviceFirmwareInfoList": []}
+        # The raw getFirmwaresInformation result -- a plain list of FirmwareInfo dicts.
+        self.firmware_names = firmware_names if firmware_names is not None else []
+        self.fail_info = fail_info
+        self.fail_names = fail_names
+        self.info_calls = 0
+        self.names_calls = 0
+        self.info_args = None
+        self.names_args = None
+
+    def api(self, remote_class):
+        assert remote_class == "Firmwares", remote_class
+        return self
+
+    @staticmethod
+    def _call(fn, *args):
+        return fn(*args)
+
+    def getDevicesFirmwareInformationAndFleetDescription(self, token, device_ids, language):
+        self.info_calls += 1
+        self.info_args = (token, list(device_ids), language)
+        if self.fail_info:
+            raise RuntimeError("Firmwares.getDevicesFirmwareInformationAndFleetDescription boom")
+        return self.firmware_info
+
+    def getFirmwaresInformation(self, token, firmware_ids, language):
+        self.names_calls += 1
+        self.names_args = (token, list(firmware_ids), language)
+        if self.fail_names:
+            raise RuntimeError("Firmwares.getFirmwaresInformation boom")
+        return self.firmware_names
+
+
+def make_firmware_backend(**kwargs):
+    api = FirmwareFakeApi(**kwargs)
+    backend = DirectBackend(api_factory=lambda server: api)
+    return backend, api
+
+
 class FakeSession:
     def __init__(self, api, on_event=None):
         self.api = api
@@ -439,6 +495,172 @@ class StatsConcurrencyTests(unittest.TestCase):
 
             release_probe.set()
             first.join(5)
+
+
+class FirmwareTests(unittest.TestCase):
+    """DirectBackend's firmware cache: fetched once per session, degrades to
+    unknown on any failure, never lets a firmware problem touch the rest of
+    the fleet row.
+    """
+
+    def test_the_hms_typo_key_is_the_one_actually_read(self):
+        # DeviceFirmwareInfo.java really does spell it "currentFirwareVersionId"
+        # (see CLAUDE.md/PROTOCOL.md) -- that is the key on the wire.
+        backend, _api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirwareVersionId": 501, "status": 1,
+                 "statusText": "Up to date", "securityUpgradeVersion": ""},
+            ]},
+            firmware_names=[{"firmwareId": 501, "name": "13.2s0"}],
+        )
+        backend.login("Acme", "bob", "hunter2")
+        row = [r for r in backend.fleet() if r["id"] == 1][0]
+        self.assertEqual(row["firmware"], "13.2s0")
+
+    def test_the_correctly_spelled_key_does_not_exist_on_the_wire(self):
+        backend, _api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirmwareVersionId": 501, "status": 1,
+                 "statusText": "Up to date"},
+            ]},
+            firmware_names=[{"firmwareId": 501, "name": "13.2s0"}],
+        )
+        backend.login("Acme", "bob", "hunter2")
+        row = [r for r in backend.fleet() if r["id"] == 1][0]
+        self.assertIsNone(row["firmware"],
+                          "the correctly-spelled key must not be read")
+
+    def test_version_ids_map_to_names(self):
+        backend, _api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirwareVersionId": 501, "status": 1,
+                 "statusText": "Up to date"},
+                {"deviceId": 2, "currentFirwareVersionId": 480, "status": 2,
+                 "statusText": "Security update available",
+                 "securityUpgradeVersion": "10.3s0"},
+            ]},
+            firmware_names=[{"firmwareId": 501, "name": "13.2s0"},
+                           {"firmwareId": 480, "name": "10.2s0"}],
+        )
+        backend.login("Acme", "bob", "hunter2")
+        rows = {r["id"]: r for r in backend.fleet()}
+        self.assertEqual(rows[1]["firmware"], "13.2s0")
+        self.assertEqual(rows[2]["firmware"], "10.2s0")
+        self.assertTrue(rows[2]["firmwareStatus"]["securityUpgradeAvailable"])
+        self.assertFalse(rows[1]["firmwareStatus"]["securityUpgradeAvailable"])
+        self.assertEqual(rows[1]["firmwareStatus"]["statusText"], "Up to date")
+
+    def test_a_device_the_firmware_call_never_mentions_gets_none_and_unknown_status(self):
+        backend, _api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirwareVersionId": 501, "status": 1,
+                 "statusText": "Up to date"},
+            ]},  # device 2 (PUMP-7) is not mentioned at all
+            firmware_names=[{"firmwareId": 501, "name": "13.2s0"}],
+        )
+        backend.login("Acme", "bob", "hunter2")
+        row = [r for r in backend.fleet() if r["id"] == 2][0]
+        self.assertIsNone(row["firmware"])
+        self.assertEqual(row["firmwareStatus"],
+                         {"status": None, "statusText": None, "securityUpgradeAvailable": None})
+
+    def test_a_faulting_first_call_leaves_the_fleet_intact(self):
+        backend, _api = make_firmware_backend(fail_info=True)
+        backend.login("Acme", "bob", "hunter2")
+        rows = backend.fleet()
+        self.assertEqual(len(rows), 2, "a firmware fault must not drop a device from the fleet")
+        for row in rows:
+            self.assertIsNone(row["firmware"])
+            self.assertEqual(row["firmwareStatus"],
+                             {"status": None, "statusText": None, "securityUpgradeAvailable": None})
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(by_id[1]["vpnIp"], "10.0.0.5")
+        self.assertEqual(by_id[1]["status"], "online")
+        self.assertEqual(by_id[2]["status"], "offline")
+
+    def test_a_faulting_second_call_keeps_status_and_security_but_drops_the_name(self):
+        backend, _api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirwareVersionId": 501, "status": 2,
+                 "statusText": "Security update available",
+                 "securityUpgradeVersion": "10.3s0"},
+            ]},
+            fail_names=True,
+        )
+        backend.login("Acme", "bob", "hunter2")
+        row = [r for r in backend.fleet() if r["id"] == 1][0]
+        self.assertIsNone(row["firmware"])
+        self.assertEqual(row["firmwareStatus"]["status"], 2)
+        self.assertEqual(row["firmwareStatus"]["statusText"], "Security update available")
+        self.assertTrue(row["firmwareStatus"]["securityUpgradeAvailable"])
+
+    def test_an_unexpected_shape_does_not_raise(self):
+        for bogus in (None, [], "not a dict", 42,
+                     {"deviceFirmwareInfoList": "not a list"},
+                     {"deviceFirmwareInfoList": ["not", "dicts"]},
+                     {"deviceFirmwareInfoList": [{"currentFirwareVersionId": 501}]}):  # no deviceId
+            backend, api = make_firmware_backend()
+            api.firmware_info = bogus  # bypass __init__'s None-means-default handling
+            backend.login("Acme", "bob", "hunter2")
+            rows = backend.fleet()
+            self.assertEqual(len(rows), 2, "malformed firmware info (%r) must not drop devices"
+                             % (bogus,))
+            for row in rows:
+                self.assertIsNone(row["firmware"], "malformed firmware info (%r) leaked a value"
+                                  % (bogus,))
+
+    def test_fetched_once_per_session_not_once_per_fleet_call(self):
+        backend, api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirwareVersionId": 501, "status": 1,
+                 "statusText": "Up to date"},
+            ]},
+            firmware_names=[{"firmwareId": 501, "name": "13.2s0"}],
+        )
+        backend.login("Acme", "bob", "hunter2")  # already populates the cache
+        backend.fleet()
+        backend.fleet()
+        backend.fleet()
+        self.assertEqual(api.info_calls, 1)
+        self.assertEqual(api.names_calls, 1)
+
+    def test_no_device_ids_skips_the_call_entirely(self):
+        backend, api = make_firmware_backend(response={
+            "token": "tok", "loggedUserInfo": {"id": 77},
+            "accountPublicInfo": {"name": "Acme"},
+            "deviceInfos": [], "DeviceConnectionInfos": [],
+        })
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(backend.fleet(), [])
+        self.assertEqual(api.info_calls, 0)
+
+    def test_the_cache_is_dropped_on_logout(self):
+        backend, api = make_firmware_backend(
+            firmware_info={"deviceFirmwareInfoList": [
+                {"deviceId": 1, "currentFirwareVersionId": 501, "status": 1,
+                 "statusText": "Up to date"},
+            ]},
+            firmware_names=[{"firmwareId": 501, "name": "13.2s0"}],
+        )
+        backend.login("Acme", "bob", "hunter2")
+        backend.fleet()
+        self.assertEqual(api.info_calls, 1)
+        backend.logout()
+        backend.login("Acme", "bob", "hunter2")
+        self.assertEqual(api.info_calls, 2,
+                         "logging back in must re-fetch, not reuse a stale cache")
+
+    def test_upgradeFirmware_is_never_called_from_the_backend_module(self):
+        # It writes and acts on real hardware at a customer site -- CLAUDE.md and
+        # this task are explicit that only the two read-only Firmwares calls this
+        # module actually uses may ever be called. A source-level check because
+        # there is no code path left to unit-test the *absence* of a call from --
+        # looks for actual call syntax, not the bare word, so a comment
+        # explaining the rule (like this test, and like backend.py's own
+        # docstring) does not trip its own guard.
+        import inspect
+        from catchfree import backend as backend_module
+        self.assertNotIn("upgradeFirmware(", inspect.getsource(backend_module))
 
 
 if __name__ == "__main__":

@@ -134,6 +134,32 @@ class FormatLanTests(unittest.TestCase):
                          "not-an-ip/wat")
 
 
+class FormatFirmwareTests(unittest.TestCase):
+    def test_a_known_version_with_no_security_upgrade_is_shown_plain(self):
+        row = {"firmware": "13.2s0",
+               "firmwareStatus": {"status": 1, "statusText": "Up to date",
+                                  "securityUpgradeAvailable": False}}
+        self.assertEqual(cli.format_firmware(row), "13.2s0")
+
+    def test_a_pending_security_upgrade_gets_a_leading_marker(self):
+        row = {"firmware": "10.2s0",
+               "firmwareStatus": {"status": 2, "statusText": "Security update available",
+                                  "securityUpgradeAvailable": True}}
+        self.assertEqual(cli.format_firmware(row), "!10.2s0")
+
+    def test_an_unknown_firmware_is_a_dash(self):
+        row = {"firmware": None,
+               "firmwareStatus": {"status": None, "statusText": None,
+                                  "securityUpgradeAvailable": None}}
+        self.assertEqual(cli.format_firmware(row), "-")
+
+    def test_a_row_that_predates_both_keys_does_not_raise(self):
+        # A daemon whose fleet_rows() predates the firmware fields entirely --
+        # the same tolerance format_last_seen/format_lan already have for a
+        # stale service, see warn_stale_service.
+        self.assertEqual(cli.format_firmware({"id": 1, "name": "OLD"}), "-")
+
+
 class CredentialTests(unittest.TestCase):
     def test_file_is_read(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -172,8 +198,29 @@ class ListOutputTests(unittest.TestCase):
         # The header names and their order are the contract; the widths are
         # not, because the table is laid out to fit whatever the fleet holds.
         self.assertEqual(lines[0].split(),
-                         "id name vpn ip lan status last seen".split())
+                         "id name vpn ip lan firmware status last seen".split())
         self.assertTrue(any("MACHINE-042" in line for line in lines))
+
+    def test_list_marks_a_pending_security_upgrade_distinctly_from_one_with_none(self):
+        # backend.FAKE_DEVICES: PUMP-7 has a security upgrade pending, MACHINE-042
+        # does not -- the whole point of showing firmware in `list` is being able
+        # to tell those two apart at a glance.
+        code, out, _err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertEqual(code, 0)
+        pump = [l for l in out.splitlines() if "PUMP-7" in l][0]
+        machine = [l for l in out.splitlines() if "MACHINE-042" in l][0]
+        self.assertIn("!", pump.split()[4])
+        self.assertNotIn("!", machine.split()[4])
+
+    def test_list_shows_a_dash_for_a_device_with_no_firmware_info(self):
+        # OVEN-12 is canned with firmware=None -- e.g. the firmware calls faulted,
+        # or simply never mentioned this device.
+        code, out, _err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertEqual(code, 0)
+        line = [l for l in out.splitlines() if "OVEN-12" in l][0]
+        self.assertEqual(line.split()[4], "-")
 
     def test_list_shows_a_relative_last_seen_age(self):
         # FakeBackend's MACHINE-042 is canned a few minutes old (backend.FAKE_DEVICES).
