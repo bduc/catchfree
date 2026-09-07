@@ -1868,7 +1868,12 @@ function deviceLogPanel(row) {
     return wrap;
   }
   var list = node("ul", "device-log-lines");
-  for (var i = 0; i < entry.lines.length; i++) {
+  /* Newest first. Talk2M hands the block back oldest-first, which reads well
+   * as a story and badly in a panel that opens at its own top: what someone
+   * expanding a row wants first is what happened at that site most recently.
+   * Walked backwards rather than reversed() so the caller's array is left
+   * alone -- it is the cached entry, and the next render reads it again. */
+  for (var i = entry.lines.length - 1; i >= 0; i--) {
     list.appendChild(deviceLogLine(entry.lines[i]));
   }
   wrap.appendChild(list);

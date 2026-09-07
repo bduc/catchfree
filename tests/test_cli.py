@@ -1677,7 +1677,10 @@ class LogSubcommandTests(unittest.TestCase):
         backend = FakeBackend()
         backend.login("test-account", "test-user", "test-password")
         out, _err = self._run(backend, ["MACHINE-042"])
-        expected = backend.device_log("MACHINE-042")["lines"]
+        # Newest first: Talk2M returns the block oldest-first, and the last
+        # thing printed is what stays on screen, so the order is reversed on
+        # the way out.
+        expected = list(reversed(backend.device_log("MACHINE-042")["lines"]))
         # Compared whole, not line by line: one canned entry carries an embedded
         # newline (Talk2M log text is free-form), and it must print as it is
         # rather than being flattened or escaped on the way out.

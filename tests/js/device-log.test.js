@@ -99,7 +99,7 @@ test("a quiet loading state shows immediately, before the fetch answers",
 
 // -- the three outcomes ----------------------------------------------------
 
-test("entries render, most information first, oldest included", async function () {
+test("entries render newest first, oldest still included", async function () {
   var lines = [
     "2026-08-19T07:41:02 EWONSTATUS:DEV1:eWON Status ONLINE",
     "2026-09-02T06:55:31 ADMINLOG:DEV1:USR77:LOG>firmware left at 13.2s0 on purpose"
@@ -112,8 +112,12 @@ test("entries render, most information first, oldest included", async function (
   await app.flush();
   var items = app.all(".device-log-line");
   assert.strictEqual(items.length, 2);
-  assert.match(items[0].textContent, /EWONSTATUS/);
-  assert.match(items[1].textContent, /firmware left at 13\.2s0/);
+  // Talk2M hands the block back oldest-first; the panel opens at its own top,
+  // so the most recent thing that happened at the site has to be there.
+  assert.match(items[0].textContent, /firmware left at 13\.2s0/,
+    "the newest entry must be first");
+  assert.match(items[1].textContent, /EWONSTATUS/,
+    "and the oldest is still shown, just below it");
 });
 
 test("a leading ISO timestamp is pulled into its own field, dimmed", async function () {
@@ -146,9 +150,11 @@ test("a line that does not match the timestamp grammar is never dropped -- "
   // empty or whitespace, because a caller that trims those away would be
   // deciding they are not worth reading, which is not this file's call.
   assert.strictEqual(items.length, 3);
-  assert.strictEqual(items[0].querySelector(".device-log-time"), null,
+  // Rendered newest-first, so the line Talk2M sent first is the last row.
+  var oddest = items[items.length - 1];
+  assert.strictEqual(oddest.querySelector(".device-log-time"), null,
     "no timestamp field invented for a line that has none");
-  assert.strictEqual(items[0].textContent, "not a log line at all");
+  assert.strictEqual(oddest.textContent, "not a log line at all");
 });
 
 test("no entries reads as 'no entries yet', not as an error or a blank panel",

@@ -703,12 +703,17 @@ def cmd_device_log(backend, args):
         # refusal -- `catchfree log` with no argument did not show a log.
         raise Talk2MError("log needs a device name or id (or --categories)")
     block = backend.device_log(args.device, limit=args.limit)
-    for line in block["lines"]:
+    # Newest first. Talk2M returns a block oldest-first, which is the right
+    # order for reading a story and the wrong one for a terminal: the last
+    # thing printed is what stays on screen, and what someone running this
+    # wants to see without scrolling is what happened at that site most
+    # recently, not what happened first.
+    for line in reversed(block["lines"]):
         print(line)
     if not block["lines"]:
         print("no log entries for %s" % args.device, file=sys.stderr)
     if block["moreData"]:
-        print("(more above; raise --limit to see further back)", file=sys.stderr)
+        print("(more below; raise --limit to see further back)", file=sys.stderr)
     if block["code"]:
         # eCatcher only trusts `lines` when code == 0, so a caller has to be
         # able to see that this answer is a partial one.
