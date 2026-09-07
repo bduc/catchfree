@@ -327,6 +327,31 @@ def format_holders(row):
     return label if extra <= 0 else "%s +%d" % (label, extra)
 
 
+def _cell(value):
+    """One table cell, flattened to something a terminal draws at its own length.
+
+    A device name is free text, typed by whoever commissioned the site and
+    often pasted from a spreadsheet, so a tab or a newline in one is ordinary
+    rather than exotic. Both wreck a measured layout, and each in its own way:
+    len() counts a tab as one character while the terminal expands it to the
+    next tab stop, so every column after it shifts; a newline splits the row
+    across two lines outright; a carriage return sends the cursor back to the
+    start and overwrites what was already drawn. Accented characters are fine
+    -- one code point, one cell -- which is why this replaces the control
+    characters rather than trying to police the alphabet.
+
+    Runs of whitespace collapse to one space and the ends are trimmed, so a
+    name that arrives padded lines up with one that does not.
+    """
+    if value is None:
+        return "-"
+    text = value if isinstance(value, str) else str(value)
+    # Anything C0 (tab, newline, carriage return and friends) plus DEL. Note
+    # this deliberately does not touch the DATA -- only what is being drawn.
+    text = "".join(" " if (ch < " " or ch == "\x7f") else ch for ch in text)
+    return " ".join(text.split())
+
+
 def format_table(header, rows, right=()):
     """Lay a table out to fit its own contents. Yields finished lines.
 
@@ -341,8 +366,12 @@ def format_table(header, rows, right=()):
     numbers line up by place value or they are harder to compare, not easier.
     The last column is never padded -- trailing whitespace on every line is
     invisible until it lands in a diff or a paste.
+
+    Every cell is flattened first -- see `_cell`. Measuring is only half of
+    staying aligned; the other half is that what was measured is what the
+    terminal actually draws.
     """
-    cells = [[("-" if value is None else str(value)) for value in row] for row in rows]
+    cells = [[_cell(value) for value in row] for row in rows]
     widths = [len(title) for title in header]
     for row in cells:
         for index, value in enumerate(row):

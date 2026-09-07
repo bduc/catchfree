@@ -1496,6 +1496,48 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class CellFlatteningTests(unittest.TestCase):
+    """A cell has to draw at the width it was measured at.
+
+    Device names are free text, often pasted from a spreadsheet, so a tab or
+    a newline in one is ordinary. Measuring with len() and then letting the
+    terminal expand a tab, or split the row on a newline, undoes the whole
+    point of laying the table out to fit.
+    """
+
+    def test_a_tab_becomes_a_space(self):
+        self.assertEqual(cli._cell("Atelier\tDupont"), "Atelier Dupont")
+
+    def test_a_newline_becomes_a_space(self):
+        self.assertEqual(cli._cell("Atelier\nDupont"), "Atelier Dupont")
+
+    def test_a_carriage_return_becomes_a_space(self):
+        self.assertEqual(cli._cell("Depot\rX"), "Depot X")
+
+    def test_runs_of_whitespace_collapse_and_ends_are_trimmed(self):
+        self.assertEqual(cli._cell("  Garage   Simon  "), "Garage Simon")
+
+    def test_accented_letters_are_left_alone(self):
+        # One code point, one terminal cell: nothing to fix, and mangling
+        # these would break Belgian and French site names for no reason.
+        self.assertEqual(cli._cell("Boulangerie Prevot"), "Boulangerie Prevot")
+        self.assertEqual(cli._cell(u"Boulangerie Pr\u00e9v\u00f4t"),
+                         u"Boulangerie Pr\u00e9v\u00f4t")
+
+    def test_none_is_still_a_dash(self):
+        self.assertEqual(cli._cell(None), "-")
+
+    def test_a_control_character_never_reaches_a_rendered_line(self):
+        rows = [(1, "Atelier\tDupont\nSilly", "online"), (2, "Ath", "offline")]
+        lines = list(cli.format_table(("id", "name", "status"), rows, right={0}))
+        for line in lines:
+            self.assertNotIn("\t", line)
+            self.assertNotIn("\n", line)
+            self.assertNotIn("\r", line)
+        # and the layout survives: status starts at the same offset on both rows
+        self.assertEqual(lines[1].index("online"), lines[2].index("offline"))
+
+
 class FormatTableTests(unittest.TestCase):
     """The fleet table is laid out to fit its contents.
 
