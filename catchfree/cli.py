@@ -1,6 +1,7 @@
 """The command line: argv in, backend calls, text out. No protocol, no openvpn."""
 
 import argparse
+import datetime
 import json
 import os
 import signal
@@ -150,13 +151,55 @@ def make_backend(name, server, socket_path=DEFAULT_SOCKET, service_up=None):
 
 # -- commands
 
+def format_last_seen(value, now=None):
+    """`lastSeen` (an ISO-8601 string, or None) -> a short relative age.
+
+    45s, 3m, 4h, 6d -- the coarsest unit that fits, floored. `None` -- absent
+    from Talk2M, or a value that failed to parse -- renders as "-", the same
+    "not measured" convention as format_bytes/format_rate, never as an empty
+    column and never as the word "never" (Talk2M not reporting a date is not
+    the same claim as "this device has never been seen").
+
+    Talk2M's dateTime.iso8601 values carry no UTC offset; the decompiled
+    encoder (XmlRpcDateUtils, see src/) always formats in UTC, so a naive
+    (offset-less) value here is treated as UTC rather than local time.
+    """
+    if not value:
+        return "-"
+    try:
+        seen = datetime.datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return "-"
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=datetime.timezone.utc)
+    reference = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=datetime.timezone.utc)
+    elapsed = max(0.0, (reference - seen).total_seconds())
+    if elapsed < 60:
+        return "%ds" % elapsed
+    minutes = elapsed / 60
+    if minutes < 60:
+        return "%dm" % minutes
+    hours = minutes / 60
+    if hours < 24:
+        return "%dh" % hours
+    return "%dd" % (hours / 24)
+
+
 def cmd_list(backend, _args):
-    print("%-6s %-28s %-16s %-18s %s" % ("id", "name", "vpn ip", "lan", "status"))
+    # last seen trails status rather than sitting up by id/name: it qualifies
+    # status ("online, seen 3m ago") more than it identifies the device, and
+    # appending it keeps the id/name/vpn ip/lan columns readers already know
+    # at their existing widths and positions instead of reshuffling them.
+    print("%-6s %-28s %-16s %-18s %-8s %s"
+          % ("id", "name", "vpn ip", "lan", "status", "last seen"))
     for row in backend.fleet():
         lan = "%s/%s" % (row.get("lanIp") or "-", row.get("subnetMask") or "-")
         status = "?" if row["status"] == "unknown" else row["status"]
-        print("%-6s %-28s %-16s %-18s %s"
-              % (row["id"], row["name"], row.get("vpnIp") or "-", lan, status))
+        print("%-6s %-28s %-16s %-18s %-8s %s"
+              % (row["id"], row["name"], row.get("vpnIp") or "-", lan, status,
+                 format_last_seen(row.get("lastSeen"))))
 
 
 def format_bytes(value):

@@ -57,6 +57,49 @@ class ParityTests(ServiceBackendTestCase):
         self.assertEqual(self.backend.connect(1)["device"]["id"], 1)
 
 
+class LastSeenAndConnectedUsersTests(ServiceBackendTestCase):
+    """lastSeen/connectedUsers must survive the daemon socket round trip intact.
+
+    Everything the daemon sends passes through rpc.scrub and a JSON encode/decode
+    pair; a naive datetime specifically is the shape this project has been bitten
+    by before (see rpc.encode's own docstring), so this is exercised end to end
+    over the real socket, not just through fleet_rows in isolation.
+    """
+
+    def test_both_fields_are_present_and_typed_after_crossing_the_socket(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        for row in self.backend.fleet():
+            self.assertIn("lastSeen", row)
+            self.assertIn("connectedUsers", row)
+            self.assertIsInstance(row["connectedUsers"], list)
+            if row["lastSeen"] is not None:
+                self.assertIsInstance(row["lastSeen"], str)
+
+    def test_connected_users_values_survive_intact(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertEqual(rows["PUMP-7"]["connectedUsers"], [58204])
+        self.assertEqual(rows["MACHINE-042"]["connectedUsers"], [])
+
+    def test_a_last_seen_value_parses_back_to_the_same_instant(self):
+        import datetime
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        direct = FakeBackend()
+        direct.login("Acme", "bob", "hunter2")
+        direct_rows = {row["name"]: row for row in direct.fleet()}
+        got = datetime.datetime.fromisoformat(rows["MACHINE-042"]["lastSeen"])
+        want = datetime.datetime.fromisoformat(direct_rows["MACHINE-042"]["lastSeen"])
+        # Both sides sample FakeBackend's own clock independently, a moment
+        # apart -- assert they agree to the second, not exactly.
+        self.assertLess(abs((got - want).total_seconds()), 5)
+
+    def test_dryer_2_keeps_its_none_last_seen_across_the_socket(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertIsNone(rows["DRYER-2"]["lastSeen"])
+
+
 class ErrorTests(ServiceBackendTestCase):
     def test_a_refusal_becomes_a_talk2m_error_with_its_hint(self):
         with self.assertRaises(Talk2MError) as caught:

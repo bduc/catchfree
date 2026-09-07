@@ -1,4 +1,5 @@
 import argparse
+import datetime
 import io
 import json
 import os
@@ -128,9 +129,27 @@ class ListOutputTests(unittest.TestCase):
             ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        self.assertEqual(lines[0],
-                         "id     name                         vpn ip           lan                status")
+        self.assertEqual(
+            lines[0],
+            "id     name                         vpn ip           lan                status   last seen")
         self.assertTrue(any("MACHINE-042" in line for line in lines))
+
+    def test_list_shows_a_relative_last_seen_age(self):
+        # FakeBackend's MACHINE-042 is canned a few minutes old (backend.FAKE_DEVICES).
+        code, out, _err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertEqual(code, 0)
+        line = [l for l in out.splitlines() if "MACHINE-042" in l][0]
+        self.assertRegex(line.split()[-1], r"^\d+m$")
+
+    def test_list_shows_a_dash_for_a_device_with_no_last_seen(self):
+        # DRYER-2 is canned with lastSeenAge=None -- Talk2M does not guarantee
+        # every device carries a lastStatusDate.
+        code, out, _err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
+        self.assertEqual(code, 0)
+        line = [l for l in out.splitlines() if "DRYER-2" in l][0]
+        self.assertEqual(line.split()[-1], "-")
 
     def test_login_notice_goes_to_stderr_so_dump_stays_pipeable(self):
         _code, out, err = self._run(
@@ -275,7 +294,11 @@ class ListRenderingTests(unittest.TestCase):
         with redirect_stdout(out):
             cli.cmd_list(UnknownStatusBackend(), None)
         line = [l for l in out.getvalue().splitlines() if "MYSTERY" in l][0]
-        self.assertTrue(line.rstrip().endswith("?"))
+        fields = line.split()
+        self.assertEqual(fields[-2], "?", "an unknown status should render as '?'")
+        # This row's dict has no "lastSeen" key at all, not just a None value --
+        # cmd_list must tolerate a row that predates this field, not KeyError.
+        self.assertEqual(fields[-1], "-", "a row with no lastSeen key must render '-'")
 
 
 class StatusTests(unittest.TestCase):
@@ -376,6 +399,80 @@ class FormatRateTests(unittest.TestCase):
 
     def test_appends_per_second(self):
         self.assertEqual(cli.format_rate(1536), "1.5 KiB/s")
+
+
+class FormatLastSeenTests(unittest.TestCase):
+    """cli.format_last_seen: an ISO-8601 string (or None) -> a short relative age."""
+
+    NOW = datetime.datetime(2026, 9, 7, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+    def test_none_is_a_dash(self):
+        self.assertEqual(cli.format_last_seen(None, now=self.NOW), "-")
+
+    def test_empty_string_is_a_dash(self):
+        self.assertEqual(cli.format_last_seen("", now=self.NOW), "-")
+
+    def test_unparsable_value_is_a_dash_not_a_raise(self):
+        self.assertEqual(cli.format_last_seen("not-a-date", now=self.NOW), "-")
+        self.assertEqual(cli.format_last_seen("2026-13-99T99:99:99", now=self.NOW), "-")
+
+    def test_seconds(self):
+        seen = (self.NOW - datetime.timedelta(seconds=45)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "45s")
+
+    def test_just_under_a_minute_stays_in_seconds(self):
+        seen = (self.NOW - datetime.timedelta(seconds=59)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "59s")
+
+    def test_exactly_a_minute_rolls_over(self):
+        seen = (self.NOW - datetime.timedelta(seconds=60)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "1m")
+
+    def test_minutes(self):
+        seen = (self.NOW - datetime.timedelta(minutes=3)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "3m")
+
+    def test_just_under_an_hour_stays_in_minutes(self):
+        seen = (self.NOW - datetime.timedelta(minutes=59)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "59m")
+
+    def test_exactly_an_hour_rolls_over(self):
+        seen = (self.NOW - datetime.timedelta(hours=1)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "1h")
+
+    def test_hours(self):
+        seen = (self.NOW - datetime.timedelta(hours=4)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "4h")
+
+    def test_just_under_a_day_stays_in_hours(self):
+        seen = (self.NOW - datetime.timedelta(hours=23)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "23h")
+
+    def test_exactly_a_day_rolls_over(self):
+        seen = (self.NOW - datetime.timedelta(days=1)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "1d")
+
+    def test_days(self):
+        seen = (self.NOW - datetime.timedelta(days=6)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "6d")
+
+    def test_a_naive_value_is_treated_as_utc(self):
+        # Talk2M's dateTime.iso8601 carries no offset; datetime.datetime.isoformat()
+        # on a naive datetime (what protocol.py's use_builtin_types=True hands
+        # back) omits it too. fromisoformat() must not silently compare that
+        # against a timezone-aware "now" and blow up or drift.
+        seen = (self.NOW - datetime.timedelta(hours=4)).replace(tzinfo=None).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "4h")
+
+    def test_a_future_value_does_not_go_negative(self):
+        # Clock skew between this box and Talk2M is possible; a negative age
+        # would be a worse answer than clamping at zero.
+        seen = (self.NOW + datetime.timedelta(minutes=5)).isoformat()
+        self.assertEqual(cli.format_last_seen(seen, now=self.NOW), "0s")
+
+    def test_defaults_to_the_real_clock_when_now_is_not_given(self):
+        seen = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.assertEqual(cli.format_last_seen(seen), "0s")
 
 
 class ConnectedStatsBackend(FakeBackend):

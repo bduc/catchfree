@@ -164,6 +164,70 @@ class FleetRowsTests(unittest.TestCase):
         rows = fleet_rows(startup)
         self.assertEqual(rows[0]["status"], "unknown")
 
+    @staticmethod
+    def _one_row(connection_info):
+        startup = {
+            "deviceInfos": [{"id": 1, "name": "MACHINE-042"}],
+            "DeviceConnectionInfos": [dict(connection_info, deviceId=1)],
+        }
+        return fleet_rows(startup)[0]
+
+    def test_a_datetime_converts_to_an_iso_string(self):
+        # protocol.py's ServerProxy(use_builtin_types=True) is what hands a real
+        # datetime.datetime back for a dateTime.iso8601 field; fleet_rows must not
+        # let it escape as-is -- rows cross a socket and get JSON-encoded.
+        import datetime
+        seen = datetime.datetime(2026, 9, 4, 12, 30, 0)
+        row = self._one_row({"lastStatusDate": seen})
+        self.assertEqual(row["lastSeen"], seen.isoformat())
+        self.assertIsInstance(row["lastSeen"], str)
+
+    def test_a_string_passes_through_unchanged(self):
+        # e.g. a row that has already round-tripped through the daemon once.
+        row = self._one_row({"lastStatusDate": "2026-09-04T12:30:00"})
+        self.assertEqual(row["lastSeen"], "2026-09-04T12:30:00")
+
+    def test_an_absent_key_yields_none(self):
+        row = self._one_row({})
+        self.assertIsNone(row["lastSeen"])
+
+    def test_a_null_value_yields_none(self):
+        row = self._one_row({"lastStatusDate": None})
+        self.assertIsNone(row["lastSeen"])
+
+    def test_a_malformed_value_does_not_raise(self):
+        for bogus in (42, 3.14, ["not", "a", "date"], {"nested": "dict"}, object()):
+            row = self._one_row({"lastStatusDate": bogus})
+            self.assertIsNone(row["lastSeen"], "malformed lastStatusDate must not raise or "
+                                                "leak the raw value")
+
+    def test_connected_users_defaults_to_an_empty_list(self):
+        self.assertEqual(self._one_row({})["connectedUsers"], [])
+        self.assertEqual(self._one_row({"connectedUserIds": None})["connectedUsers"], [])
+
+    def test_connected_users_is_carried_through_raw(self):
+        # fleet_rows must not try to work out "is that me" -- that belongs to
+        # whichever front-end is holding the session's own user id.
+        row = self._one_row({"connectedUserIds": [12, 47]})
+        self.assertEqual(row["connectedUsers"], [12, 47])
+
+    def test_a_malformed_connected_users_does_not_raise(self):
+        for bogus in (42, "not-a-list", {"nested": "dict"}):
+            row = self._one_row({"connectedUserIds": bogus})
+            self.assertEqual(row["connectedUsers"], [])
+
+    def test_every_row_has_both_new_keys_even_with_no_connection_info_at_all(self):
+        # A device Talk2M lists with no DeviceConnectionInfos entry at all --
+        # not even an empty one -- must still get both keys, not a KeyError
+        # later in cmd_list or the GUI.
+        startup = {"deviceInfos": [{"id": 1, "name": "MACHINE-042"}],
+                  "DeviceConnectionInfos": []}
+        row = fleet_rows(startup)[0]
+        self.assertIn("lastSeen", row)
+        self.assertIn("connectedUsers", row)
+        self.assertIsNone(row["lastSeen"])
+        self.assertEqual(row["connectedUsers"], [])
+
 
 class ReloginTests(unittest.TestCase):
     def test_a_second_login_re_attaches_instead_of_replacing_the_session(self):

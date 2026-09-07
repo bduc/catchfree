@@ -142,6 +142,61 @@ class FakeBackendTests(unittest.TestCase):
         self.backend.disconnect()
         self.assertEqual(self.backend.connect(1)["device"]["id"], 1)
 
+    def test_fleet_rows_carry_the_new_last_seen_and_connected_users_keys(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        for row in self.backend.fleet():
+            self.assertIn("lastSeen", row)
+            self.assertIn("connectedUsers", row)
+            self.assertIsInstance(row["connectedUsers"], list)
+
+    def test_last_seen_has_a_believable_spread_including_a_none(self):
+        # A later "sort by last seen" needs something real to sort: some
+        # devices minutes old, some days old, and at least one unknown.
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = {row["name"]: row for row in self.backend.fleet()}
+        self.assertIsNotNone(rows["MACHINE-042"]["lastSeen"])
+        self.assertIsNotNone(rows["OVEN-12"]["lastSeen"])
+        self.assertIsNone(rows["DRYER-2"]["lastSeen"],
+                          "at least one canned device must have an unknown lastSeen")
+        ages = {name: row["lastSeen"] for name, row in rows.items()}
+        self.assertGreater(len({v for v in ages.values() if v is not None}), 1,
+                           "the canned lastSeen values are not actually spread out")
+
+    def test_last_seen_is_a_plain_iso_string_not_a_datetime(self):
+        import datetime
+        self.backend.login("Acme", "bob", "hunter2")
+        for row in self.backend.fleet():
+            self.assertNotIsInstance(row["lastSeen"], datetime.datetime)
+            if row["lastSeen"] is not None:
+                self.assertIsInstance(row["lastSeen"], str)
+                datetime.datetime.fromisoformat(row["lastSeen"])  # must not raise
+
+    def test_at_least_one_device_shows_someone_else_connected(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = self.backend.fleet()
+        self.assertTrue(any(row["connectedUsers"] for row in rows),
+                        "no canned device exercises the 'someone else has this open' case")
+
+    def test_last_seen_is_resolved_against_the_injected_clock(self):
+        # backend.FAKE_DEVICES cans MACHINE-042's lastSeenAge as 180 seconds.
+        import datetime
+        backend = FakeBackend(clock=lambda: 1_000_000.0)
+        backend.login("Acme", "bob", "hunter2")
+        row = [r for r in backend.fleet() if r["name"] == "MACHINE-042"][0]
+        want = datetime.datetime.fromtimestamp(1_000_000.0 - 180, tz=datetime.timezone.utc)
+        self.assertEqual(datetime.datetime.fromisoformat(row["lastSeen"]), want)
+
+    def test_repeated_fleet_calls_agree_exactly_on_last_seen(self):
+        # bridge.py's snapshot() (and its own login-discovery probe) calls
+        # fleet() more than once and compares the results for equality; a
+        # value recomputed against the real wall clock on every call would
+        # drift by microseconds between two calls a moment apart and break
+        # that comparison, even though nothing about the fleet changed.
+        self.backend.login("Acme", "bob", "hunter2")
+        first = self.backend.fleet()
+        second = self.backend.fleet()
+        self.assertEqual(first, second)
+
     def test_status_fills_in_progressively_like_the_real_session(self):
         self.backend.login("Acme", "bob", "hunter2")
         seen = {}

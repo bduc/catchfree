@@ -8,6 +8,7 @@ touching production Talk2M.
 
 import abc
 import collections
+import datetime
 import threading
 import time
 from typing import List, NamedTuple, Optional
@@ -29,6 +30,43 @@ class LoginResult(NamedTuple):
     user_id: Optional[int] = None
 
 
+def _last_seen(value):
+    """DeviceConnectionInfo.lastStatusDate -> an ISO-8601 string, or None.
+
+    protocol.py's ServerProxy is built with use_builtin_types=True, so a
+    dateTime.iso8601 on the wire arrives here as a real datetime.datetime --
+    and that must not escape a fleet row: rows cross a socket and an HTTP
+    boundary and get JSON-encoded on the way, where a naive datetime is a
+    serialisation failure (or, worse, a silent inconsistency between
+    DirectBackend and ServiceBackend) waiting to happen. A string (already
+    ISO, e.g. one that has already round-tripped through the daemon once)
+    passes through unchanged. Anything else -- absent, or a shape Talk2M has
+    never actually been observed to send, since this has not yet been
+    checked against a live account -- becomes None rather than raising: an
+    upstream surprise here must degrade to "unknown", not take the whole
+    fleet listing down with it.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.isoformat()
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _connected_users(info):
+    """DeviceConnectionInfo.connectedUserIds -> a list of user ids, never None.
+
+    Kept raw on purpose: this layer does not know which id (if any) is the
+    session's own user, so it cannot decide "someone else has this open" --
+    that belongs to whichever front-end is showing the row. Anything that is
+    not actually a list (absent, or a shape Talk2M has never been observed to
+    send) becomes [], the same "no news" value as an empty list, rather than
+    raising.
+    """
+    users = info.get("connectedUserIds")
+    return list(users) if isinstance(users, (list, tuple)) else []
+
+
 def fleet_rows(startup):
     """StartupInfo -> the fleet as both front-ends want to show it."""
     connections = {c["deviceId"]: c
@@ -45,6 +83,8 @@ def fleet_rows(startup):
             "subnetMask": device.get("subnetMask"),
             "vpnIp": info.get("vpnIp"),
             "status": STATUS_NAMES.get(info.get("connectionStatus"), "unknown"),
+            "lastSeen": _last_seen(info.get("lastStatusDate")),
+            "connectedUsers": _connected_users(info),
         })
     return sorted(rows, key=lambda row: row["name"].lower())
 
@@ -242,18 +282,35 @@ class DirectBackend(Backend):
 
 
 FAKE_DEVICES = [
+    # lastSeenAge is in seconds, relative to __init__'s clock reading (self._clock),
+    # not baked into a fixed timestamp -- so the demo stays believable ("3m", "6d",
+    # ...) no matter when this runs, the same reason FakeBackend.stats() computes
+    # its traffic numbers off elapsed time rather than a canned constant. It is
+    # resolved to an ISO string once, at construction, and held fixed after that --
+    # a real backend's lastSeen is only as fresh as the last login's StartupInfo
+    # snapshot, so two fleet() calls a moment apart must agree exactly.
+    # connectedUsers is left non-empty on one device so the "someone else has this
+    # open" case has something to render.
     {"id": 1, "name": "MACHINE-042", "sn": "1904-0031", "description": "Filling line 1",
-     "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0", "online": True},
+     "lanIp": "192.168.77.1", "subnetMask": "255.255.255.0", "online": True,
+     "lastSeenAge": 180, "connectedUsers": []},
     {"id": 2, "name": "PUMP-7", "sn": "1904-0032", "description": "Transfer pump",
-     "lanIp": "192.168.7.1", "subnetMask": "255.255.255.0", "online": False},
+     "lanIp": "192.168.7.1", "subnetMask": "255.255.255.0", "online": False,
+     "lastSeenAge": 6 * 86400, "connectedUsers": [58204]},
     {"id": 3, "name": "LINE-3", "sn": "1811-0007", "description": "Packaging",
-     "lanIp": "192.168.3.1", "subnetMask": "255.255.255.0", "online": True},
+     "lanIp": "192.168.3.1", "subnetMask": "255.255.255.0", "online": True,
+     "lastSeenAge": 45, "connectedUsers": []},
     {"id": 4, "name": "OVEN-12", "sn": "2001-0114", "description": "Curing oven",
-     "lanIp": "192.168.12.1", "subnetMask": "255.255.255.0", "online": True},
+     "lanIp": "192.168.12.1", "subnetMask": "255.255.255.0", "online": True,
+     "lastSeenAge": 4 * 3600, "connectedUsers": []},
     # Deliberately on a network a laptop is likely to be on, so the host-route
-    # fallback has something to trigger on in the GUI.
+    # fallback has something to trigger on in the GUI. lastSeenAge is None --
+    # Talk2M does not guarantee lastStatusDate is populated for every device,
+    # and a fake that always filled it in would let that assumption go
+    # unchecked until a real account disagreed.
     {"id": 5, "name": "DRYER-2", "sn": "2001-0115", "description": "Dryer, on a colliding LAN",
-     "lanIp": "192.168.1.1", "subnetMask": "255.255.255.0", "online": True},
+     "lanIp": "192.168.1.1", "subnetMask": "255.255.255.0", "online": True,
+     "lastSeenAge": None, "connectedUsers": []},
 ]
 
 _FAKE_STEP_MESSAGES = {
@@ -287,6 +344,20 @@ class FakeBackend(Backend):
         self._delay = delay
         self._fail_at = fail_at
         self._devices = [dict(device) for device in (devices or FAKE_DEVICES)]
+        # Baked in once, against the clock at construction time, rather than
+        # recomputed on every fleet() call: a real backend's lastSeen is only
+        # as fresh as the StartupInfo snapshot from the last login, so it does
+        # not drift between two fleet() calls a moment apart either. Baking it
+        # per-call instead produced a fresh microsecond-precision string every
+        # time and broke bridge.py's snapshot(), which compares two fleet()
+        # calls for equality.
+        now = clock()
+        for device in self._devices:
+            age = device.get("lastSeenAge")
+            device["lastSeen"] = (
+                None if age is None
+                else datetime.datetime.fromtimestamp(
+                    now - age, tz=datetime.timezone.utc).isoformat())
         self._subscribers = []
         self._log = collections.deque(maxlen=LOG_LIMIT)
         self._logged_in = False
@@ -364,6 +435,8 @@ class FakeBackend(Backend):
                 "subnetMask": device["subnetMask"],
                 "vpnIp": "10.219.12.30" if connected else None,
                 "status": "online" if device["online"] else "offline",
+                "lastSeen": device.get("lastSeen"),
+                "connectedUsers": list(device.get("connectedUsers") or []),
             })
         return sorted(rows, key=lambda row: row["name"].lower())
 

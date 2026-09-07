@@ -99,6 +99,24 @@ class LifecycleOverSocketTests(SocketTestCase):
         self.assertEqual(self.send(second, 1, "status")["result"]["state"], "connected")
 
 
+class FleetRowShapeTests(SocketTestCase):
+    def test_last_seen_and_connected_users_cross_the_socket_as_plain_json(self):
+        # Raw wire check: no datetime object, no JSON-encode failure, both keys
+        # present on every row of the raw decoded frame -- not through
+        # ServiceBackend's own parsing, which could paper over a shape mismatch.
+        fh = self.client()
+        self.send(fh, 1, "login", CREDS)
+        frame = self.send(fh, 2, "fleet")
+        self.assertTrue(frame["ok"])
+        rows = {row["name"]: row for row in frame["result"]}
+        self.assertIn("lastSeen", rows["MACHINE-042"])
+        self.assertIn("connectedUsers", rows["MACHINE-042"])
+        self.assertIsInstance(rows["MACHINE-042"]["lastSeen"], str)
+        self.assertIsInstance(rows["PUMP-7"]["connectedUsers"], list)
+        self.assertEqual(rows["PUMP-7"]["connectedUsers"], [58204])
+        self.assertIsNone(rows["DRYER-2"]["lastSeen"])
+
+
 class SubscribeTests(SocketTestCase):
     def test_events_stream_while_requests_still_work(self):
         from catchfree.session import STEPS
