@@ -496,7 +496,7 @@
 
   var STATE_NAMES = ["login", "login-error", "login-2fa", "idle", "connecting",
                      "connected", "conflict", "failed", "search", "logs",
-                     "settings", "blocked"];
+                     "blocked"];
 
   function signIn() {
     state.loggedIn = true;
@@ -620,18 +620,6 @@
       return runConnect(reachableDevice().id, { delay: 0 }).then(function () {
         var logs = document.getElementById("logs");
         if (logs) { logs.open = true; }
-      });
-    case "settings":
-      signIn();
-      refresh();
-      // Drives the real #open-settings button rather than calling
-      // showModal() directly, exactly like login-error/login-2fa drive the
-      // real login form above: this exercises app.js's own openSettings()
-      // (and this file's own get_settings()) instead of posing the dialog
-      // open with nothing behind it.
-      return Promise.resolve().then(function () {
-        var button = document.getElementById("open-settings");
-        if (button) { button.click(); }
       });
     case "blocked":
       signIn();

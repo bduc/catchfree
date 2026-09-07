@@ -33,6 +33,28 @@ test("the login form promises no credential persistence", async function () {
   assert.doesNotMatch(harness.readWeb("style.css"), /label\.check\b/);
 });
 
+test("the UI promises no settings it cannot keep", async function () {
+  var app = await loginApp();
+  // The settings sheet wrote to ~/.config/catchfree/config.json and nothing
+  // ever read it back: openvpn and the Talk2M connection both live in the
+  // root daemon, not this process, so an openvpn-path/protocol/host/revision
+  // override entered here could never take effect without a daemon protocol
+  // change that has not been designed. Same defect as "Remember", above --
+  // a control claiming a capability the program does not have -- so it gets
+  // the same fix: removed from the UI until it is real. get_settings() and
+  // set_settings() stay on Bridge (and on this mock, for contract parity);
+  // this test is only about the control, not the API behind it.
+  assert.strictEqual(app.one("#open-settings"), null);
+  assert.strictEqual(app.one("#settings"), null);
+  assert.doesNotMatch(harness.readWeb("index.html"), /id="settings/i);
+  // And nothing is left styling a sheet that no longer exists.
+  var css = harness.readWeb("style.css");
+  assert.doesNotMatch(css, /#open-settings/);
+  assert.doesNotMatch(css, /#settings-/);
+  assert.doesNotMatch(css, /\.settings-escape\b/);
+  assert.doesNotMatch(css, /\.sheet\b/);
+});
+
 test("no web asset can build a node from a string", function () {
   // This page runs in a webview with a Python bridge attached: innerHTML is
   // an escalation path, not a formatting shortcut. Every node goes through

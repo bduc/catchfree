@@ -53,7 +53,6 @@
       <span class="brand wordmark">catchfree</span>
       <span id="data-mark" class="data-mark" role="status" hidden></span>
       <span class="who mono"><span id="who-account"></span> / <span id="who-user"></span></span>
-      <button id="open-settings" aria-label="Settings">&#9881;</button>
     </header>
 
     <!-- Filled by renderCard(): one line when idle, the headline otherwise. -->
@@ -89,51 +88,6 @@
       <pre id="log-body" class="mono"></pre>
     </details>
   </main>
-
-  <dialog id="settings">
-    <form method="dialog" id="settings-form" class="sheet">
-      <header class="sheet-head">
-        <h2 class="eyebrow">Settings</h2>
-        <button id="settings-close" type="button" aria-label="Close">&#10005;</button>
-      </header>
-      <div id="settings-body">
-        <label>OpenVPN binary
-          <input name="openvpnPath" type="text" placeholder="search PATH" autocomplete="off"
-                 spellcheck="false">
-        </label>
-        <label>Protocol preference
-          <select name="protocol">
-            <option value="auto" selected>Auto</option>
-            <option value="udp">UDP</option>
-            <option value="tcp">TCP</option>
-          </select>
-        </label>
-        <label>Log verbosity
-          <select name="logVerbosity">
-            <option value="quiet">Quiet</option>
-            <option value="normal" selected>Normal</option>
-            <option value="verbose">Verbose</option>
-          </select>
-        </label>
-        <fieldset class="settings-escape">
-          <legend class="eyebrow">Escape hatches</legend>
-          <p class="lead">HMS moves things. Leave these blank unless Talk2M itself told you to
-            change them.</p>
-          <label>API host override
-            <input name="apiHost" type="text" placeholder="client.api.talk2m.com" autocomplete="off"
-                   spellcheck="false">
-          </label>
-          <label>Client revision override
-            <input name="clientRevision" type="text" placeholder="7.0.3" autocomplete="off"
-                   spellcheck="false">
-          </label>
-        </fieldset>
-      </div>
-      <div class="sheet-actions">
-        <button id="settings-save" type="submit" value="save">Save</button>
-      </div>
-    </form>
-  </dialog>
 
   <!-- app.js and nothing else. mock-bridge.js is a TEST FIXTURE and is
        deliberately NOT loaded here: it used to be, and because pywebview

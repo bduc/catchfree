@@ -80,6 +80,18 @@ ERROR_ENVELOPE = {"ok": False, "error": {"code": None, "message": None, "hint": 
 # -- see set_settings' own docstring -- so if you are adding a field, add it
 # here, and never add "password", "smsCode", or anything certificate-shaped;
 # CLAUDE.md's ground rules apply to this file exactly as much as to rpc.scrub.
+#
+# The settings SHEET was removed from the web UI on 2026-09-07: it wrote
+# these values to ~/.config/catchfree/config.json, and nothing ever read that
+# file back. openvpn and the Talk2M API connection both live in the root
+# daemon, not in this process, so an openvpn-path/protocol/apiHost/
+# clientRevision override entered here could never take effect without a
+# daemon protocol change to carry settings across the socket -- which has not
+# been designed. get_settings()/set_settings() and their tests stay: they are
+# correct, they are the eventual wire contract, and deleting them as "dead
+# code" would just mean rewriting the same tested logic once that daemon
+# change lands. See tests/js/markup.test.js for the regression test that
+# keeps the control from quietly coming back before it does something.
 SETTINGS_DEFAULTS = {
     "openvpnPath": "",         # "" = search PATH, same default as vpn.find_openvpn()
     "protocol": "auto",        # "udp" | "tcp" | "auto"

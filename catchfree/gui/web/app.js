@@ -1529,63 +1529,6 @@ function logReport() {
   return lines.join("\n");
 }
 
-// -- settings -------------------------------------------------------------
-
-/* bridge.SETTINGS_DEFAULTS' own key names, and only its key names: this list
- * is what readSettingsForm() sends to set_settings() and what
- * fillSettingsForm() expects back from get_settings(). It exists so the two
- * functions below share one definition of "the settings fields" rather than
- * each hand-listing form.elements names that could drift apart from one
- * another -- it is NOT a copy of bridge.py's schema (this file holds no
- * protocol or persistence logic, only these five field names, which are
- * exactly the <input>/<select> names already written into index.html's
- * #settings-form). set_settings() itself is still the one place a key is
- * actually accepted or rejected; sending an unknown name here would just be
- * silently dropped there. */
-var SETTINGS_FIELDS = ["openvpnPath", "protocol", "apiHost", "clientRevision", "logVerbosity"];
-
-function fillSettingsForm(settings) {
-  var form = el("settings-form");
-  for (var i = 0; i < SETTINGS_FIELDS.length; i++) {
-    var name = SETTINGS_FIELDS[i];
-    var field = form.elements[name];
-    if (field) { field.value = (settings && settings[name]) || ""; }
-  }
-}
-
-function readSettingsForm() {
-  var form = el("settings-form");
-  var out = {};
-  for (var i = 0; i < SETTINGS_FIELDS.length; i++) {
-    var name = SETTINGS_FIELDS[i];
-    var field = form.elements[name];
-    out[name] = field ? field.value : "";
-  }
-  return out;
-}
-
-/* Opened fresh every time, never from a cache: returnValue is reset to ""
- * before showModal() (see wire()'s own "close" listener for why -- Escape
- * does not set it, so a stale "save" from an earlier visit must not survive
- * to this one), and the fields are re-filled from get_settings() on every
- * open rather than kept from the last time the dialog was open, so two opens
- * never show stale data if something else changed the file on disk between
- * them. If the bridge has no get_settings (a bare mock, or a future bridge
- * that has not grown one yet), the dialog still opens -- with whatever
- * index.html's own <option selected>/blank defaults already show, which is
- * the one place this file is allowed to know what "no settings yet" looks
- * like, since that is markup, not schema knowledge duplicated from Python. */
-function openSettings() {
-  var dialog = el("settings");
-  dialog.returnValue = "";
-  if (window.catchfree && typeof window.catchfree.get_settings === "function") {
-    Promise.resolve(window.catchfree.get_settings()).then(function (result) {
-      if (result && result.ok) { fillSettingsForm(result.settings); }
-    });
-  }
-  dialog.showModal();
-}
-
 // -- login ---------------------------------------------------------------
 
 /* bridge.Bridge.login() answers one of three shapes -- see its own docstring:
@@ -1799,12 +1742,9 @@ function wire() {
   /* / focuses search, Escape clears it (or, once it is already empty,
    * collapses whatever row is expanded), Up/Down move the keyboard cursor,
    * Enter connects the row it is on. Fleet-only: none of this means
-   * anything on the login or blocked surface, and the settings sheet has
-   * its own focus while open. */
+   * anything on the login or blocked surface. */
   document.addEventListener("keydown", function (event) {
     if (document.body.dataset.surface !== "main") { return; }
-    var settings = el("settings");
-    if (settings && settings.open) { return; }
 
     if (event.key === "/") {
       var target = event.target;
@@ -1870,37 +1810,6 @@ function wire() {
     if (navigator.clipboard) {
       navigator.clipboard.writeText(text).catch(function () { /* no clipboard here */ });
     }
-  });
-
-  el("open-settings").addEventListener("click", openSettings);
-
-  /* Save (type="submit", value="save") is deliberately the ONLY submitter
-   * left in #settings-form. It used to share that role with the X button,
-   * and a browser submits a form on Enter-in-a-text-field via the first
-   * submit button in DOM order -- which was the X, sitting first in the
-   * header -- so typing an API host override and hitting Enter silently
-   * discarded it instead of saving. The X now closes imperatively (see the
-   * click listener right below) instead of being a second submitter, which
-   * both fixes that and means Enter anywhere in the form does what a person
-   * typing into a settings dialog expects: save. */
-  el("settings-close").addEventListener("click", function () {
-    el("settings").close("close");
-  });
-
-  /* method="dialog" means Save's submit closes the dialog and sets
-   * returnValue to its own value ("save"), with no listener of ours needed
-   * for the closing itself. This is the one place that matters: only a
-   * "save" close actually writes anything, via set_settings(); the X
-   * button's close("close") above, or Escape (the platform's own default
-   * action on a modal <dialog>, untouched here), discard whatever is in the
-   * form. openSettings() resets returnValue to "" on every open specifically
-   * so Escape -- which does not set returnValue itself -- cannot read as a
-   * leftover "save" from an earlier visit. */
-  el("settings").addEventListener("close", function () {
-    var dialog = el("settings");
-    if (dialog.returnValue !== "save") { return; }
-    if (!window.catchfree || typeof window.catchfree.set_settings !== "function") { return; }
-    window.catchfree.set_settings(readSettingsForm());
   });
 
   el("blocked-retry").addEventListener("click", function () { refresh(); });
