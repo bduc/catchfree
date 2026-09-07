@@ -1,0 +1,91 @@
+# mise tasks for developing catchfree.
+#
+# The one that matters is `deploy`. The daemon does NOT run from this checkout:
+# it runs from a copy at /usr/lib/catchfree, so editing a file here changes
+# nothing until that copy is refreshed and catchfreed is restarted. Forgetting
+# that has twice produced a confident wrong conclusion -- once "the GUI's stats
+# panel is broken" (the daemon predated the stats method) and once "Talk2M does
+# not send lastStatusDate" (the daemon predated the lastSeen field). Both were
+# a stale daemon. This task exists so that stops being a thing to remember.
+
+[tools]
+# Nothing to pin. catchfree is standard library only, on the system python3,
+# and that is deliberate -- see CLAUDE.md. Listed here so the absence reads as
+# a decision rather than an omission.
+
+[tasks.deploy]
+description = "Reinstall the package for the daemon and restart it (needs sudo)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEST=/usr/lib/catchfree
+
+if [ ! -d "$DEST" ]; then
+  echo "error: $DEST does not exist -- the service has never been installed here." >&2
+  echo "       see the 'Running as a service' section of README.md first." >&2
+  exit 1
+fi
+
+# Restarting catchfreed tears down whatever tunnel it is holding. Refuse by
+# default rather than silently dropping a live session someone is working in.
+if pgrep -x openvpn >/dev/null 2>&1; then
+  if [ "${FORCE:-}" != "1" ]; then
+    echo "A tunnel is currently up -- restarting the service will drop it." >&2
+    echo "  finish, or 'catchfree disconnect', then run this again" >&2
+    echo "  or force it:  FORCE=1 mise run deploy" >&2
+    exit 1
+  fi
+  echo "note: FORCE=1 -- dropping the live tunnel."
+fi
+
+echo "==> copying $(git rev-parse --short HEAD) to $DEST"
+sudo cp -r catchfree "$DEST/"
+# Stale bytecode from a previous install can shadow a source file that has
+# since been deleted; never leave it behind.
+sudo find "$DEST" -name __pycache__ -type d -prune -exec rm -rf {} +
+
+echo "==> restarting catchfreed"
+sudo systemctl restart catchfreed
+
+# Verify rather than assume: the whole point of this task is that "I updated
+# it" and "the daemon is running it" have been two different things.
+for _ in $(seq 20); do
+  systemctl is-active --quiet catchfreed && break
+  sleep 0.25
+done
+if ! systemctl is-active --quiet catchfreed; then
+  echo "error: catchfreed did not come back up." >&2
+  echo "       systemctl status catchfreed --no-pager -l" >&2
+  exit 1
+fi
+
+if diff -rq --exclude=__pycache__ catchfree "$DEST/catchfree" >/dev/null; then
+  echo "==> installed tree matches the checkout, catchfreed is active"
+else
+  echo "error: $DEST/catchfree still differs from the checkout after copying:" >&2
+  diff -rq --exclude=__pycache__ catchfree "$DEST/catchfree" >&2 || true
+  exit 1
+fi
+"""
+
+[tasks.test]
+description = "The Python suite: stdlib only, no network, no root"
+run = "python3 -m unittest discover -s tests -t . -q"
+
+[tasks."test:js"]
+description = "The front-end suite: node's own runner, no npm"
+run = "node --test tests/js/*.test.js"
+
+[tasks.check]
+description = "Everything that runs without an account: both suites plus a compile"
+depends = ["test", "test:js"]
+run = "python3 -m py_compile catchfree.py"
+
+[tasks.canary]
+description = "The cheapest live end-to-end check -- run after any transport or login change"
+run = "./catchfree.py list"
+
+[tasks.gui]
+description = "Serve the GUI and open a browser (Ctrl-C to stop)"
+run = "./catchfree.py gui"

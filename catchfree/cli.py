@@ -214,19 +214,55 @@ def format_lan(row):
         return "%s/%s" % (lan_ip, mask)
 
 
+def format_table(header, rows, right=()):
+    """Lay a table out to fit its own contents. Yields finished lines.
+
+    Fixed widths were the whole problem: every column was sized for what the
+    author expected, so one longer value -- a six-digit device id, a long site
+    name, a dotted netmask -- pushed everything to its right out of true, and
+    only for the rows that overflowed. That reads as a list that is "off by
+    one sometimes", which is exactly what it is. Since the fleet is fully in
+    hand before any of it is printed, measure instead of guess.
+
+    Columns in `right` are right-aligned: ids and counts are numbers, and
+    numbers line up by place value or they are harder to compare, not easier.
+    The last column is never padded -- trailing whitespace on every line is
+    invisible until it lands in a diff or a paste.
+    """
+    cells = [[("-" if value is None else str(value)) for value in row] for row in rows]
+    widths = [len(title) for title in header]
+    for row in cells:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+
+    def lay_out(row):
+        parts = []
+        for index, value in enumerate(row):
+            if index == len(row) - 1:
+                parts.append(value)
+            elif index in right:
+                parts.append(value.rjust(widths[index]))
+            else:
+                parts.append(value.ljust(widths[index]))
+        return " ".join(parts)
+
+    yield lay_out(header)
+    for row in cells:
+        yield lay_out(row)
+
+
 def cmd_list(backend, _args):
     # last seen trails status rather than sitting up by id/name: it qualifies
     # status ("online, seen 3m ago") more than it identifies the device, and
     # appending it keeps the id/name/vpn ip/lan columns readers already know
-    # at their existing widths and positions instead of reshuffling them.
-    print("%-6s %-28s %-16s %-18s %-8s %s"
-          % ("id", "name", "vpn ip", "lan", "status", "last seen"))
-    for row in backend.fleet():
-        lan = format_lan(row)
-        status = "?" if row["status"] == "unknown" else row["status"]
-        print("%-6s %-28s %-16s %-18s %-8s %s"
-              % (row["id"], row["name"], row.get("vpnIp") or "-", lan, status,
-                 format_last_seen(row.get("lastSeen"))))
+    # in the order they already know them.
+    header = ("id", "name", "vpn ip", "lan", "status", "last seen")
+    rows = [(row["id"], row["name"], row.get("vpnIp") or "-", format_lan(row),
+             "?" if row["status"] == "unknown" else row["status"],
+             format_last_seen(row.get("lastSeen")))
+            for row in backend.fleet()]
+    for line in format_table(header, rows, right={0}):
+        print(line)
 
 
 def format_bytes(value):

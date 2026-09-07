@@ -166,9 +166,10 @@ class ListOutputTests(unittest.TestCase):
             ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list"])
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        self.assertEqual(
-            lines[0],
-            "id     name                         vpn ip           lan                status   last seen")
+        # The header names and their order are the contract; the widths are
+        # not, because the table is laid out to fit whatever the fleet holds.
+        self.assertEqual(lines[0].split(),
+                         "id name vpn ip lan status last seen".split())
         self.assertTrue(any("MACHINE-042" in line for line in lines))
 
     def test_list_shows_a_relative_last_seen_age(self):
@@ -1263,3 +1264,51 @@ class ImportBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FormatTableTests(unittest.TestCase):
+    """The fleet table is laid out to fit its contents.
+
+    It used to use fixed widths chosen by hand, so a value wider than its
+    column -- a six-digit device id, a long site name -- pushed everything to
+    its right along, and only on the rows that overflowed. That is what "the
+    list is off by one sometimes" was.
+    """
+
+    HEADER = ("id", "name", "status")
+
+    def test_every_column_starts_at_the_same_offset_on_every_row(self):
+        rows = [(7, "HetAnker", "online"),
+                (1288394, "A Very Long Customer Site Name", "offline"),
+                (12, "Boulangerie", "online")]
+        lines = list(cli.format_table(self.HEADER, rows, right={0}))
+        # Column 1 begins one space after the widest id; column 2 one space
+        # after the widest name. Derive both, then check every line agrees.
+        id_width = len("1288394")
+        name_width = len("A Very Long Customer Site Name")
+        for line in lines:
+            self.assertEqual(line[id_width], " ")
+            self.assertEqual(line[id_width + 1 + name_width], " ")
+            self.assertNotEqual(line[id_width + 1], " ", line)
+
+    def test_numeric_ids_are_right_aligned(self):
+        lines = list(cli.format_table(("id", "name"), [(7, "a"), (1288394, "b")],
+                                      right={0}))
+        self.assertTrue(lines[1].startswith("      7 "), lines[1])
+        self.assertTrue(lines[2].startswith("1288394 "), lines[2])
+
+    def test_the_header_widens_for_a_narrow_column(self):
+        # "status" is wider than "on"; the header must not be truncated.
+        lines = list(cli.format_table(("status", "x"), [("on", "1")]))
+        self.assertTrue(lines[0].startswith("status "))
+        self.assertTrue(lines[1].startswith("on     "))
+
+    def test_no_line_has_trailing_whitespace(self):
+        # Invisible until it lands in a diff or a paste.
+        rows = [(1, "short", "on"), (2, "a much longer name", "off")]
+        for line in cli.format_table(self.HEADER, rows, right={0}):
+            self.assertEqual(line, line.rstrip(), repr(line))
+
+    def test_none_renders_as_a_dash(self):
+        lines = list(cli.format_table(("a", "b"), [(None, None)]))
+        self.assertEqual(lines[1].split(), ["-", "-"])
