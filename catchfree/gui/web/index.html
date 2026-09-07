@@ -52,7 +52,10 @@
     <header class="topbar">
       <span class="brand wordmark">catchfree</span>
       <span id="data-mark" class="data-mark" role="status" hidden></span>
-      <span class="who mono"><span id="who-account"></span> / <span id="who-user"></span></span>
+      <!-- Filled by renderWho(): account / user, or nothing at all when a
+           rediscovered session (see bridge.py's snapshot()) leaves both
+           unknown -- see renderWho()'s own comment in app.js. -->
+      <span id="who" class="who mono" hidden></span>
     </header>
 
     <!-- Filled by renderCard(): one line when idle, the headline otherwise. -->

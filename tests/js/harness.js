@@ -159,6 +159,7 @@ function snapshot(over) {
     ok: true,
     serviceOk: true,
     backendKind: "FakeBackend",
+    loggedIn: true,
     account: "test-account",
     user: "test-user",
     state: "idle",

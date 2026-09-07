@@ -333,7 +333,14 @@ def cmd_gui(args):
         return 1
 
     if args.backend == "fake":
+        # Logged in before the window opens. FakeBackend accepts any
+        # credentials at all, so its login screen asks a question with no
+        # right answer and no purpose -- there is no account behind it. This
+        # mode exists to demo and screenshot the app, so it should open into
+        # the app. The topbar's "fake data" marker is what keeps that honest;
+        # it is driven by the backend kind, not by how the session started.
         backend = FakeBackend()
+        backend.login("demo-account", "demo-user", "demo")
     elif args.backend == "direct":
         print("error: the gui subcommand never runs as a privileged in-process session.\n"
               "       start the service and use --backend service (the default), or use\n"

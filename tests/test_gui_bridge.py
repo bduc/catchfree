@@ -57,6 +57,18 @@ class ExplodingBackend(FakeBackend):
                                       "too many", "Disconnect the other session", ""))
 
 
+class CountingFleetBackend(FakeBackend):
+    """Counts fleet() calls, to prove the login probe is cached, not repeated."""
+
+    def __init__(self, *args, **kwargs):
+        super(CountingFleetBackend, self).__init__(*args, **kwargs)
+        self.fleet_calls = 0
+
+    def fleet(self):
+        self.fleet_calls += 1
+        return super(CountingFleetBackend, self).fleet()
+
+
 class UnavailableBackend(FakeBackend):
     """status() fails the way ServiceBackend does when catchfreed is not running."""
 
@@ -171,6 +183,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(snap["stats"], stats.idle_stats())
         self.assertIsNone(snap["account"])
         self.assertIsNone(snap["user"])
+        self.assertFalse(snap["loggedIn"])
         self.assertEqual(snap["deviceCount"], 0)
         self.assertTrue(snap["serviceOk"])
 
@@ -179,8 +192,93 @@ class BridgeTest(unittest.TestCase):
         snap = self.bridge.snapshot()
         self.assertEqual(snap["account"], "test-account")
         self.assertEqual(snap["user"], "test-user")
+        self.assertTrue(snap["loggedIn"])
         self.assertEqual(snap["deviceCount"], len(snap["fleet"]))
         self.assertGreater(snap["deviceCount"], 0)
+
+    # -- loggedIn: a session this Bridge discovered, not only one it started
+    # (FINDING: the GUI bug this task fixes -- see docs/superpowers/specs's
+    # 2026-09-04 GUI design, "Startup", and bridge.py's own snapshot()/
+    # _probe_logged_in() comments)
+
+    def test_snapshot_discovers_a_session_it_did_not_start(self):
+        # The normal case: the daemon (here, the backend standing in for it)
+        # already has a session going before this Bridge -- and the GUI
+        # window it serves -- ever existed.
+        backend = FakeBackend()
+        backend.login("test-account", "test-user", "test-password")
+        bridge = Bridge(backend)   # never told to log in itself
+        snap = bridge.snapshot()
+        self.assertTrue(snap["loggedIn"])
+        self.assertGreater(snap["deviceCount"], 0)
+        self.assertEqual(snap["fleet"], backend.fleet())
+        # Genuinely unknown to THIS Bridge -- it never called login() itself,
+        # and the daemon has no method that says who a session it did not
+        # start belongs to. None, not a guess.
+        self.assertIsNone(snap["account"])
+        self.assertIsNone(snap["user"])
+
+    def test_snapshot_reports_not_logged_in_for_a_fresh_backend(self):
+        snap = self.bridge.snapshot()
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["account"])
+        self.assertIsNone(snap["user"])
+
+    def test_the_login_probe_is_cached_not_repeated(self):
+        # snapshot() runs on every render and every pushed event; the probe
+        # must cost one fleet() call for the life of this Bridge, not one per
+        # snapshot(). FakeBackend.login() already makes one fleet() call of
+        # its own (building the LoginResult), before this Bridge even exists
+        # -- so what matters is the DELTA the Bridge itself is responsible
+        # for, not the raw count.
+        backend = CountingFleetBackend()
+        backend.login("test-account", "test-user", "test-password")
+        before = backend.fleet_calls
+        bridge = Bridge(backend)
+        snap = None
+        for _ in range(5):
+            snap = bridge.snapshot()
+        self.assertTrue(snap["loggedIn"])
+        self.assertEqual(backend.fleet_calls - before, 1)
+
+    def test_a_bridge_that_logs_in_itself_never_probes(self):
+        # login() is itself the proof loggedIn is True; a Bridge that already
+        # knows must not spend a second fleet() call confirming it. The one
+        # call login() causes is FakeBackend.login()'s own (building the
+        # LoginResult) -- what this test guards is that snapshot() afterwards
+        # adds none of its own on top.
+        backend = CountingFleetBackend()
+        bridge = Bridge(backend)
+        bridge.login("test-account", "test-user", "test-password")
+        after_login = backend.fleet_calls
+        bridge.snapshot()
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls, after_login)
+
+    def test_a_probe_failure_never_raises_and_reports_not_logged_in(self):
+        class BuggyFleetBackend(FakeBackend):
+            def fleet(self):
+                raise RuntimeError("boom")
+
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(BuggyFleetBackend())
+            snap = bridge.snapshot()
+        json.dumps(snap)
+        self.assertFalse(snap["loggedIn"])
+        self.assertIn("boom", captured.getvalue())
+
+    def test_the_probe_does_not_run_or_cache_while_the_service_is_unreachable(self):
+        bridge = Bridge(UnavailableBackend())
+        snap = bridge.snapshot()
+        self.assertFalse(snap["loggedIn"])
+        self.assertFalse(snap["serviceOk"])
+        # Not merely False but genuinely unprobed: UnavailableBackend's
+        # status() always fails, so this proves a down service is never
+        # latched into a permanent "not logged in" for the rest of this
+        # Bridge's life -- see _probe_logged_in's own comment on why that
+        # would be the wrong thing to cache.
+        self.assertIsNone(bridge._logged_in)
 
     def test_snapshot_after_connect_reports_connected_state(self):
         self.bridge.login("test-account", "test-user", "test-password")

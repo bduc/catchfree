@@ -346,6 +346,12 @@ class FakeBackend(Backend):
             raise Talk2MError("not logged in")
 
     def fleet(self):
+        # Matches DirectBackend.fleet()'s own _require_session() call --
+        # bridge.py's snapshot() probes exactly this ("does fleet() raise")
+        # to discover a session it did not itself start, and a fake that
+        # answered regardless of login would make that probe report "logged
+        # in" for a FakeBackend nobody ever logged in to.
+        self._require_login()
         rows = []
         for device in self._devices:
             connected = self._connected == device["id"]

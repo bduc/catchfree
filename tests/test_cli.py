@@ -749,6 +749,34 @@ class GuiSubcommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsInstance(run.call_args.args[0], FakeBackend)
 
+    def test_backend_fake_is_pre_logged_in_so_the_bridge_reports_loggedIn(self):
+        # cmd_gui logs the fake backend in itself before the window ever
+        # opens (FakeBackend accepts any credentials, so its login screen has
+        # no right answer). A Bridge built over the SAME backend -- exactly
+        # what gui_app.run does with the object handed to it -- must discover
+        # that without having been told: this is the fake-mode half of the
+        # bug this task fixes (a Bridge that only ever knew about a login it
+        # performed itself).
+        #
+        # The snapshot has to be taken from INSIDE the mocked run(), while it
+        # is still standing in for the window's lifetime: cmd_gui's own
+        # `finally: backend.release()` logs the fake backend back out the
+        # moment run() returns, same as it would when a real window closes.
+        from catchfree.gui.bridge import Bridge
+
+        captured = {}
+
+        def fake_run(backend, **kw):
+            captured["snapshot"] = Bridge(backend).snapshot()
+
+        with mock.patch.object(gui_app, "check", return_value=[]), \
+             mock.patch.object(gui_app, "run", side_effect=fake_run), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(self._argv(global_args=["--backend", "fake"]))
+        self.assertEqual(code, 0)
+        self.assertTrue(captured["snapshot"]["loggedIn"])
+        self.assertGreater(captured["snapshot"]["deviceCount"], 0)
+
     def test_a_gui_unavailable_from_run_is_printed_not_raised(self):
         err = io.StringIO()
         with mock.patch.object(gui_app, "check", return_value=[]), \

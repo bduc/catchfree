@@ -32,18 +32,52 @@ test("the idle card collapses to one line", async function () {
   assert.match(card.meta, /1 device$/);
 });
 
-test("the main surface is chosen from the snapshot, not guessed", async function () {
+test("the main surface is chosen from loggedIn, not guessed from account", async function () {
   var app = await idleApp();
   assert.strictEqual(app.doc.body.dataset.surface, "main");
   assert.strictEqual(app.doc.body.dataset.state, "idle");
-  assert.strictEqual(app.text("who-account"), "test-account");
-  assert.strictEqual(app.text("who-user"), "test-user");
+  assert.strictEqual(app.text("who"), "test-account / test-user");
+  assert.strictEqual(app.el("who").hidden, false);
 });
 
 test("a daemon that is not answering blocks every other surface", async function () {
   var app = await idleApp(harness.snapshot({ serviceOk: false }));
   assert.strictEqual(app.doc.body.dataset.surface, "blocked");
 });
+
+test("a rediscovered session (loggedIn, identity unknown) goes straight to the fleet",
+  async function () {
+    // The bug this task fixes: a session the daemon already had before this
+    // window opened, for which bridge.py cannot yet say who it belongs to
+    // (see bridge.py's snapshot() and app.js's renderWho()). loggedIn true
+    // with account/user null must render main, with the fleet, not the
+    // login screen.
+    var app = await idleApp({
+      loggedIn: true, account: null, user: null, fleet: [harness.device()]
+    });
+    assert.strictEqual(app.doc.body.dataset.surface, "main");
+    assert.strictEqual(app.all("#fleet-rows .row").length, 1);
+    // Nothing known to show, so the who-line is omitted entirely -- never
+    // "null / null", never a bare " / ".
+    assert.strictEqual(app.el("who").hidden, true);
+    assert.strictEqual(app.text("who"), "");
+  });
+
+test("a session with no identity still degrades honestly if only one half is known",
+  async function () {
+    var app = await idleApp({ loggedIn: true, account: "test-account", user: null });
+    assert.strictEqual(app.el("who").hidden, false);
+    assert.strictEqual(app.text("who"), "test-account");
+  });
+
+test("loggedIn false shows the login screen even if account/user were somehow set",
+  async function () {
+    // Defensive: bridge.py never sends this combination, but the front end's
+    // surface pick must key on loggedIn alone, not fall back to account as a
+    // second vote.
+    var app = await idleApp({ loggedIn: false, account: "test-account", user: "test-user" });
+    assert.strictEqual(app.doc.body.dataset.surface, "login");
+  });
 
 test("the connected card names the device and reads its facts", async function () {
   var app = await idleApp({

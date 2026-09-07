@@ -135,7 +135,9 @@ test("coalescing still ends on the truth, not on a dropped update", async functi
 });
 
 test("login is refused a second call while one is in flight", async function () {
-  var bridge = harness.makeBridge({ snapshot: harness.snapshot({ account: null, user: null }) });
+  var bridge = harness.makeBridge({
+    snapshot: harness.snapshot({ loggedIn: false, account: null, user: null })
+  });
   var app = await harness.load({ bridge: bridge });
   assert.strictEqual(app.doc.body.dataset.surface, "login");
 

@@ -15,7 +15,9 @@ var harness = require("./harness.js");
 
 function loginApp() {
   return harness.load({
-    bridge: harness.makeBridge({ snapshot: harness.snapshot({ account: null, user: null }) })
+    bridge: harness.makeBridge({
+      snapshot: harness.snapshot({ loggedIn: false, account: null, user: null })
+    })
   });
 }
 

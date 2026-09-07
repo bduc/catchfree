@@ -84,15 +84,32 @@ function node(tag, className, text) {
 
 /* Every value in a status or stats dict can be null -- an interface that has
  * not come up yet, a rate with no baseline to difference against. Rendering
- * "null" or an empty gap would both be lies; a dash is neither. */
-function value(v) {
+ * "null" or an empty gap would both be lies; a dash is neither.
+ *
+ * Named orDash, deliberately not the shorter, more obvious "value": pywebview
+ * itself declares a bare, script-global `var value` as its OWN internal
+ * plumbing every time a Python js_api call resolves (window.py's
+ * evaluate_js() wraps the call as `var value = ` followed by a call to the
+ * global eval function, not inside an IIFE, so on WebKitGTK it lands in the
+ * page's real global scope, same as this file's own top-level declarations).
+ * A function here named `value` gets silently overwritten by that the moment
+ * the FIRST bridge call resolves --
+ * window.catchfree.logs() at startup, before this page has rendered anything
+ * -- turning every later call into "TypeError: value is not a function" with
+ * no stack frame that points at this file. Caught only by actually opening a
+ * real pywebview window (see CLAUDE.md's Chromium-caching trap for why a
+ * browser-only review missed it): mock-bridge.js runs in a plain browser,
+ * which never goes through this plumbing at all, so ?mock=1 review, and the
+ * node:vm test harness, both render this file's `value()` calls perfectly
+ * well and prove nothing about the real app. */
+function orDash(v) {
   return (v === null || v === undefined || v === "") ? DASH : String(v);
 }
 
 function fact(label, v) {
   var wrap = document.createElement("div");
   wrap.appendChild(node("dt", null, label));
-  wrap.appendChild(node("dd", null, value(v)));
+  wrap.appendChild(node("dd", null, orDash(v)));
   return wrap;
 }
 
@@ -107,7 +124,7 @@ function factList(label, values) {
     return wrap;
   }
   for (var i = 0; i < values.length; i++) {
-    wrap.appendChild(node("dd", null, value(values[i])));
+    wrap.appendChild(node("dd", null, orDash(values[i])));
   }
   return wrap;
 }
@@ -316,14 +333,45 @@ function render() {
   if (!s) { return; }
   document.body.dataset.state = sessionState(s);
   /* serviceOk false means the privileged helper is not answering: no fleet,
-   * no tunnel, and nothing the login form could usefully do either. */
-  document.body.dataset.surface = !s.serviceOk ? "blocked" : (s.account ? "main" : "login");
-  el("who-account").textContent = value(s.account);
-  el("who-user").textContent = value(s.user);
+   * no tunnel, and nothing the login form could usefully do either.
+   *
+   * The main/login choice comes from s.loggedIn, NEVER from s.account: the
+   * daemon is long-lived and outlives every client, so the normal case on
+   * startup is a session this window did not start itself, for which account
+   * and user are unknown (see bridge.py's snapshot() -- "account"/"user" for
+   * why) even though a real session, and a real tunnel, exist. Picking the
+   * surface from account used to mean exactly that normal case fell through
+   * to the login screen, every time, for as long as this Bridge had not
+   * personally called login(). loggedIn is bridge.py's own answer to "is
+   * there a session", asked of the backend rather than inferred from what
+   * this window happens to remember. */
+  document.body.dataset.surface = !s.serviceOk ? "blocked" : (s.loggedIn ? "main" : "login");
+  renderWho(s);
   renderDataMark(s);
   renderCard(s);
   renderFleet(s);
   renderLogs();
+}
+
+/* The topbar's account/user line -- or nothing, when neither is known.
+ *
+ * account and user are independent of loggedIn: a rediscovered session (the
+ * daemon already had one going before this window opened -- see render()'s
+ * own comment on the surface pick) is genuinely "logged in, identity
+ * unknown" until a daemon protocol change adds a way to ask who it belongs
+ * to (bridge.py's snapshot() records the gap next to "account"/"user").
+ * orDash()'s dash is the right answer for a single unknown field sitting next
+ * to known ones elsewhere in this file (the idle card's identity() line,
+ * lower down, still uses it) -- but a permanent "— / —" at the very
+ * top of a window that HAS a live session would read as a fact this window
+ * knows and does not. Omitting the line is the honest one; #who carries no
+ * text and stays hidden until at least one of the two is known, and shows
+ * only the ones that are (never a lone " / " for the other). */
+function renderWho(s) {
+  var who = el("who");
+  var known = [s.account, s.user].filter(function (v) { return v !== null && v !== undefined && v !== ""; });
+  who.hidden = !known.length;
+  who.textContent = known.join(" / ");
 }
 
 // -- is any of this real? ------------------------------------------------
@@ -478,7 +526,7 @@ function renderIdleCard(shell, s) {
 function identity(s) {
   var count = s.deviceCount;
   var known = count !== null && count !== undefined;
-  return [value(s.account), value(s.user),
+  return [orDash(s.account), orDash(s.user),
           (known ? String(count) : DASH)
             + (Number(count) === 1 ? " device" : " devices")].join(MIDDOT);
 }
@@ -993,7 +1041,7 @@ function sparklineBox(label, samples) {
  * renderConnectedCard's own comment). Never called with a bare stats object
  * that skips a key: pollStats() and runStatsPoll() always pass nullStats()
  * instead of null for a reading that failed, so every field below can assume
- * the full shape and lean on value()/formatRate()/formatBytes() for nulls
+ * the full shape and lean on orDash()/formatRate()/formatBytes() for nulls
  * rather than re-deriving "nothing here" state by hand.
  *
  * The two canvases are rebuilt every tick too, rather than kept and redrawn
@@ -1247,7 +1295,7 @@ function networkAddress(ip, mask) {
 function subnetOf(row) {
   var network = networkAddress(row.lanIp, row.subnetMask);
   var prefix = maskPrefix(row.subnetMask);
-  if (network === null || prefix === null) { return value(row.lanIp); }
+  if (network === null || prefix === null) { return orDash(row.lanIp); }
   return network + "/" + prefix;
 }
 
@@ -1519,7 +1567,7 @@ function logReport() {
   var s = ui.snapshot || {};
   var lines = [
     "catchfree",
-    "backend " + value(s.backendKind) + MIDDOT + "state " + value(s.state)
+    "backend " + orDash(s.backendKind) + MIDDOT + "state " + orDash(s.state)
   ];
   for (var i = 0; i < ui.logs.length; i++) {
     var evt = ui.logs[i];

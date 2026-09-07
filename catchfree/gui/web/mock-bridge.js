@@ -390,6 +390,12 @@
         fleet: state.loggedIn ? fleetRows() : [],
         account: state.account,
         user: state.user,
+        // bridge.py's own probed answer to "is there a session" -- this
+        // fixture already tracks it as state.loggedIn (set by login() and by
+        // this file's own signIn()/reset() screenshot hooks), so reporting it
+        // here is the whole fix: nothing else about this fixture's state
+        // needed to change for it to match bridge.py's real contract.
+        loggedIn: state.loggedIn,
         deviceCount: state.loggedIn ? state.devices.length : 0,
         serviceOk: state.serviceOk,
         backendKind: BACKEND_KIND

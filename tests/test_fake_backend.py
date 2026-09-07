@@ -18,6 +18,15 @@ class FakeBackendTests(unittest.TestCase):
         with self.assertRaises(Talk2MError):
             self.backend.connect(1)
 
+    def test_fleet_requires_login_like_the_real_backend_does(self):
+        # Mirrors DirectBackend.fleet()'s own _require_session() call.
+        # bridge.py's login-discovery probe (Bridge._probe_logged_in) relies
+        # on exactly this: fleet() raising when there is no session is how it
+        # tells "a session already exists" from "nobody is logged in" without
+        # a dedicated daemon method for the question.
+        with self.assertRaises(Talk2MError):
+            self.backend.fleet()
+
     def test_connect_emits_the_same_five_steps_as_the_real_session(self):
         from catchfree.session import STEPS
         seen = []

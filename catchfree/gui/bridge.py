@@ -298,9 +298,11 @@ class Bridge(object):
     """The one object the web layer may call.
 
     Holds a Backend (any implementation) plus this front-end's own view of
-    it -- the account/user that logged in and the fleet from the last
-    successful login or fleet() call -- so snapshot() can answer instantly
-    without a round trip to Talk2M (or the daemon) on every render.
+    it -- the account/user this Bridge itself logged in as (None if the
+    session predates it, see _probe_logged_in), and the fleet from the last
+    successful login, fleet() call, or login probe -- so snapshot() can
+    answer instantly without a round trip to Talk2M (or the daemon) on every
+    render.
 
     Event delivery is decoupled from whatever thread produces an event.
     DirectBackend._emit calls _push synchronously, on either the thread
@@ -346,6 +348,10 @@ class Bridge(object):
         self._account = None
         self._user = None
         self._fleet = []
+        # Tri-state, not a bool: None means "never probed", so snapshot() knows
+        # to ask once; True/False is the cached answer after that. See
+        # _probe_logged_in() for what "ask" means and why it is safe to cache.
+        self._logged_in = None
         self._queue = None
         self._pump = None
         self._closed = threading.Event()
@@ -459,17 +465,93 @@ class Bridge(object):
         except Exception as exc:
             _diagnostic("snapshot.stats", exc)
             statistics = stats_module.idle_stats()
+        # Ahead of the dict literal below, deliberately: a successful probe
+        # updates self._fleet (see _probe_logged_in), and "fleet"/"deviceCount"
+        # below must read that update. A dict literal evaluates its values in
+        # source order, so calling the probe from inside "loggedIn"'s own
+        # value -- after "fleet" already read the old self._fleet -- would
+        # snapshot the fleet a beat too early on the exact render this whole
+        # fix is for: the first one after a rediscovered session.
+        logged_in = self._probe_logged_in(service_ok)
         return {
             "state": (status or {}).get("state", State.IDLE),
             "status": status,
             "stats": statistics,
             "fleet": list(self._fleet),
+            # account/user are only ever set by THIS Bridge's own login() (see
+            # below) -- the daemon has no method that reports who a session
+            # already in progress belongs to (checked daemon.py's do_* methods:
+            # do_login/do_fleet/do_status/... none of them, and there is no
+            # do_whoami). So a session this Bridge discovered rather than
+            # started (see _probe_logged_in) is genuinely "logged in, identity
+            # unknown" -- both stay None rather than a guess, and the front end
+            # has to render that honestly instead of printing "None / None".
+            # Fixing this for real needs a daemon protocol change (a do_whoami,
+            # or folding account/user into do_status's reply) that is out of
+            # scope here; a later session that wants to show the who-line for
+            # a rediscovered session should start there.
             "account": self._account,
             "user": self._user,
+            "loggedIn": logged_in,
             "deviceCount": len(self._fleet),
             "serviceOk": service_ok,
             "backendKind": self._backend_kind,
         }
+
+    def _probe_logged_in(self, service_ok):
+        """Whether a Talk2M session exists, discovered rather than remembered.
+
+        self._account/self._user are only ever set by a login() this Bridge
+        itself performed -- but the daemon is long-lived and outlives every
+        client, so the normal case is a session that already existed before
+        this Bridge (and this GUI window) came along. Without this, snapshot()
+        could only ever answer "logged in" for a login it did itself, which is
+        exactly the bug this method exists to fix (see the GUI design doc's
+        "Startup" section).
+
+        The probe is Backend.fleet(): a read-only call (CLAUDE.md's ground
+        rules apply here as much as anywhere -- only ever call the getters),
+        and one that already raises Talk2MError when there is no session (see
+        DirectBackend._require_session / FakeBackend._require_login, and
+        ServiceBackend.fleet, which forwards the daemon's own fault for the
+        same case). A hit is doubly useful: it also seeds self._fleet, so a
+        rediscovered session renders its fleet immediately instead of an empty
+        list until something else happens to call fleet().
+
+        Cached in self._logged_in once known, because snapshot() is called on
+        every render and every pushed event -- polling fleet() that often
+        would turn a render into an RPC storm. Not cached, and not even
+        attempted, while the service itself is not answering (`service_ok`
+        False): a down daemon says nothing about whether a session exists once
+        it comes back, and caching False here would strand a Bridge that
+        happened to render its first snapshot while the daemon was briefly
+        unreachable on the login screen for the rest of this window's life.
+        Once login() succeeds it sets self._logged_in itself (see login()),
+        so this is never called again for the rest of that Bridge's life.
+
+        There is no logout() on Bridge today (see the class docstring: close()
+        is release, not logout, and nothing in app.js's wiring calls one) --
+        if one is ever added, it must reset self._logged_in to None here so
+        the next snapshot() probes again instead of reporting a stale True.
+
+        Never raises: a probe failure -- expected (Talk2MError) or a bug
+        (anything else, diagnosed like every other unexpected exception in
+        this file) -- degrades to "not logged in", the safe reading for a
+        method that decides whether the login screen shows.
+        """
+        if self._logged_in is not None:
+            return self._logged_in
+        if not service_ok:
+            return False
+        try:
+            self._fleet = self._backend.fleet()
+            self._logged_in = True
+        except Talk2MError:
+            self._logged_in = False
+        except Exception as exc:
+            _diagnostic("snapshot.loggedIn", exc)
+            self._logged_in = False
+        return self._logged_in
 
     def steps(self):
         """The ordered connect steps, straight from session.STEPS.
@@ -583,6 +665,11 @@ class Bridge(object):
         self._account = account
         self._user = user
         self._fleet = list(result.fleet or [])
+        # Known now, without a probe: this call is itself the proof. Also
+        # short-circuits _probe_logged_in for the rest of this Bridge's life,
+        # so a snapshot() taken moments later does not spend a fleet() call
+        # confirming what login() already established.
+        self._logged_in = True
         return {"ok": True, "rows": list(self._fleet),
                 "userId": result.user_id, "account": account, "user": user}
 
