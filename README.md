@@ -104,6 +104,28 @@ logout` ends the session, dropping any tunnel it was holding along with it.
 `--backend` picks explicitly: `auto` (prefer the service, fall back to running the tunnel in-process),
 `service`, `direct`, or `fake` for canned data. `CATCHFREE_BACKEND` sets it for scripts.
 
+## Upgrading
+
+The daemon runs from the installed copy at `/usr/lib/catchfree/`, not from this checkout. Pulling a
+newer `catchfree` (or `git pull`-ing this repo) changes the client immediately, but changes nothing
+about `catchfreed` until that copy is refreshed and the service is restarted:
+
+```bash
+sudo cp -r catchfree /usr/lib/catchfree/
+sudo systemctl restart catchfreed        # drops any tunnel it is currently holding
+```
+
+`mise run deploy` does the same two steps, plus a refusal if a tunnel is currently up (override with
+`FORCE=1`) and a diff against the checkout afterwards to confirm the copy actually took.
+
+Forgetting this step used to fail silently or confusingly — `catchfree status --stats` answering
+`error: unknown method 'stats' (code None)`, or `catchfree list` showing every device with an empty
+`last seen` column, because the running daemon predated the field. Both were really the same fact: the
+daemon was behind. The client now detects this itself — every command against a `ServiceBackend` checks
+the daemon's own `hello()` for a method or a fleet-row field this client knows about that the daemon
+does not, and a bare version mismatch between them — and prints a `warning:` naming what is missing and
+the fix above, without refusing the command. The GUI shows the same thing as a band under its topbar.
+
 ## Connection statistics
 
 `catchfree status --stats` adds traffic, rates and latency to the plain `status` output: bytes and

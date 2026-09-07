@@ -61,6 +61,16 @@ Verified the hard way; do not re-derive:
    being served, a foreign `Origin` is refused, no CORS header is ever emitted, and `/api` dispatches
    through an explicit table of bound `Bridge` methods rather than `getattr`. Do not add a second,
    "more convenient" way to authenticate; that is what a second thing to get wrong looks like.
+9. **Updating the checkout does not update the daemon.** `catchfreed` runs from the installed copy at
+   `/usr/lib/catchfree/`; editing `catchfree/` here changes nothing it does until that copy is
+   reinstalled and the service restarted (`mise run deploy`, or by hand — see README's "Upgrading").
+   Forgetting this has already produced two confident wrong conclusions in one day: "the GUI's stats
+   panel is broken" (the daemon predated the `stats` method) and "Talk2M doesn't send `lastSeen`" (the
+   daemon predated the field). Both were a stale daemon, not a code bug. The client now detects this
+   itself — `ServiceBackend.hello()` against `service.METHODS`/`fleet_rows()`'s own keys, see
+   `service.check_skew`/`describe_skew` — and prints a `warning:` naming what is missing and the fix
+   rather than the raw symptom; the GUI shows the same fact as a band under its topbar. Trust that
+   warning before re-deriving the theory this trap records.
 
 ## Layout
 

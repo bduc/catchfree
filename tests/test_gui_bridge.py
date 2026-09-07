@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import stat
 import tempfile
 import threading
@@ -21,7 +22,7 @@ import unittest
 from contextlib import redirect_stderr
 from unittest import mock
 
-from catchfree import stats
+from catchfree import daemon, stats
 from catchfree.backend import DirectBackend, FakeBackend
 from catchfree.errors import Fault, Talk2MError
 from catchfree.gui import bridge as bridge_module
@@ -1092,6 +1093,103 @@ class BackendKindTest(unittest.TestCase):
                          sorted([DirectBackend.__name__, ServiceBackend.__name__]))
         # And the fake one is not on it, which is the whole point.
         self.assertNotIn(FakeBackend.__name__, kinds)
+
+
+class SkewTests(unittest.TestCase):
+    """bridge.snapshot()'s own "skew" -- the GUI's half of the daemon-version
+    check the CLI does through warn_stale_service() (see tests/test_cli.py's
+    WarnStaleServiceTests, which exercises the same daemon.py/service.py
+    machinery from the other front end). A real daemon.Service over a real
+    socket, not a description of one -- ServiceBackend is what actually
+    knows how to ask a daemon for hello(), so a mock here would just be
+    testing that a mock answers what it was told to.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="catchfree-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "sock")
+
+    def _serve(self, backend_factory=lambda: FakeBackend(), methods=None):
+        service = daemon.Service(backend_factory=backend_factory)
+        server = daemon.serve(self.path, service)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        if methods is not None:
+            patcher = mock.patch.object(
+                daemon, "METHODS", tuple(m for m in daemon.METHODS if m not in methods))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_skew_is_None_for_a_backend_that_is_not_a_service(self):
+        self.assertIsNone(Bridge(FakeBackend()).snapshot()["skew"])
+
+    def test_no_skew_against_a_current_daemon(self):
+        self._serve()
+        backend = ServiceBackend(self.path)
+        self.addCleanup(backend.close)
+        bridge = Bridge(backend)
+        bridge.login("Acme", "bob", "hunter2")
+        self.assertIsNone(bridge.snapshot()["skew"]["message"])
+        self.assertFalse(bridge.snapshot()["skew"]["stale"])
+
+    def test_a_missing_method_is_reported(self):
+        self._serve(methods=("stats",))
+        backend = ServiceBackend(self.path)
+        self.addCleanup(backend.close)
+        bridge = Bridge(backend)
+        bridge.login("Acme", "bob", "hunter2")
+        skew = bridge.snapshot()["skew"]
+        self.assertTrue(skew["stale"])
+        self.assertEqual(skew["missing"], ["stats"])
+        self.assertIn("stats", skew["message"])
+
+    def test_a_missing_fleet_key_is_reported_once_fleet_has_been_seen(self):
+        class LastSeenlessBackend(FakeBackend):
+            def fleet(self):
+                return [{k: v for k, v in row.items() if k != "lastSeen"}
+                        for row in super().fleet()]
+
+        self._serve(backend_factory=lambda: LastSeenlessBackend())
+        backend = ServiceBackend(self.path)
+        self.addCleanup(backend.close)
+        bridge = Bridge(backend)
+        bridge.login("Acme", "bob", "hunter2")
+        skew = bridge.snapshot()["skew"]
+        self.assertTrue(skew["stale"])
+        self.assertIn("lastSeen", skew["missing"])
+
+    def test_the_skew_field_is_json_serialisable(self):
+        self._serve(methods=("stats",))
+        backend = ServiceBackend(self.path)
+        self.addCleanup(backend.close)
+        bridge = Bridge(backend)
+        bridge.login("Acme", "bob", "hunter2")
+        json.dumps(bridge.snapshot())
+
+    def test_hello_is_asked_once_and_cached(self):
+        # The daemon's own methods/version cannot change mid-session short of
+        # an actual restart -- see bridge.py's _skew() -- so this must not
+        # cost a fresh RPC on every poll the way status()/stats() do.
+        self._serve()
+        backend = ServiceBackend(self.path)
+        self.addCleanup(backend.close)
+        calls = []
+        real_call = backend._call
+
+        def counting_call(method, params=None):
+            if method == "hello":
+                calls.append(1)
+            return real_call(method, params)
+
+        backend._call = counting_call
+        bridge = Bridge(backend)
+        bridge.login("Acme", "bob", "hunter2")
+        bridge.snapshot()
+        bridge.snapshot()
+        bridge.snapshot()
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

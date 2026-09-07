@@ -4,19 +4,45 @@ The CLI and the GUI cannot tell this apart from DirectBackend, which is the poin
 of the seam. One socket carries both request/response and the event stream, so a
 reader thread demultiplexes: frames with an id belong to a waiting caller, frames
 with an event belong to the subscribers.
+
+This module is also the shared home of the wire protocol's method list
+(METHODS) and of everything that compares a live daemon against what this
+build of catchfree expects (ServiceSkew, check_skew, describe_skew). Not
+daemon.py: daemon.py already imports DEFAULT_SOCKET from here, so this is the
+side of the import that can be shared without a cycle, and "what does a
+client of this socket expect" is a property of the client end of the seam,
+which is exactly what this file is.
 """
 
 import itertools
 import socket
 import sys
 import threading
+from typing import NamedTuple, Tuple
 
-from . import rpc
-from .backend import Backend, LoginResult
+from . import __version__, rpc
+from .backend import Backend, LoginResult, fleet_rows
 from .errors import Fault, Talk2MError
 from .session import Event
 
 DEFAULT_SOCKET = "/run/catchfree/sock"
+
+# The methods this build of catchfree knows how to call. daemon.py imports
+# this same tuple for do_hello's "methods" list and for call()'s dispatch
+# gate, so under one checkout, client and daemon always agree trivially --
+# they only disagree when the checkout has moved and the running daemon
+# binary has not, which is exactly the skew check_skew() exists to catch (see
+# CLAUDE.md's "updating the checkout does not update the daemon").
+METHODS = ("hello", "login", "fleet", "connect", "disconnect",
+           "status", "stats", "logs", "dump", "logout")
+
+# The fix, spelled out once. Reused verbatim by describe_skew() (the
+# unmissable-but-non-blocking warning) and by _call()'s rewrite of an
+# UnknownMethod refusal (the error a command actually gets when it reaches
+# for something this old) -- both are the same underlying cause, so both
+# hand the person the same command.
+REINSTALL_COMMAND = "sudo cp -r catchfree /usr/lib/catchfree/ && sudo systemctl restart catchfreed"
+REINSTALL_CAVEAT = "restarting drops any tunnel it is currently holding"
 
 
 def _service_error(message, hint):
@@ -57,6 +83,129 @@ def service_probe(socket_path=DEFAULT_SOCKET):
 def service_available(socket_path=DEFAULT_SOCKET):
     """True when something is listening and willing to talk to us."""
     return service_probe(socket_path) == "up"
+
+
+# -- version/capability skew ------------------------------------------------
+#
+# The daemon runs from an installed copy (/usr/lib/catchfree/), a client from
+# a checkout or a package that can move independently of it. Reinstalling the
+# daemon's copy and restarting catchfreed is a step nothing enforces, so a
+# client can easily be newer than the service it is talking to -- and until
+# now that showed up as something that looked like a different bug every
+# time: a "stats" method the daemon has never heard of, a fleet row missing
+# `lastSeen` because the daemon's own fleet_rows() predates that field.
+# Both are really one fact -- the daemon is behind -- so it is worth naming
+# once, here, rather than rediscovering it as a fresh mystery each time a
+# field or a method is added.
+
+
+class ServiceSkew(NamedTuple):
+    """What a daemon (from its own hello()) offers, next to what this client expects.
+
+    `missing_methods` are names in METHODS the daemon's own hello() did not
+    list -- a total loss, the call cannot be made at all. `missing_fleet_keys`
+    are keys this client's own fleet_rows() would have produced that a fleet
+    the daemon actually returned did not carry -- a narrower loss, one field
+    on an otherwise-working call. `missing` is the two run together, in that
+    order, because that is the order the warning lists them in: a method
+    gone entirely reads first, a thinner row second.
+    """
+    client_version: str
+    daemon_version: str
+    missing_methods: Tuple[str, ...]
+    missing_fleet_keys: Tuple[str, ...]
+
+    @property
+    def missing(self):
+        return self.missing_methods + self.missing_fleet_keys
+
+    @property
+    def stale(self):
+        """Whether there is anything here worth telling a person about.
+
+        True for a missing method or fleet key, obviously -- but also for a
+        bare version difference with neither: two builds can disagree on
+        `__version__` before any method or fleet-row shape has actually
+        diverged, and the reinstall is the same fix either way, so there is
+        no reason to wait for a concrete symptom before saying so.
+        """
+        return bool(self.missing) or self.daemon_version != self.client_version
+
+
+def _expected_fleet_keys():
+    """The keys THIS build's own fleet_rows() produces, in schema order.
+
+    Derived by actually calling fleet_rows() against a synthetic, one-device
+    StartupInfo rather than hard-coded as a literal list of names: a literal
+    here would itself be exactly the kind of copy that drifts from the real
+    schema the way the daemon's installed copy already has -- see this
+    module's own docstring. Calling the real function instead means this
+    check can never itself go stale.
+    """
+    sample = fleet_rows({"deviceInfos": [{"id": 0, "name": ""}],
+                         "DeviceConnectionInfos": []})
+    return list(sample[0])
+
+
+def fleet_key_skew(rows):
+    """Which of this client's expected fleet-row keys `rows` is missing.
+
+    Every row from one fleet() call is built by the same fleet_rows() call
+    inside the daemon, so the first row alone answers this for the whole
+    list -- if it is missing a key, they all are. An empty fleet answers
+    nothing either way (there is no row to look at), so that returns ()
+    rather than guessing; it is not evidence the daemon is fine, only that
+    this call cannot tell.
+    """
+    if not rows:
+        return ()
+    present = rows[0]
+    return tuple(key for key in _expected_fleet_keys() if key not in present)
+
+
+def check_skew(hello, rows=None, client_methods=METHODS):
+    """A ServiceSkew from one hello() reply, and optionally one fleet() reply.
+
+    `hello` is whatever ServiceBackend.hello() returned -- the daemon's own
+    "version"/"methods", nothing this client has to trust blindly, since
+    do_hello answers from the daemon's own METHODS and __version__. `rows`
+    is a fleet already fetched by the caller, when there is one; passed
+    through to fleet_key_skew() unchanged. Passing None (the default) means
+    "no fleet to check", not "the fleet was empty" -- see fleet_key_skew()'s
+    own docstring for why those two have to stay distinct.
+    """
+    daemon_methods = set(hello.get("methods") or ())
+    missing_methods = tuple(name for name in client_methods if name not in daemon_methods)
+    return ServiceSkew(
+        client_version=__version__,
+        daemon_version=hello.get("version") or "unknown",
+        missing_methods=missing_methods,
+        missing_fleet_keys=fleet_key_skew(rows) if rows is not None else (),
+    )
+
+
+def describe_skew(skew):
+    """The one sentence a person should see for `skew`, or None when it is current.
+
+    Shared by the CLI (printed to stderr, see cli.py's warn_stale_service)
+    and the GUI (folded into Bridge.snapshot(), see gui/bridge.py) so both
+    say the same thing about the same daemon -- neither front end invents
+    its own wording for what is, underneath, the same fact.
+    """
+    if not skew.stale:
+        return None
+    missing = skew.missing
+    if missing:
+        headline = ("the catchfree service is older than this client and does not\n"
+                    "         support: %s." % ", ".join(missing))
+    else:
+        headline = ("the catchfree service (%s) is older than this client (%s)."
+                    % (skew.daemon_version, skew.client_version))
+    return (
+        "warning: %s Reinstall and restart it:\n"
+        "           %s\n"
+        "         (%s)" % (headline, REINSTALL_COMMAND, REINSTALL_CAVEAT)
+    )
 
 
 class _Slot:
@@ -268,9 +417,21 @@ class ServiceBackend(Backend):
             raise _service_error(message, hint)
         if not frame.get("ok"):
             error = frame.get("error") or {}
+            code = error.get("code", "Error")
             message = error.get("message", "the service refused the request")
-            raise Talk2MError(message, fault=Fault(None, error.get("code", "Error"),
-                                                   message, error.get("hint", ""), ""))
+            hint = error.get("hint", "")
+            # "unknown method 'stats' (code None)" is technically true and
+            # useless: it names the symptom, not the cause. This is the one
+            # place that failure can be told apart from an actual typo or a
+            # client bug -- `method` here is one of METHODS, a name this
+            # build of catchfree deliberately sent, so a daemon refusing to
+            # recognise it is behind, not asked wrong. Rewritten here, at the
+            # source, so the CLI and the GUI both inherit the fix without
+            # either having to special-case a fault code of its own.
+            if code == "UnknownMethod" and method in METHODS:
+                message = "the catchfree service does not support %r yet" % method
+                hint = "reinstall and restart it: %s (%s)" % (REINSTALL_COMMAND, REINSTALL_CAVEAT)
+            raise Talk2MError(message, fault=Fault(None, code, message, hint, ""))
         return frame.get("result")
 
     def close(self):
@@ -287,6 +448,19 @@ class ServiceBackend(Backend):
         return True
 
     # -- Backend
+
+    def hello(self):
+        """The daemon's own self-description: version, methods, owner, state.
+
+        Not part of the Backend interface -- DirectBackend and FakeBackend
+        have no daemon to describe -- so this is a ServiceBackend-only extra,
+        for check_skew() (see this module's own "version/capability skew"
+        section) and anything else that wants to know what is actually
+        listening on the other end. Needs no login: do_hello answers anyone
+        in the catchfree group, same as service_probe -- see daemon.py's
+        Service docstring.
+        """
+        return self._call("hello")
 
     def login(self, account, user, password, sms_code=None, send_sms=False):
         result = self._call("login", {"account": account, "user": user, "password": password,

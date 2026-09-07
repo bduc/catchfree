@@ -58,6 +58,14 @@
       <span id="who" class="who mono" hidden></span>
     </header>
 
+    <!-- Filled by renderSkewBand() from bridge.snapshot()'s "skew". Same
+         reasoning as #data-mark above: a window that is quietly missing
+         features (a method the daemon predates, a fleet-row field it never
+         learned to send) has to say so. Unmissable -- a full-width band, not
+         tucked into the topbar -- but never blocking: nothing here disables
+         a control or covers the fleet below it. -->
+    <div id="skew-band" class="skew-band" role="status" hidden></div>
+
     <!-- Filled by renderCard(): one line when idle, the headline otherwise. -->
     <section id="card" class="card" data-card="idle"></section>
 

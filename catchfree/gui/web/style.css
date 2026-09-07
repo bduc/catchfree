@@ -284,9 +284,21 @@ body[data-surface="blocked"] #blocked {
 
 body[data-surface="main"] #main {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   height: 100%;
 }
+
+/* Explicit rows, not left to auto-placement: #skew-band is `hidden` far more
+ * often than not, and a `hidden` element generates no grid item at all -- so
+ * auto-placement would slide #card up into its row the moment it is absent,
+ * throwing the fleet section's own row out of true along with it. Pinning
+ * every child to the row it belongs in makes the layout correct whether the
+ * band is showing or not, rather than correct only by coincidence. */
+#main > .topbar { grid-row: 1; }
+#main > .skew-band { grid-row: 2; }
+#main > .card { grid-row: 3; }
+#main > .fleet { grid-row: 4; }
+#main > .logs { grid-row: 5; }
 
 /* A free-standing block of attention: the login form, the blocked notice,
  * and anything later that has to stand alone in the middle of the window. */
@@ -416,6 +428,21 @@ body[data-surface="main"] #main {
   justify-self: end;
   font-size: var(--fs-small);
   color: var(--text-dim);
+}
+
+/* "The service is behind." Same amber-for-attention-not-failure vocabulary
+ * as .data-mark, but a full-width band rather than a topbar chip: the
+ * message is a sentence with a command in it, not a two-word label, and
+ * cramming that into the topbar's fixed columns would either truncate it or
+ * push the account/user off the edge. Never blocking -- it sits between the
+ * topbar and the card, pushes nothing off screen, and disables no control
+ * below it. See app.js's renderSkewBand(). */
+.skew-band {
+  font-size: var(--fs-small);
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-bottom: var(--hair) solid var(--warn);
+  padding: var(--gap-s) var(--gap-l);
 }
 
 /* -- the connection card ----------------------------------------------- */

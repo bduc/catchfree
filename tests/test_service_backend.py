@@ -9,7 +9,8 @@ from unittest import mock
 from catchfree import daemon, stats
 from catchfree.backend import FakeBackend, idle_status
 from catchfree.errors import Talk2MError
-from catchfree.service import ServiceBackend, service_available, service_probe
+from catchfree.service import (ServiceBackend, check_skew, describe_skew,
+                              service_available, service_probe)
 
 
 class ServiceBackendTestCase(unittest.TestCase):
@@ -344,6 +345,83 @@ class TunnelSurvivalTests(ServiceBackendTestCase):
         self.addCleanup(other.close)
         self.assertEqual(other.status()["state"], "connected",
                          "release ended the session the daemon was holding")
+
+
+class SkewTests(ServiceBackendTestCase):
+    """A stale catchfreed, simulated for real: a daemon.Service over a real
+    socket with a method removed from its own METHODS, or an older
+    __version__, exactly as an installed-but-not-reinstalled daemon looks
+    from a newer client's end of the wire. See cli.py's warn_stale_service
+    and gui/bridge.py's _skew() for the two front ends built on check_skew()/
+    describe_skew().
+    """
+
+    def test_hello_reports_the_daemons_own_methods_and_version(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        hello = self.backend.hello()
+        self.assertIn("stats", hello["methods"])
+        self.assertEqual(hello["version"], daemon.__version__)
+
+    def test_no_skew_against_a_daemon_running_this_same_build(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        skew = check_skew(self.backend.hello())
+        self.assertFalse(skew.stale)
+        self.assertIsNone(describe_skew(skew))
+
+    def test_a_missing_method_is_detected_and_described(self):
+        with mock.patch.object(daemon, "METHODS",
+                              tuple(m for m in daemon.METHODS if m != "stats")):
+            self.backend.login("Acme", "bob", "hunter2")
+            skew = check_skew(self.backend.hello())
+        self.assertTrue(skew.stale)
+        self.assertEqual(skew.missing_methods, ("stats",))
+        message = describe_skew(skew)
+        self.assertIn("support: stats.", message)
+        self.assertIn("sudo systemctl restart catchfreed", message)
+
+    def test_a_call_to_the_missing_method_itself_names_the_real_cause(self):
+        # Point 3 of the task this implements: not "unknown method 'stats'
+        # (code None)" any more -- the actual cause and the fix.
+        with mock.patch.object(daemon, "METHODS",
+                              tuple(m for m in daemon.METHODS if m != "stats")):
+            self.backend.login("Acme", "bob", "hunter2")
+            with self.assertRaises(Talk2MError) as caught:
+                self.backend.stats()
+        self.assertIn("does not support 'stats' yet", str(caught.exception))
+        self.assertEqual(caught.exception.fault.name, "UnknownMethod")
+        self.assertIn("sudo systemctl restart catchfreed", caught.exception.fault.hint)
+
+    def test_a_missing_fleet_key_is_detected_from_real_rows(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        rows = self.backend.fleet()
+        # What a daemon whose fleet_rows() predates lastSeen/connectedUsers
+        # would actually send back -- built from a REAL round trip's rows,
+        # not a hand-written fixture, so this is exercising the same shape
+        # the daemon really produces minus the two fields.
+        old_rows = [{k: v for k, v in row.items() if k not in ("lastSeen", "connectedUsers")}
+                   for row in rows]
+        skew = check_skew(self.backend.hello(), rows=old_rows)
+        self.assertEqual(sorted(skew.missing_fleet_keys), ["connectedUsers", "lastSeen"])
+        message = describe_skew(skew)
+        self.assertIn("lastSeen", message)
+        self.assertIn("connectedUsers", message)
+
+    def test_an_empty_fleet_answers_nothing_about_missing_keys(self):
+        # No row to inspect is not evidence the daemon is fine -- see
+        # fleet_key_skew()'s own docstring -- so this must not be mistaken
+        # for "current".
+        self.backend.login("Acme", "bob", "hunter2")
+        skew = check_skew(self.backend.hello(), rows=[])
+        self.assertEqual(skew.missing_fleet_keys, ())
+
+    def test_a_bare_version_difference_with_nothing_missing_is_still_reported(self):
+        with mock.patch.object(daemon, "__version__", "0.0.1"):
+            self.backend.login("Acme", "bob", "hunter2")
+            skew = check_skew(self.backend.hello())
+        self.assertTrue(skew.stale)
+        self.assertEqual(skew.missing, ())
+        message = describe_skew(skew)
+        self.assertIn("0.0.1", message)
 
 
 if __name__ == "__main__":

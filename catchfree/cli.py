@@ -17,7 +17,8 @@ from .backend import DirectBackend, FakeBackend
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
-from .service import DEFAULT_SOCKET, ServiceBackend, service_available, service_probe
+from .service import (DEFAULT_SOCKET, ServiceBackend, check_skew, describe_skew,
+                     service_available, service_probe)
 from .vpn import ECATCHER_TAP, IS_WINDOWS, is_admin
 
 DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".catchfree.json")
@@ -150,6 +151,48 @@ def make_backend(name, server, socket_path=DEFAULT_SOCKET, service_up=None):
     return DirectBackend(server)
 
 
+def warn_stale_service(backend, rows=None, warned=None):
+    """Print, at most once per `warned`, what an older catchfreed is missing.
+
+    A no-op for anything that is not a ServiceBackend: skew is a property of
+    talking to the daemon's socket, and DirectBackend/FakeBackend are always
+    exactly this build, so there is nothing to compare them against. Also a
+    no-op when hello() itself fails -- that is the service being unreachable,
+    which already has its own error path elsewhere in this file (the root
+    check in main(), or the refusal ServiceBackend itself raises), not this
+    function's to report a second time.
+
+    `rows`, when given, is a fleet the caller already fetched (cmd_list's own
+    backend.fleet()) -- checking it here costs nothing beyond what the
+    command was already doing, and is what lets a daemon whose fleet_rows()
+    predates a field like `lastSeen` be named for that specifically, not just
+    for a method it no longer has. Every other command passes nothing, and
+    only ever learns about a missing method.
+
+    `warned` is a single-element list this call both reads and writes --
+    `[True]` once a warning has actually been printed through it -- so two
+    checks within one invocation (main()'s generic one after args.func, and
+    cmd_list's own with its fleet rows already in hand) can share one guard
+    and still only ever print once, however many of them notice something.
+    main() builds the list once, on `args`, and both call sites use it; the
+    default here (a fresh list every call) is for a caller -- a test, most
+    likely -- that only ever checks once and has no invocation to share it
+    with.
+    """
+    if warned is None:
+        warned = [False]
+    if warned[0] or not isinstance(backend, ServiceBackend):
+        return
+    try:
+        hello = backend.hello()
+    except Talk2MError:
+        return
+    message = describe_skew(check_skew(hello, rows=rows))
+    if message:
+        warned[0] = True
+        print(message, file=sys.stderr)
+
+
 # -- commands
 
 def format_last_seen(value, now=None):
@@ -251,18 +294,31 @@ def format_table(header, rows, right=()):
         yield lay_out(row)
 
 
-def cmd_list(backend, _args):
+def cmd_list(backend, args):
     # last seen trails status rather than sitting up by id/name: it qualifies
     # status ("online, seen 3m ago") more than it identifies the device, and
     # appending it keeps the id/name/vpn ip/lan columns readers already know
     # in the order they already know them.
+    fleet = backend.fleet()
     header = ("id", "name", "vpn ip", "lan", "status", "last seen")
     rows = [(row["id"], row["name"], row.get("vpnIp") or "-", format_lan(row),
              "?" if row["status"] == "unknown" else row["status"],
              format_last_seen(row.get("lastSeen")))
-            for row in backend.fleet()]
+            for row in fleet]
     for line in format_table(header, rows, right={0}):
         print(line)
+    # The one command that already has fleet rows in hand -- see
+    # warn_stale_service's own docstring for why that matters: a missing key
+    # like `lastSeen` can only be noticed here, never from hello() alone.
+    # `args._skew_warned` is main()'s shared guard (see its own comment) --
+    # sharing it is what stops main()'s own generic check, right after this
+    # command returns, from printing a second, narrower warning about the
+    # same daemon. getattr, not a plain attribute read: a caller driving this
+    # command directly (a test, most likely) may hand it something other than
+    # main()'s own args, with no such attribute at all -- warn_stale_service
+    # already treats "no shared guard" (None) the same as "nothing to share
+    # this with".
+    warn_stale_service(backend, fleet, warned=getattr(args, "_skew_warned", None))
 
 
 def format_bytes(value):
@@ -807,6 +863,15 @@ def main(argv=None):
                      "       start it: sudo systemctl start catchfreed")
 
     backend = make_backend(args.backend, args.server or ACCOUNT_SERVER, args.socket, service_up)
+    # One guard, shared by every warn_stale_service() call this invocation
+    # makes -- see that function's own docstring for why a single-element
+    # list rather than a bool. Hung off `args` (an ordinary object, and a
+    # fresh one every call to main()) rather than a module-level flag: a
+    # module global would leak between commands in the same process --
+    # exactly the tests that stand up main() more than once -- where each
+    # `catchfree` invocation on a real command line is already its own
+    # process and would never have shared one anyway.
+    args._skew_warned = [False]
     try:
         result = backend.login(account, user, password,
                                sms_code=args.sms_code, send_sms=args.send_sms)
@@ -815,6 +880,12 @@ def main(argv=None):
         # stderr, so `dump` can be piped as clean JSON
         print("logged in as user %s on account %s" % (result.user_id, account), file=sys.stderr)
         args.func(backend, args)
+        # Generic, for every command: cmd_list already ran its own check above
+        # (with its fleet rows in hand), so this is a no-op for it -- the
+        # shared guard has already fired. For everything else, this is the
+        # only chance to notice a missing method like `stats`, which no other
+        # command ever fetches on its own.
+        warn_stale_service(backend, warned=args._skew_warned)
     except (Talk2MError, ssl.SSLError, xmlrpc.client.ProtocolError, OSError) as exc:
         fault = getattr(exc, "fault", None)
         if fault is not None:

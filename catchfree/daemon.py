@@ -25,14 +25,19 @@ from . import rpc
 from . import __version__
 from .backend import DirectBackend, idle_status
 from .errors import Fault, Talk2MError
-from .service import DEFAULT_SOCKET
+from .service import DEFAULT_SOCKET, METHODS
 from .session import State
 
 IDLE_TIMEOUT = 1800          # 30 minutes with no tunnel and no activity
 EVENT_QUEUE = 256            # per connection
 
-METHODS = ("hello", "login", "fleet", "connect", "disconnect",
-           "status", "stats", "logs", "dump", "logout")
+# METHODS itself lives in service.py now, not here: it is the client side of
+# this same wire contract that needs it too, to know what a daemon's hello()
+# SHOULD list -- see service.py's own "version/capability skew" section and
+# CLAUDE.md's trap entry on the installed daemon going stale. Importing it
+# rather than defining a second copy is what keeps "what do_hello reports"
+# and "what a client checks hello() against" from ever drifting apart on
+# their own.
 
 
 class Peer(NamedTuple):
@@ -164,7 +169,15 @@ class Service:
     def call(self, method, params, peer):
         handler = getattr(self, "do_" + method, None) if method in METHODS else None
         if handler is None:
-            raise Talk2MError("unknown method %r" % method)
+            # Named "UnknownMethod", not left as the bare default "Error",
+            # specifically so ServiceBackend._call can tell "this daemon is
+            # simply behind" apart from every other refusal and rewrite the
+            # message into something that names the actual cause -- see its
+            # own comment at that rewrite for why that has to happen on the
+            # client, not here: this daemon has no way to know whether
+            # `method` is one a newer client legitimately expects, or a typo.
+            message = "unknown method %r" % method
+            raise Talk2MError(message, fault=Fault(None, "UnknownMethod", message, "", ""))
         with self._lock:
             owner = self._owner
         # The reaper is asking "is the owner still there"; a stranger polling

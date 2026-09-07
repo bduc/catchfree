@@ -3,18 +3,21 @@ import datetime
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from catchfree import cli
+from catchfree import cli, daemon
 from catchfree.backend import FakeBackend
 from catchfree.errors import Talk2MError, describe_fault
 from catchfree.gui import server as gui_server
+from catchfree.service import ServiceBackend
 
 
 class DroppingBackend(FakeBackend):
@@ -347,6 +350,127 @@ class StatusTests(unittest.TestCase):
                              "--password", "p", "status"])
         self.assertEqual(code, 0)
         self.assertIn("idle", out.getvalue())
+
+
+class WarnStaleServiceTests(unittest.TestCase):
+    """`catchfree` against a daemon this checkout has moved past.
+
+    A real daemon.Service, over a real socket, standing in for the installed
+    copy at /usr/lib/catchfree/ that a `git pull` here never touches (see
+    CLAUDE.md's trap entry and mise.toml's own "deploy" task) -- not a mock
+    of ServiceBackend, so this is exercising the actual wire round trip
+    warn_stale_service()/check_skew()/describe_skew() were built for, driven
+    the same way a person would: `cli.main()` with real argv.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="catchfree-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "sock")
+        self.service = daemon.Service(backend_factory=lambda: FakeBackend())
+        self.server = daemon.serve(self.path, self.service)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+
+    def _run(self, argv, methods=None):
+        """cli.main() against this daemon, optionally with methods removed
+        from its METHODS first -- the simulated-stale-daemon shape the task
+        this implements asks to verify against, rather than a description of
+        one.
+
+        The password is NOT the usual one-letter "p" this file uses
+        elsewhere: everything here crosses the real daemon socket, which
+        means rpc.scrub actually runs on it, and scrub has no minimum
+        length -- a single-character secret like "p" is redacted everywhere
+        it occurs as a substring, silently turning "dump" into
+        "dum[redacted]" and "description"/"lanIp"/"vpnIp" into fragments,
+        which reads exactly like a missing method or fleet key and is not
+        one. A longer, less common password sidesteps that instead of
+        fighting it.
+        """
+        backend = ServiceBackend(self.path)
+        self.addCleanup(backend.close)
+        out, err = io.StringIO(), io.StringIO()
+        patched = daemon.METHODS if methods is None else tuple(
+            m for m in daemon.METHODS if m not in methods)
+        with mock.patch.object(daemon, "METHODS", patched), \
+             mock.patch.object(cli, "make_backend",
+                               lambda name, server, socket_path=None, service_up=None: backend), \
+             redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--backend", "service", "--account", "A", "--user", "u",
+                             "--password", "hunter2"] + argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_current_daemon_gets_no_warning_at_all(self):
+        code, _out, err = self._run(["list"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("warning:", err)
+
+    def test_a_missing_method_is_named_on_a_command_that_never_touches_fleet(self):
+        # The exact bug report this task opens with: `status --stats`
+        # against a daemon that predates the stats method.
+        code, _out, err = self._run(["status", "--stats"], methods=("stats",))
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "warning: the catchfree service is older than this client and does not\n"
+            "         support: stats. Reinstall and restart it:\n"
+            "           sudo cp -r catchfree /usr/lib/catchfree/ && sudo systemctl restart catchfreed\n"
+            "         (restarting drops any tunnel it is currently holding)",
+            err)
+
+    def test_a_missing_fleet_key_is_named_on_list(self):
+        # The other bug report: `list` showing an empty `last seen` column
+        # because the daemon's own fleet_rows() predates the field. Simulated
+        # with a private daemon whose backend answers fleet() the way an old
+        # build's fleet_rows() would -- one key short -- rather than editing
+        # rows after the fact, which would just be asserting on a fixture
+        # instead of on a daemon's real reply.
+        class LastSeenlessBackend(FakeBackend):
+            def fleet(self):
+                return [{k: v for k, v in row.items() if k != "lastSeen"}
+                        for row in super().fleet()]
+
+        path = os.path.join(self.dir, "old-fleet-sock")
+        service = daemon.Service(backend_factory=lambda: LastSeenlessBackend())
+        server = daemon.serve(path, service)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        backend = ServiceBackend(path)
+        self.addCleanup(backend.close)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "make_backend",
+                               lambda name, server, socket_path=None, service_up=None: backend), \
+             redirect_stdout(out), redirect_stderr(err):
+            # "hunter2", not this file's usual one-letter "p" -- see _run()'s
+            # own docstring for why that matters once rpc.scrub is actually
+            # in the loop, which it is here.
+            code = cli.main(["--backend", "service", "--account", "A", "--user", "u",
+                             "--password", "hunter2", "list"])
+        out, err = out.getvalue(), err.getvalue()
+        self.assertEqual(code, 0, err)
+        self.assertIn("MACHINE-042", out)
+        self.assertIn(
+            "warning: the catchfree service is older than this client and does not\n"
+            "         support: lastSeen. Reinstall and restart it:\n"
+            "           sudo cp -r catchfree /usr/lib/catchfree/ && sudo systemctl restart catchfreed\n"
+            "         (restarting drops any tunnel it is currently holding)",
+            err)
+
+    def test_the_warning_never_appears_twice_in_one_invocation(self):
+        code, _out, err = self._run(["list"], methods=("stats",))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("warning: the catchfree service is older"), 1)
+
+    def test_warn_do_not_refuse_a_command_the_skew_does_not_touch(self):
+        # connect must still work -- a skew that only costs statistics or a
+        # display column must never stop someone opening a tunnel.
+        code, out, err = self._run(["connect", "MACHINE-042"], methods=("stats",))
+        self.assertEqual(code, 0, err)
+        self.assertIn("connected", out)
+        self.assertIn("warning:", err)
 
 
 class DisconnectNamesTheDeviceTests(unittest.TestCase):

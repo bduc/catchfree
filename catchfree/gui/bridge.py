@@ -37,6 +37,7 @@ import threading
 
 from .. import stats as stats_module
 from ..errors import Talk2MError
+from ..service import ServiceBackend, check_skew, describe_skew
 from ..session import State, STEPS
 
 # Bounds the mailbox _push feeds and _drain empties. Matches daemon.py's own
@@ -372,6 +373,14 @@ class Bridge(object):
         # to ask once; True/False is the cached answer after that. See
         # _probe_logged_in() for what "ask" means and why it is safe to cache.
         self._logged_in = None
+        # Tri-state like _logged_in, for the same reason: the daemon's own
+        # hello() cannot change mid-session short of an actual restart -- an
+        # edge case not worth another round trip on every poll -- so it is
+        # asked once and cached. None means "never asked"; a dict is the
+        # cached answer. See _skew() for how this combines with self._fleet,
+        # which DOES change over the life of this Bridge and so is read fresh
+        # every time instead of being cached here too.
+        self._hello = None
         self._queue = None
         self._pump = None
         self._closed = threading.Event()
@@ -539,6 +548,57 @@ class Bridge(object):
             # Bridge's life (see startup_login()'s own docstring).
             "loginError": self._startup_error,
             "twoStep": self._startup_two_step,
+            # A window that is quietly missing features has to say so, the
+            # same reasoning as "fake data" above -- see _skew()'s own
+            # docstring. None (not a dict) when there is nothing to compare;
+            # app.js's renderSkewBand() treats those as the same "nothing to
+            # show" case FAKE_DATA_LABEL's own renderer does.
+            "skew": self._skew_payload(),
+        }
+
+    def _skew(self):
+        """This Bridge's ServiceSkew against the daemon behind it, or None.
+
+        None when there is nothing to compare: self._backend is not a
+        ServiceBackend (DirectBackend and FakeBackend are always exactly this
+        build -- the same REAL_BACKEND_KINDS distinction app.js's own
+        renderDataMark() already draws), or hello() itself could not be
+        reached, which is the ordinary "service unreachable" case snapshot()'s
+        own "serviceOk" already reports and this has nothing to add to.
+
+        hello() is asked once and cached in self._hello -- see __init__'s own
+        comment: the daemon's own advertised methods/version cannot change
+        mid-session short of an actual restart, which is not worth another
+        round trip on every poll. The fleet half of the comparison is the
+        opposite: recomputed from self._fleet fresh on every call, because
+        that IS cheap (a dict-key check over rows already in memory, no RPC)
+        and self._fleet changes over this Bridge's life -- caching it here
+        the same way as self._hello would go stale the moment a later
+        fleet() call updated it.
+        """
+        if not isinstance(self._backend, ServiceBackend):
+            return None
+        if self._hello is None:
+            try:
+                self._hello = self._backend.hello()
+            except Talk2MError:
+                return None
+            except Exception as exc:
+                _diagnostic("skew.hello", exc)
+                return None
+        return check_skew(self._hello, rows=self._fleet or None)
+
+    def _skew_payload(self):
+        """_skew(), as JSON -- None stays None, so the front end has one check."""
+        skew = self._skew()
+        if skew is None:
+            return None
+        return {
+            "stale": skew.stale,
+            "message": describe_skew(skew),
+            "missing": list(skew.missing),
+            "clientVersion": skew.client_version,
+            "daemonVersion": skew.daemon_version,
         }
 
     def _probe_logged_in(self, service_ok):

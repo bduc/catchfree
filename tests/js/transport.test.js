@@ -295,3 +295,85 @@ test("the marker survives a re-render", async function () {
   await app.flush();
   assert.strictEqual(app.el("data-mark").hidden, false);
 });
+
+// -- the service is behind ------------------------------------------------
+
+/* bridge.snapshot()'s own "skew": null when there is nothing to compare
+ * (see bridge.py's _skew()), otherwise {stale, message, missing,
+ * clientVersion, daemonVersion}. Only "stale" and "missing" (plus the two
+ * versions for the no-missing-methods case) drive the band -- "message" is
+ * cli.py's own terminal-formatted text and is never shown verbatim on the
+ * page, so it is deliberately not asserted on here. */
+
+function skewApp(skew) {
+  var snap = harness.snapshot({ account: "a", user: "u" });
+  snap.skew = skew;
+  return harness.load({ bridge: harness.makeBridge({ snapshot: snap }) });
+}
+
+test("no skew, no band", async function () {
+  var app = await skewApp(null);
+  assert.strictEqual(app.el("skew-band").hidden, true);
+  assert.strictEqual(app.el("skew-band").textContent, "");
+});
+
+test("a bridge that never reports skew at all is treated the same as none",
+  async function () {
+    // harness.snapshot()'s own base object carries no "skew" key unless a
+    // test adds one -- exactly what an older test double, or a future bridge
+    // that forgot the field, would look like.
+    var snap = harness.snapshot({ account: "a", user: "u" });
+    var app = await harness.load({ bridge: harness.makeBridge({ snapshot: snap }) });
+    assert.strictEqual(app.el("skew-band").hidden, true);
+  });
+
+test("a missing method is named in the band", async function () {
+  var app = await skewApp({
+    stale: true, missing: ["stats"], clientVersion: "0.2.0", daemonVersion: "0.2.0"
+  });
+  var band = app.el("skew-band");
+  assert.strictEqual(band.hidden, false);
+  assert.match(band.textContent, /older than this client/i);
+  assert.match(band.textContent, /support: stats/);
+});
+
+test("a missing method and a missing fleet key are both named", async function () {
+  var app = await skewApp({
+    stale: true, missing: ["stats", "lastSeen"],
+    clientVersion: "0.2.0", daemonVersion: "0.1.0"
+  });
+  var text = app.el("skew-band").textContent;
+  assert.match(text, /support: stats, lastSeen/);
+});
+
+test("a bare version difference with nothing missing still shows the band",
+  async function () {
+    var app = await skewApp({
+      stale: true, missing: [], clientVersion: "0.2.0", daemonVersion: "0.1.0"
+    });
+    var band = app.el("skew-band");
+    assert.strictEqual(band.hidden, false);
+    assert.match(band.textContent, /0\.1\.0/);
+    assert.match(band.textContent, /0\.2\.0/);
+  });
+
+test("the band never disables anything below it", async function () {
+  // Unmissable, not blocking: the fix in CLAUDE.md's ground rules is
+  // "reinstall and restart", never "this window stops working".
+  var app = await skewApp({
+    stale: true, missing: ["stats"], clientVersion: "0.2.0", daemonVersion: "0.2.0"
+  });
+  var disabled = app.all("#skew-band [disabled]");
+  assert.strictEqual(disabled.length, 0);
+  assert.strictEqual(app.all("#skew-band button").length, 0);
+  assert.strictEqual(app.all("#skew-band a").length, 0);
+});
+
+test("the band survives a re-render, like the data mark", async function () {
+  var app = await skewApp({
+    stale: true, missing: ["stats"], clientVersion: "0.2.0", daemonVersion: "0.2.0"
+  });
+  app.emit(harness.event("endpoint", "start", "Choosing a VPN endpoint"));
+  await app.flush();
+  assert.strictEqual(app.el("skew-band").hidden, false);
+});

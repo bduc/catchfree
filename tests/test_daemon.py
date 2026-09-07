@@ -33,6 +33,28 @@ class HelloTests(unittest.TestCase):
         with self.assertRaises(Talk2MError):
             service.call("rm_rf", {}, ALICE)
 
+    def test_unknown_method_carries_a_fault_named_UnknownMethod(self):
+        # ServiceBackend._call() rewrites this into the actual "the service
+        # is behind" message and hint (see catchfree/service.py), but only
+        # for a fault it can recognise by name -- a bare Talk2MError with no
+        # fault, or one named "Error", would leave that rewrite with nothing
+        # to key off. This is what makes the rewrite possible at all.
+        service = make_service()
+        with self.assertRaises(Talk2MError) as caught:
+            service.call("rm_rf", {}, ALICE)
+        self.assertEqual(caught.exception.fault.name, "UnknownMethod")
+
+    def test_a_method_this_daemon_no_longer_advertises_is_also_UnknownMethod(self):
+        # The realistic case this whole feature is about: not a typo, but a
+        # perfectly good method name from a client newer than this daemon's
+        # own METHODS -- see service.py's METHODS/ServiceSkew for the client
+        # side of the same comparison.
+        service = make_service()
+        with mock.patch.object(daemon, "METHODS", ("hello", "login")):
+            with self.assertRaises(Talk2MError) as caught:
+                service.call("stats", {}, ALICE)
+        self.assertEqual(caught.exception.fault.name, "UnknownMethod")
+
 
 class LoginTests(unittest.TestCase):
     def test_login_returns_the_fleet_and_records_the_owner(self):

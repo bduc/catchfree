@@ -385,6 +385,7 @@ function render() {
   document.body.dataset.surface = !s.serviceOk ? "blocked" : (s.loggedIn ? "main" : "login");
   renderWho(s);
   renderDataMark(s);
+  renderSkewBand(s);
   renderCard(s);
   renderFleet(s);
   renderLogs();
@@ -443,6 +444,38 @@ function renderDataMark(s) {
   var fake = !isRealData(s);
   mark.textContent = fake ? FAKE_DATA_LABEL : "";
   mark.hidden = !fake;
+}
+
+// -- is the service behind? ----------------------------------------------
+
+/* The full-width band under the topbar. bridge.snapshot()'s own "skew" is
+ * null when there is nothing to compare -- not a ServiceBackend (see
+ * bridge.py's _skew(): DirectBackend and FakeBackend are always exactly this
+ * build) or the daemon could not be reached, which is what "serviceOk" and
+ * the blocked surface already cover -- and otherwise carries "stale" plus
+ * the method/fleet-key names this client knows about that the daemon does
+ * not.
+ *
+ * The sentence is composed here rather than showing skew.message verbatim:
+ * that string is cli.py's own "warning: ...\n         support: ..." block
+ * -- multi-line, indented for a terminal -- and this is a one-line band on a
+ * page, the same reason FAKE_DATA_LABEL above is authored in this file
+ * rather than sent from Python. Both sides agree on the FACT (bridge.py
+ * decides what is missing); only the wording is duplicated, on purpose,
+ * once per medium. */
+function renderSkewBand(s) {
+  var band = el("skew-band");
+  var skew = s.skew;
+  var stale = !!(skew && skew.stale);
+  band.hidden = !stale;
+  if (!stale) { band.textContent = ""; return; }
+  var missing = skew.missing || [];
+  var detail = missing.length
+    ? ("does not support: " + missing.join(", ") + ".")
+    : ("is version " + orDash(skew.daemonVersion) + ", this client is " +
+       orDash(skew.clientVersion) + ".");
+  band.textContent = "The catchfree service is older than this client and " + detail +
+    " Reinstall and restart catchfreed to fix this (drops any tunnel it is holding).";
 }
 
 // -- the connection card -------------------------------------------------
