@@ -7,6 +7,8 @@ touching production Talk2M.
 """
 
 import abc
+import base64
+import binascii
 import collections
 import datetime
 import threading
@@ -376,18 +378,74 @@ def log_message(message):
 
 
 def log_categories_of(categories):
-    """The category list a write may carry: non-empty strings, stripped.
+    """The category list a caller explicitly asked for: non-empty strings, stripped.
 
-    Never invented and never defaulted -- an account's categories come from
-    Informations.getLogCategoryList (see log_categories() below), and an empty
-    list means "no category", which is what addLogLine gets when a caller does
-    not choose one. Non-strings are dropped rather than coerced, same reasoning
-    as log_message: this is a value a crafted socket frame controls.
+    Never invented -- an account's categories come from Informations.getLogCategoryList
+    (see log_categories() below) -- and an empty list here means exactly one thing:
+    nobody named a category. Non-strings are dropped rather than coerced, same
+    reasoning as log_message: this is a value a crafted socket frame controls.
+
+    This is deliberately NOT the last word on what addLogLine gets -- see
+    default_log_category() below for what a caller who named nothing gets
+    instead. An earlier version of this project called addLogLine with an
+    empty category list whenever this came back empty, and that is the exact
+    bug this task fixes: Talk2M answers a category-less write by filing the
+    line as INFO and base64-encoding the message (observed on the account,
+    not documented anywhere) -- see decode_log_line() below for the read-side
+    half of the fix, and add_device_log() for the write-side half.
     """
     if not isinstance(categories, (list, tuple)):
         return []
     return [category.strip() for category in categories
             if isinstance(category, str) and category.strip()]
+
+
+# The category a write gets when nobody named one. eCatcher's own "leave a
+# message" dialog (LeaveAMessagePanel.menuElements, decompiled) always offers
+# "to users" -- LogAccountCategoryEnum's USERLOG -- as the first and
+# preselected recipient, before it even asks whether this user's role permits
+# OPERATORLOG or ADMINLOG; there is no scenario in eCatcher's own UI where a
+# human note goes out with no category at all. This project has no role
+# information to gate the other two on, so it does not try to replicate that
+# permission check -- it just prefers the same category eCatcher prefers.
+DEFAULT_LOG_CATEGORY = "USERLOG"
+
+# Preference order for default_log_category() below, matching MessageToEnum's
+# own declaration order (TO_USERS, TO_OPERATORS, TO_ADMINISTRATORS) --
+# eCatcher never offers a plain USERLOG/OPERATORLOG/ADMINLOG choice in any
+# other order, so neither does this.
+_HUMAN_LOG_CATEGORIES = (DEFAULT_LOG_CATEGORY, "OPERATORLOG", "ADMINLOG")
+
+
+def default_log_category(available=None):
+    """The one-element category list a write gets when the caller named none.
+
+    `available` is this session's own Informations.getLogCategoryList answer,
+    when the caller has one to offer (see DirectBackend._ensure_log_categories
+    and FakeBackend.log_categories) -- used only to confirm the choice against
+    what the account actually defines, never to block it: `getLogCategoryList`
+    is role-gated like most of this API (see _fetch_log_categories) and a
+    caller with no permission to read it, or one that has not asked, is not
+    thereby forbidden to write. When `available` is empty or absent this
+    always returns [DEFAULT_LOG_CATEGORY] -- eCatcher itself picks that
+    category unconditionally, without ever consulting this list either (see
+    DEFAULT_LOG_CATEGORY's own docstring), so a category list this project
+    could not confirm is not a reason to guess something else. When
+    `available` DOES name something, this prefers whichever of
+    USERLOG/OPERATORLOG/ADMINLOG the account actually lists, in that order --
+    still never refusing, just choosing the best-confirmed of the three
+    eCatcher itself would offer, in case some account genuinely does not
+    define USERLOG.
+
+    Returns a list, not a bare string, because that is the shape addLogLine's
+    categoryList parameter -- and this module's own log_categories_of() --
+    already use everywhere else.
+    """
+    if available:
+        for candidate in _HUMAN_LOG_CATEGORIES:
+            if candidate in available:
+                return [candidate]
+    return [DEFAULT_LOG_CATEGORY]
 
 
 def nothing_written():
@@ -399,17 +457,159 @@ def nothing_written():
     return {"written": False, "deviceId": None, "message": "", "categories": []}
 
 
+# -- decoding a base64-mangled log line back to what someone actually typed --
+#
+# Talk2M base64-encodes the message of a line written with no usable category
+# (observed on the account this task fixes: `catchfree disconnect --note
+# "Test"`, sent with an empty categoryList because of the bug log_categories_of()
+# now documents, came back as "GMT INFO: USR197443:DEV2453227:VGVzdA=="). That
+# write-side bug is fixed by default_log_category() above, but the lines it
+# already wrote are permanent -- addLogLine has no delete or edit (see this
+# module's own logbook note) -- so they read as base64 gibberish forever
+# unless something decodes them back on the way out. This is that something.
+#
+# The decode is deliberately conservative: it must be UNAMBIGUOUS, or the line
+# comes back exactly as it arrived. A plain-text note that happens to look
+# base64-alphabet-shaped ("ABCD1234") must never be silently rewritten into
+# something the person who typed it did not write.
+
+_BASE64_ALPHABET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+
+def _split_log_payload(line):
+    """A raw log line -> (prefix, payload), split on the LAST colon in it.
+
+    `payload` is None when the line has no colon at all -- nothing to decode.
+    Every line shape this project has seen carries its message as the final
+    colon-delimited field: eCatcher's own colon-delimited grammar
+    ("CATEGORY:DEV1:USR77:LOG>message", see log_block()'s own docstring) and
+    the one raw encoded line observed on a real account
+    ("...INFO: USR197443:DEV2453227:VGVzdA==", no LOG> marker, USR before
+    DEV -- see this task) both end with the message last. A base64 payload
+    itself never contains a colon (not in the alphabet), so splitting on the
+    last one in the line can never cut a real payload in half -- at worst, on
+    a line whose actual message also happens to end in something colon-shaped,
+    it hands _decode_log_payload() a payload that is not valid base64, and
+    that returns None right back.
+    """
+    index = line.rfind(":")
+    if index == -1:
+        return line, None
+    return line[:index + 1], line[index + 1:]
+
+
+def _looks_like_base64(text):
+    """Structural check only: right alphabet, right length, padding only at the end.
+
+    Not sufficient on its own -- see _decode_log_payload() for the round-trip
+    and sensible-text checks that actually decide whether to touch the line.
+    This exists to reject non-candidates cheaply (most log messages: instant,
+    on the alphabet check alone) before spending a decode attempt on them.
+    """
+    if not text or len(text) % 4 != 0:
+        return False
+    if any(ch not in _BASE64_ALPHABET for ch in text):
+        return False
+    stripped = text.rstrip("=")
+    if "=" in stripped or len(text) - len(stripped) > 2:
+        return False
+    return bool(stripped)
+
+
+def _is_sensible_text(text):
+    """Printable, human-plausible text -- not binary noise that merely happens
+    to be valid UTF-8.
+
+    Small binary payloads round-trip as valid UTF-8 by chance often enough
+    that "decodes as UTF-8" alone is not "was actually text" (see this
+    module's tests: base64 of six arbitrary control bytes decodes as valid
+    UTF-8 every time, and is not a note anyone wrote). The ordinary control
+    characters a person's own multi-line note might contain -- newline,
+    carriage return, tab -- are allowed; anything else non-printable is not.
+    """
+    if not text.strip():
+        return False
+    return all(ch in "\n\r\t" or ch.isprintable() for ch in text)
+
+
+def _decode_log_payload(payload):
+    """A candidate payload -> the decoded text, or None if it is not
+    unambiguously base64.
+
+    "Unambiguous" is all four of:
+
+    - structurally base64 (_looks_like_base64): right alphabet, right length,
+      valid padding;
+    - decodes cleanly (base64.b64decode(..., validate=True) raises nothing);
+    - RE-ENCODES to exactly the original payload -- rules out anything
+      validate=True tolerates without it actually being canonical base64;
+    - the decoded bytes are themselves sensible text (_is_sensible_text): valid
+      UTF-8, and printable.
+
+    Any one of these failing returns None, and the caller (decode_log_line)
+    leaves the line exactly as it came. This is intentionally stricter than
+    "does base64.b64decode accept it" -- that alone accepts plenty of ordinary
+    short words (see this module's tests) that are not base64 at all.
+    """
+    text = payload.strip()
+    if not _looks_like_base64(text):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if base64.b64encode(raw).decode("ascii") != text:
+        return None
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not _is_sensible_text(decoded):
+        return None
+    return decoded
+
+
+def decode_log_line(line):
+    """One raw device-log line from Talk2M -> the same line with its message
+    payload decoded, when that payload is unambiguously base64.
+
+    Splits on the last colon (_split_log_payload) and hands the tail to
+    _decode_log_payload(); when that comes back None -- not base64 at all, or
+    base64-shaped but not confirmed to actually BE base64 text -- the line is
+    returned completely unchanged, character for character. Never raises:
+    anything this cannot confidently decode is exactly as safe to leave alone
+    as a line this project already trusted to be plain text.
+    """
+    if not isinstance(line, str):
+        return line
+    prefix, payload = _split_log_payload(line)
+    if payload is None:
+        return line
+    decoded = _decode_log_payload(payload)
+    if decoded is None:
+        return line
+    return prefix + decoded
+
+
 def log_block(device_id, block):
     """A LogLinesBlock from Talk2M -> the shape every front end gets.
 
-    `lines` are raw strings, exactly as Talk2M sends them, deliberately not
-    parsed into fields here. eCatcher's own parser (src/ecatcher's
-    LogToEntries.convertLine) reads them as
+    `lines` are raw strings from Talk2M, with one adjustment: decode_log_line()
+    runs on each one, so a message Talk2M base64-encoded (see this module's own
+    note above _BASE64_ALPHABET) reads as what was actually typed rather than
+    as gibberish. Deliberately NOT otherwise parsed into fields here: eCatcher's
+    own parser (src/ecatcher's LogToEntries.convertLine) reads a line as
     "<ISO-8601 UTC timestamp> <CATEGORY>:<ENTITY>:...:<message>", where an
     entity is DEV<id>/USR<id>/ACC<id>/POO<id>/GRP<id> -- but that grammar has
     not been checked against a live account, and a parser built on an unverified
     format would silently mangle the one thing a person actually wants to read.
-    Raw text is honest; structure can come later, once the format is confirmed.
+    Raw text (once decoded) is honest; structure can come later, once the
+    format is confirmed.
+
+    `rawLines` carries the exact strings Talk2M sent, undecoded -- the original
+    is never discarded, only ever added to: a future bug in the decode heuristic
+    must not be a second way to lose what is actually in the account's log.
 
     `code` and `message` come straight through because eCatcher itself gates on
     them (it only trusts `lines` when code == 0), so a caller has to be able to
@@ -419,11 +619,13 @@ def log_block(device_id, block):
     """
     block = block if isinstance(block, dict) else {}
     lines = block.get("lines")
+    raw_lines = ([line for line in lines if isinstance(line, str)]
+                 if isinstance(lines, (list, tuple)) else [])
     code = block.get("code")
     return {
         "deviceId": device_id,
-        "lines": [line for line in lines if isinstance(line, str)]
-                 if isinstance(lines, (list, tuple)) else [],
+        "lines": [decode_log_line(line) for line in raw_lines],
+        "rawLines": raw_lines,
         "moreData": bool(block.get("moreData")),
         "startIndex": block.get("startIndex") or "",
         "endIndex": block.get("endIndex") or "",
@@ -802,6 +1004,20 @@ class DirectBackend(Backend):
         Deliberately has no retry and no fallback: a failure raises, once, and
         the caller reports it. Retrying a write to a log nothing can delete is
         how one note quietly becomes two.
+
+        `categories` wins outright when the caller named any -- see
+        log_categories_of(). When it did not, this defaults to
+        default_log_category(), confirmed (where a role permits reading it)
+        against this session's own log_categories() rather than guessed blind
+        -- and NEVER falls through to calling addLogLine with an empty
+        categoryList, which is the exact bug that got a real note
+        base64-encoded and filed as INFO on this account (see this task, and
+        decode_log_line() for the read-side half of the fix).
+
+        Fetching the default is deferred until after `resolved` below on
+        purpose: an unknown device must still reach zero Talk2M calls at all,
+        the same guarantee _device_id's own docstring makes, and asking for
+        this session's categories first would spend one just to then refuse.
         """
         self._require_session()
         text = log_message(message)
@@ -809,8 +1025,10 @@ class DirectBackend(Backend):
             # Refused before anything else happens -- no device lookup, no
             # token read, and above all no call.
             return nothing_written()
-        chosen = log_categories_of(categories)
         resolved = self._device_id(device_id)
+        chosen = log_categories_of(categories)
+        if not chosen:
+            chosen = default_log_category(self._ensure_log_categories())
         self._api._call(self._api.api("Device").addLogLine,
                         self._api.token, resolved, chosen, text)
         return {"written": True, "deviceId": resolved,
@@ -976,15 +1194,17 @@ FAKE_DEVICES = [
 # (LogEntry.isALogbookEntry). The categories are the ones eCatcher itself uses:
 # USERLOG/OPERATORLOG/ADMINLOG for messages people leave, USER_EWON_CONNECTION
 # and EWONSTATUS for the traffic Talk2M writes on its own
-# (model/LogAccountCategoryEnum.java). None of this has been checked against a
-# live account -- see log_block()'s docstring on why the lines stay raw --  so
-# the point of these is to be shaped like the real thing, not to be it.
+# (model/LogAccountCategoryEnum.java). Most of this has NOT been checked
+# against a live account -- see log_block()'s docstring on why the lines stay
+# raw -- so the point of these is to be shaped like the real thing, not to be
+# it. LINE-3's last line is the one exception: see its own comment below.
 #
 # MACHINE-042 carries the variety: three categories, an entry long enough to
 # force any renderer to wrap or ellipsise (eCatcher's own logbook line truncates
 # at 100 characters), and a multi-line one. PUMP-7 has a short history, LINE-3
-# only machine-generated traffic, and OVEN-12/DRYER-2 nothing at all -- a device
-# whose log is simply empty is the common case and needs rendering too.
+# machine-generated traffic plus the one real line this project has, and
+# OVEN-12/DRYER-2 nothing at all -- a device whose log is simply empty is the
+# common case and needs rendering too.
 FAKE_DEVICE_LOG = {
     1: [
         "2026-08-19T07:41:02 EWONSTATUS:DEV1:eWON Status ONLINE",
@@ -1006,6 +1226,21 @@ FAKE_DEVICE_LOG = {
     3: [
         "2026-09-01T05:30:00 EWONSTATUS:DEV3:eWON Status ONLINE",
         "2026-09-01T05:30:41 USER_EWON_CONNECTION:DEV3:USR77:User [bob] disconnected from eWON",
+        # The one line in this whole fixture that is not invented -- the real
+        # shape Talk2M answered with for a note this project itself wrote
+        # before this task's fix (see default_log_category() and
+        # decode_log_line()): `catchfree disconnect --note "Test"` reached
+        # addLogLine with an EMPTY categoryList (the bug), and the account's
+        # log grew this line back. It differs from every other line here in
+        # four ways: no "LOG>" marker, USR before DEV (elsewhere in this
+        # fixture, following eCatcher's own parser, it is DEV first), "INFO: "
+        # with a space after the colon where every other category here has
+        # none, and a literal trailing "GMT" on the timestamp. Only the tail
+        # from "GMT" onward was actually captured -- what precedes it was NOT
+        # observed, so "2026-09-05T14:22:01" is a guess in the same ISO shape
+        # as the rest of this fixture, not a confirmed one. VGVzdA== is "Test"
+        # in base64 -- see decode_log_line(), which this line exists to exercise.
+        "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:VGVzdA==",
     ],
 }
 
@@ -1179,20 +1414,25 @@ class FakeBackend(Backend):
                                         "code": 0, "message": ""})
 
     def add_device_log(self, device_id, message, categories=()):
+        # Mirrors DirectBackend.add_device_log: an explicit category wins
+        # outright, and an unnamed one defaults through default_log_category()
+        # rather than ever reaching a write with an empty categoryList -- see
+        # that function's docstring and this module's logbook note for why.
         self._require_login()
         text = log_message(message)
         if not text:
             return nothing_written()
-        chosen = log_categories_of(categories)
         device = self._find_device(device_id)
+        chosen = log_categories_of(categories)
+        if not chosen:
+            chosen = default_log_category(_FAKE_LOG_CATEGORIES)
         # Rendered into the same grammar as the canned lines, so a front end
         # built against fake mode sees the round trip in the form it will
         # actually get back from Talk2M -- a written note is just another line.
         stamp = datetime.datetime.fromtimestamp(
             self._clock(), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         self._device_log.setdefault(device["id"], []).append(
-            "%s %s:DEV%d:USR77:LOG>%s"
-            % (stamp, chosen[0] if chosen else "USERLOG", device["id"], text))
+            "%s %s:DEV%d:USR77:LOG>%s" % (stamp, chosen[0], device["id"], text))
         return {"written": True, "deviceId": device["id"],
                 "message": text, "categories": chosen}
 

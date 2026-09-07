@@ -564,6 +564,30 @@ class DeviceLogOverTheSocketTests(ServiceBackendTestCase):
         self.assertEqual(len(self.backend.fleet()), 5)
         self.backend.disconnect()
 
+    def test_no_category_still_defaults_to_userlog_across_the_socket(self):
+        # The default lives in backend.default_log_category(), which runs
+        # inside the daemon's own FakeBackend -- this confirms the choice it
+        # makes survives the round trip back out, not just that the daemon
+        # made one.
+        result = self.backend.add_device_log(1, "no category named")
+        self.assertEqual(result["categories"], ["USERLOG"])
+
+    def test_the_base64_line_decodes_and_the_raw_form_survives_the_socket(self):
+        # LINE-3 carries the one fixture line that actually came off a real
+        # account (see backend.py's FAKE_DEVICE_LOG comment). This is the
+        # read-side fix -- decode_log_line(), run inside the daemon -- crossing
+        # the same JSON-over-a-socket boundary every other value here does.
+        direct = FakeBackend()
+        direct.login("Acme", "bob", "hunter2")
+        block = self.backend.device_log("LINE-3")
+        self.assertEqual(block, direct.device_log("LINE-3"))
+        self.assertIn(
+            "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:Test",
+            block["lines"])
+        self.assertIn(
+            "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:VGVzdA==",
+            block["rawLines"])
+
 
 if __name__ == "__main__":
     unittest.main()

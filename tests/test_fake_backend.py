@@ -351,7 +351,7 @@ class FakeDeviceLogTests(unittest.TestCase):
     def test_the_block_has_the_same_keys_as_the_real_one(self):
         self.assertEqual(sorted(self.backend.device_log(1)),
                          ["code", "deviceId", "endIndex", "lines", "message",
-                          "moreData", "startIndex"])
+                          "moreData", "rawLines", "startIndex"])
 
     def test_the_entries_carry_more_than_one_category(self):
         # The lines follow the grammar eCatcher's own parser reads (see
@@ -379,6 +379,21 @@ class FakeDeviceLogTests(unittest.TestCase):
         with self.assertRaises(Talk2MError):
             self.backend.device_log("NO-SUCH-SITE")
 
+    def test_the_one_real_observed_line_decodes_and_keeps_its_raw_form(self):
+        # LINE-3 carries the one fixture line that came off a real account
+        # (see backend.py's FAKE_DEVICE_LOG comment): a base64-encoded message
+        # Talk2M produced for a category-less write, in the shape actually
+        # observed -- no LOG> marker, USR before DEV. This exercises
+        # log_block()'s decode through the full FakeBackend path, not just the
+        # pure function.
+        block = self.backend.device_log("LINE-3")
+        self.assertIn(
+            "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:Test",
+            block["lines"])
+        self.assertIn(
+            "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:VGVzdA==",
+            block["rawLines"])
+
     def test_a_written_note_shows_up_on_the_next_read(self):
         self.backend.add_device_log(1, "replaced the PLC battery", categories=["USERLOG"])
         lines = self.backend.device_log(1)["lines"]
@@ -400,7 +415,13 @@ class FakeDeviceLogTests(unittest.TestCase):
     def test_the_write_result_matches_the_real_backend_shape(self):
         result = self.backend.add_device_log("PUMP-7", " note ")
         self.assertEqual(result, {"written": True, "deviceId": 2,
-                                  "message": "note", "categories": []})
+                                  "message": "note", "categories": ["USERLOG"]})
+
+    def test_no_category_defaults_to_userlog_and_shows_up_in_the_line(self):
+        self.backend.add_device_log(1, "one note")
+        written = [line for line in self.backend.device_log(1)["lines"]
+                   if "one note" in line]
+        self.assertTrue(written[0].split(" ", 1)[1].startswith("USERLOG:"))
 
     def test_writing_needs_a_session_too(self):
         with self.assertRaises(Talk2MError):

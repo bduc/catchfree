@@ -94,6 +94,17 @@ def build_parser():
     device_log.add_argument("--categories", action="store_true",
                             help="list the log categories this account defines, "
                                  "instead of a device's log")
+    device_log.add_argument("--note", metavar="TEXT",
+                            help="write this line to the device's Talk2M log, instead "
+                                 "of reading it. Without it, this command only reads. "
+                                 "The standalone way to leave a note -- `disconnect "
+                                 "--note` is the only other one, and that one requires "
+                                 "a tunnel to tear down first. The line is permanent "
+                                 "and visible to everyone on the account.")
+    device_log.add_argument("--category", action="append", metavar="NAME",
+                            help="log category for --note; repeatable. Defaults to "
+                                 "USERLOG when omitted. `catchfree log --categories` "
+                                 "lists what this account defines.")
     device_log.set_defaults(func=cmd_device_log)
     sub.add_parser("logout", help="end the Talk2M session (the service keeps running)") \
         .set_defaults(func=cmd_logout)
@@ -686,13 +697,27 @@ def _note_not_saved(note, why, was_connected):
 
 
 def cmd_device_log(backend, args):
-    """`catchfree log <device>` -- Talk2M's own record for one site.
+    """`catchfree log <device>` -- Talk2M's own record for one site, read by
+    default, written to with `--note`.
 
     Not `logs`: this is the account's permanent, server-side logbook, the same
     one eCatcher shows and writes to, not this client's connect-event stream.
-    Lines go to stdout so the command can be piped and grepped; everything else
-    (an empty log, a truncated one, a non-zero block code) goes to stderr for
-    the same reason.
+    Lines go to stdout so the read can be piped and grepped; everything else
+    (an empty log, a truncated one, a non-zero block code, a written note)
+    goes to stderr for the same reason.
+
+    `--note` is the standalone way to leave a note: until this task, the only
+    write catchfree could make was `disconnect --note`, which means dropping a
+    tunnel just to leave one, and made a write expensive to even test by hand.
+    Every guard `disconnect --note` has applies here unchanged and for the
+    same reasons (see backend.log_message / add_device_log): no text, no call;
+    whitespace-only text is the same as no text; never retried; the message is
+    exactly what was typed, never synthesised. The one difference from
+    `disconnect --note`'s own _write_disconnect_note is that nothing has
+    already succeeded by the time this runs -- there is no teardown to protect
+    the report of -- so a failed write here is simply a failed command: the
+    Talk2MError propagates to main()'s handler and this exits non-zero, same
+    as a failed read just below would.
     """
     if getattr(args, "categories", False):
         for category in backend.log_categories():
@@ -702,6 +727,20 @@ def cmd_device_log(backend, args):
         # Raised rather than printed, so this exits non-zero like any other
         # refusal -- `catchfree log` with no argument did not show a log.
         raise Talk2MError("log needs a device name or id (or --categories)")
+    note = log_message(getattr(args, "note", None))
+    if note:
+        categories = getattr(args, "category", None) or []
+        result = backend.add_device_log(args.device, note, categories=categories)
+        if result.get("written"):
+            print("noted on %s" % args.device, file=sys.stderr)
+        else:
+            # log_message() above already refused blank/whitespace-only text
+            # before add_device_log was ever called, so `written: False` here
+            # would mean a backend declined a non-blank note on its own -- not
+            # something either backend does today, but reported rather than
+            # assumed impossible.
+            print("warning: the note could not be saved", file=sys.stderr)
+        return
     block = backend.device_log(args.device, limit=args.limit)
     # Newest first. Talk2M returns a block oldest-first, which is the right
     # order for reading a story and the wrong one for a terminal: the last

@@ -1840,3 +1840,77 @@ class DisconnectNoteTests(unittest.TestCase):
                                  "--password", "p", "disconnect", "--note", "a note"])
         self.assertEqual(code, 0, err.getvalue())
         self.assertIn("could not be saved", err.getvalue())
+
+
+class DeviceLogNoteTests(unittest.TestCase):
+    """`catchfree log <device> --note` -- the standalone way to leave a note,
+    without opening or dropping a tunnel first (see cmd_device_log).
+    """
+
+    def _run(self, backend, argv):
+        out, err = io.StringIO(), io.StringIO()
+        args = cli.build_parser().parse_args(["log"] + argv)
+        with redirect_stdout(out), redirect_stderr(err):
+            cli.cmd_device_log(backend, args)
+        return out.getvalue(), err.getvalue()
+
+    def test_the_flags_parse(self):
+        args = cli.build_parser().parse_args(
+            ["log", "MACHINE-042", "--note", "replaced the PLC battery",
+             "--category", "USERLOG", "--category", "ADMINLOG"])
+        self.assertEqual(args.note, "replaced the PLC battery")
+        self.assertEqual(args.category, ["USERLOG", "ADMINLOG"])
+
+    def test_a_note_is_written_exactly_once_without_touching_the_tunnel(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        out, err = self._run(backend, ["MACHINE-042", "--note", "replaced the PLC battery"])
+        self.assertEqual(backend.writes, [("MACHINE-042", "replaced the PLC battery", [])])
+        self.assertIn("noted on MACHINE-042", err)
+        # This is the write path, not the read path: it must not also dump
+        # the device's log to stdout.
+        self.assertEqual(out, "")
+
+    def test_no_category_is_passed_through_as_empty_the_backend_decides_the_default(self):
+        # cli.py never invents USERLOG itself -- see backend.default_log_category,
+        # which only runs once this reaches a real backend.
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        self._run(backend, ["MACHINE-042", "--note", "note"])
+        self.assertEqual(backend.writes[0][2], [])
+
+    def test_categories_are_forwarded(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        self._run(backend, ["MACHINE-042", "--note", "note", "--category", "ADMINLOG"])
+        self.assertEqual(backend.writes[0][2], ["ADMINLOG"])
+
+    def test_a_whitespace_only_note_writes_nothing_and_reads_instead(self):
+        # log_message() already refuses this before add_device_log is even
+        # reached -- the same guard `disconnect --note` relies on -- and the
+        # command falls through to its normal read behaviour, same as no
+        # --note at all.
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        out, _err = self._run(backend, ["MACHINE-042", "--note", "   \n "])
+        self.assertEqual(backend.writes, [])
+        self.assertTrue(out, "an all-whitespace --note should have fallen through to a read")
+
+    def test_a_failed_write_exits_non_zero_instead_of_being_swallowed(self):
+        # Unlike disconnect --note, nothing has already succeeded here -- there
+        # is no teardown outcome to protect the report of -- so this is not
+        # caught: it propagates like any other failed command.
+        backend = NoteRecordingBackend(fail=True)
+        backend.login("test-account", "test-user", "test-password")
+        args = cli.build_parser().parse_args(["log", "MACHINE-042", "--note", "note"])
+        with self.assertRaises(Talk2MError):
+            cli.cmd_device_log(backend, args)
+        self.assertEqual(len(backend.writes), 1, "a failed write must not retry")
+
+    def test_a_note_needs_a_device(self):
+        backend = NoteRecordingBackend()
+        backend.login("test-account", "test-user", "test-password")
+        args = cli.build_parser().parse_args(["log", "--note", "note"])
+        with self.assertRaises(Talk2MError):
+            cli.cmd_device_log(backend, args)
+        self.assertEqual(backend.writes, [])

@@ -4,7 +4,9 @@ import unittest
 from unittest import mock
 
 from catchfree import stats
-from catchfree.backend import CONNECTION_INFO_TTL, DirectBackend, LoginResult, fleet_rows
+from catchfree.backend import (CONNECTION_INFO_TTL, DirectBackend, LoginResult,
+                              decode_log_line, default_log_category, fleet_rows,
+                              log_block)
 from catchfree.errors import Fault, Talk2MError
 
 STARTUP = {
@@ -1168,10 +1170,11 @@ class DeviceLogReadTests(unittest.TestCase):
         backend, _api = make_log_backend()
         got = backend.device_log(1)
         self.assertEqual(sorted(got), ["code", "deviceId", "endIndex", "lines",
-                                       "message", "moreData", "startIndex"])
+                                       "message", "moreData", "rawLines", "startIndex"])
         self.assertEqual(got["deviceId"], 1)
         self.assertEqual(got["lines"], [
             "2026-09-05T09:12:44 USERLOG:DEV1:USR77:LOG>swapped the PLC battery"])
+        self.assertEqual(got["rawLines"], got["lines"])
         self.assertIs(got["moreData"], False)
 
     def test_a_block_talk2m_has_never_been_observed_to_send_still_has_the_shape(self):
@@ -1214,12 +1217,50 @@ class DeviceLogWriteTests(unittest.TestCase):
         backend.add_device_log(1, "one note")
         self.assertEqual(len(api.named("addLogLine")), 1)
 
-    def test_no_categories_is_an_empty_list_not_an_invented_one(self):
-        # CLAUDE.md: the account's categories come from getLogCategoryList, they
-        # are never guessed here.
+    def test_no_category_defaults_to_userlog(self):
+        # This used to be "no categories reaches addLogLine as []" -- that WAS
+        # the bug this task fixes: Talk2M answers a category-less write by
+        # filing it as INFO and base64-encoding the message (observed on the
+        # account; see decode_log_line()'s own note). eCatcher itself never
+        # sends an empty categoryList either -- LeaveAMessagePanel.menuElements
+        # always offers "to users" (USERLOG) first -- so this project now
+        # matches that rather than sending nothing.
         backend, api = make_log_backend()
         backend.add_device_log(1, "one note")
-        self.assertEqual(api.named("addLogLine")[0][3], [])
+        self.assertEqual(api.named("addLogLine")[0][3], ["USERLOG"])
+
+    def test_an_explicit_category_always_overrides_the_default(self):
+        backend, api = make_log_backend()
+        backend.add_device_log(1, "one note", categories=["ADMINLOG"])
+        self.assertEqual(api.named("addLogLine")[0][3], ["ADMINLOG"])
+
+    def test_the_default_is_confirmed_against_the_account_s_own_categories(self):
+        # "Verify... where you reasonably can": when this session already knows
+        # (or can cheaply learn) the account's own category list and USERLOG is
+        # not on it, prefer whichever of USERLOG/OPERATORLOG/ADMINLOG the
+        # account actually names, in that order -- still never refusing.
+        backend, api = make_log_backend(categories=["OPERATORLOG", "ADMINLOG"])
+        backend.add_device_log(1, "one note")
+        self.assertEqual(api.named("addLogLine")[0][3], ["OPERATORLOG"])
+        self.assertEqual(api.named("getLogCategoryList"), [("getLogCategoryList",)])
+
+    def test_a_default_is_never_refused_for_not_being_on_the_account_s_list(self):
+        # Talk2M's own category list is role-gated (see _fetch_log_categories)
+        # and degrades to [] on any failure -- indistinguishable here from an
+        # account that genuinely defines nothing. Either way, the write must
+        # still happen: a refusal that loses someone's typed note is worse
+        # than an unexpected category string.
+        backend, api = make_log_backend(fail_categories=True)
+        result = backend.add_device_log(1, "one note")
+        self.assertTrue(result["written"])
+        self.assertEqual(api.named("addLogLine")[0][3], ["USERLOG"])
+
+    def test_the_default_is_not_fetched_when_a_category_was_named(self):
+        # No point spending a getLogCategoryList round trip confirming a
+        # default this call is never going to use.
+        backend, api = make_log_backend()
+        backend.add_device_log(1, "one note", categories=["ADMINLOG"])
+        self.assertEqual(api.named("getLogCategoryList"), [])
 
     def test_an_empty_message_writes_nothing_at_all(self):
         backend, api = make_log_backend()
@@ -1348,6 +1389,92 @@ class LogCategoryTests(unittest.TestCase):
         with self.assertRaises(Talk2MError):
             backend.log_categories()
         self.assertEqual(api.calls, [])
+
+
+class DefaultLogCategoryTests(unittest.TestCase):
+    """default_log_category() in isolation -- the pure function DirectBackend
+    and FakeBackend both defer to when a write names no category of its own.
+    """
+
+    def test_with_nothing_known_it_is_userlog(self):
+        # eCatcher's own compose dialog offers this one unconditionally, never
+        # consulting the account's category list either -- see
+        # DEFAULT_LOG_CATEGORY's docstring.
+        self.assertEqual(default_log_category(), ["USERLOG"])
+        self.assertEqual(default_log_category(None), ["USERLOG"])
+        self.assertEqual(default_log_category([]), ["USERLOG"])
+
+    def test_userlog_is_preferred_when_the_account_confirms_it(self):
+        self.assertEqual(default_log_category(["USERLOG", "OPERATORLOG"]), ["USERLOG"])
+
+    def test_the_next_preference_is_used_when_userlog_is_not_listed(self):
+        self.assertEqual(default_log_category(["OPERATORLOG", "ADMINLOG"]), ["OPERATORLOG"])
+        self.assertEqual(default_log_category(["ADMINLOG"]), ["ADMINLOG"])
+
+    def test_none_of_the_human_categories_listed_still_falls_back_to_userlog(self):
+        # Never refuses, and never invents something not even in the
+        # USERLOG/OPERATORLOG/ADMINLOG set eCatcher itself offers.
+        self.assertEqual(default_log_category(["EWONSTATUS", "USER_EWON_CONNECTION"]),
+                         ["USERLOG"])
+
+
+class LogLineDecodeTests(unittest.TestCase):
+    """decode_log_line() / log_block(): reading back what Talk2M base64-mangled.
+
+    "VGVzdA==" is the exact payload observed on the account this task fixes
+    (see FAKE_DEVICE_LOG's own comment in backend.py); the others here are
+    deliberately constructed to walk each gate _decode_log_payload applies,
+    one at a time, rather than trusting the first example that happens to work.
+    """
+
+    def test_a_base64_payload_decodes(self):
+        line = "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:VGVzdA=="
+        self.assertEqual(decode_log_line(line),
+                         "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:Test")
+
+    def test_a_normal_log_line_is_left_alone(self):
+        line = "2026-08-19T09:12:44 USERLOG:DEV1:USR77:LOG>swapped the PLC battery"
+        self.assertEqual(decode_log_line(line), line)
+
+    def test_a_plain_line_that_looks_base64_shaped_is_left_alone(self):
+        # "ABCD1234" is valid base64 alphabet, valid length/padding, and
+        # round-trips through decode/re-encode -- structurally indistinguishable
+        # from real base64 -- but decodes to bytes that are not valid UTF-8, so
+        # it must never be rewritten. A serial number or a device id landing as
+        # the last field of a line is exactly this shape.
+        line = "2026-01-01T00:00:00 CATEGORY:DEV1:ABCD1234"
+        self.assertEqual(decode_log_line(line), line)
+
+    def test_a_payload_that_decodes_to_non_sensible_bytes_is_left_alone(self):
+        # "AQIDBAUG" decodes cleanly AND is valid UTF-8 (six C0 control
+        # points), which the utf-8-validity check alone would accept -- this
+        # is what the separate "sensible text" (printability) gate exists to
+        # catch: a message nobody could have typed.
+        line = "2026-01-01T00:00:00 CATEGORY:DEV1:AQIDBAUG"
+        self.assertEqual(decode_log_line(line), line)
+
+    def test_a_line_with_no_colon_at_all_is_left_alone(self):
+        self.assertEqual(decode_log_line("just some text"), "just some text")
+
+    def test_a_non_string_line_is_returned_as_is(self):
+        # Defensive only -- getLogLines already filters to strings (see
+        # log_block) -- but decode_log_line must not be the thing that raises
+        # if that ever stops being true.
+        self.assertEqual(decode_log_line(None), None)
+        self.assertEqual(decode_log_line(42), 42)
+
+    def test_log_block_decodes_lines_but_keeps_the_raw_ones_too(self):
+        raw = "2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:VGVzdA=="
+        block = log_block(5, {"lines": [raw], "code": 0, "moreData": False,
+                              "startIndex": "0", "endIndex": "1", "message": ""})
+        self.assertEqual(block["rawLines"], [raw])
+        self.assertEqual(block["lines"],
+                         ["2026-09-05T14:22:01 GMT INFO: USR197443:DEV2453227:Test"])
+
+    def test_log_block_leaves_ordinary_lines_identical_in_both(self):
+        line = "2026-08-19T09:12:44 USERLOG:DEV1:USR77:LOG>swapped the PLC battery"
+        block = log_block(1, {"lines": [line], "code": 0})
+        self.assertEqual(block["lines"], block["rawLines"])
 
 
 if __name__ == "__main__":
