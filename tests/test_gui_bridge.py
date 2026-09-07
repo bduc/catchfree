@@ -105,6 +105,20 @@ class LeakyBackend(FakeBackend):
                           % (password, sms_code, user))
 
 
+class ExplodingLoginBackend(FakeBackend):
+    """login() always refuses with a curated InvalidCredentials fault --
+    what a wrong password looks like for real (errors.FAULTS' own entry),
+    without touching Talk2M.
+    """
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        raise Talk2MError(
+            "Incorrect account, user or password.",
+            fault=Fault(1001, "InvalidCredentials",
+                       "Incorrect account, user or password.",
+                       "All three have to match.", ""))
+
+
 class BuggyLoginBackend(FakeBackend):
     """Raises a bare Exception (a bug, not an expected refusal) that happens
     to echo the password -- the diagnostic path must redact it exactly like
@@ -735,6 +749,105 @@ class BridgeTest(unittest.TestCase):
         backend.logout = lambda: calls.append("logout")
         Bridge(backend).close()
         self.assertEqual(calls, ["release"])
+
+
+class StartupLoginTests(unittest.TestCase):
+    """default_account/default_user and startup_login(): the auto-login this
+    task adds, so a GUI backed by ~/.catchfree.json (or CATCHFREE_ACCOUNT/
+    _USER/_PASSWORD) opens straight onto the fleet instead of an interactive
+    login screen -- see cli.py's cmd_gui and gui/server.py's run(), which is
+    the only real caller of startup_login(). The end-to-end version of this
+    -- a real server, a real HTTP sweep, grepping every response for a
+    planted password -- lives in tests/test_gui_server.py's AutoLoginTests;
+    this file is the Bridge's own contract in isolation.
+    """
+
+    def test_default_account_and_user_are_exposed_before_any_login(self):
+        bridge = Bridge(FakeBackend(), default_account="Acme", default_user="bob")
+        snap = bridge.snapshot()
+        json.dumps(snap)
+        self.assertEqual(snap["defaultAccount"], "Acme")
+        self.assertEqual(snap["defaultUser"], "bob")
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["loginError"])
+        self.assertIsNone(snap["twoStep"])
+
+    def test_there_is_no_default_password_constructor_argument(self):
+        # The hard constraint, checked at runtime rather than only at the
+        # wire: __init__ must not even accept a password default to hold
+        # onto, so a future edit cannot wire one up to snapshot() by
+        # accident. TypeError, not a silent ignore -- Bridge.__init__ takes
+        # no **kwargs, so an unknown keyword is already a hard failure.
+        with self.assertRaises(TypeError):
+            Bridge(FakeBackend(), default_password="hunter2")
+        bridge = Bridge(FakeBackend(), default_account="Acme", default_user="bob")
+        self.assertFalse(hasattr(bridge, "_default_password"))
+        self.assertFalse(hasattr(bridge, "default_password"))
+        self.assertNotIn("defaultPassword", bridge.snapshot())
+
+    def test_a_missing_default_account_or_user_reports_none_not_empty_string(self):
+        snap = Bridge(FakeBackend()).snapshot()
+        self.assertIsNone(snap["defaultAccount"])
+        self.assertIsNone(snap["defaultUser"])
+
+    def test_startup_login_success_behaves_exactly_like_login(self):
+        bridge = Bridge(FakeBackend(), default_account="Acme", default_user="bob")
+        result = bridge.startup_login("Acme", "bob", "hunter2")
+        self.assertTrue(result["ok"])
+        snap = bridge.snapshot()
+        json.dumps(snap)
+        self.assertTrue(snap["loggedIn"])
+        self.assertEqual(snap["account"], "Acme")
+        self.assertEqual(snap["user"], "bob")
+        self.assertIsNone(snap["loginError"])
+        self.assertIsNone(snap["twoStep"])
+        # The defaults survive a successful login too -- harmless, since the
+        # login screen they would pre-fill is never shown again once
+        # loggedIn is true, but they must not be cleared as a side effect.
+        self.assertEqual(snap["defaultAccount"], "Acme")
+        self.assertEqual(snap["defaultUser"], "bob")
+
+    def test_startup_login_failure_is_recorded_for_snapshot_and_never_raises(self):
+        bridge = Bridge(ExplodingLoginBackend(), default_account="Acme", default_user="bob")
+        result = bridge.startup_login("Acme", "bob", "wrong-password")
+        self.assertFalse(result["ok"])
+        snap = bridge.snapshot()
+        json.dumps(snap)
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["account"])
+        self.assertIsNone(snap["user"])
+        self.assertIsNotNone(snap["loginError"])
+        self.assertEqual(snap["loginError"]["code"], "InvalidCredentials")
+        self.assertIsNone(snap["twoStep"])
+        self.assertEqual(snap["defaultAccount"], "Acme")
+        self.assertEqual(snap["defaultUser"], "bob")
+
+    def test_startup_login_two_step_required_is_recorded_as_twoStep_not_loginError(self):
+        backend = FakeBackend(fail_at="login")
+        bridge = Bridge(backend, default_account="Acme", default_user="bob")
+        result = bridge.startup_login("Acme", "bob", "hunter2")
+        self.assertFalse(result["ok"])
+        self.assertIsNotNone(result["twoStep"])
+        snap = bridge.snapshot()
+        json.dumps(snap)
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["loginError"])
+        self.assertEqual(snap["twoStep"]["primaryPhoneNumberTail"], "42")
+
+    def test_startup_login_never_leaves_the_password_anywhere_in_the_snapshot(self):
+        password = "distinctive-startup-password-7c3a"
+        for backend in (FakeBackend(), ExplodingLoginBackend(), FakeBackend(fail_at="login")):
+            bridge = Bridge(backend, default_account="Acme", default_user="bob")
+            bridge.startup_login("Acme", "bob", password)
+            blob = json.dumps(bridge.snapshot())
+            self.assertNotIn(password, blob, type(backend).__name__)
+
+    def test_startup_login_diagnostic_redacts_the_password_like_login_does(self):
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            bridge = Bridge(BuggyLoginBackend())
+            bridge.startup_login("test-account", "test-user", "hunter2")
+        self.assertNotIn("hunter2", captured.getvalue())
 
 
 DEFAULT_SETTINGS = {

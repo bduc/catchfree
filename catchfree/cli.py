@@ -94,9 +94,13 @@ def build_parser():
                      help="print the URL and wait, instead of opening a browser "
                           "(for a headless box, or an SSH-forwarded port)")
     # No func=cmd_gui here, unlike every subparser above: gui is handled by its
-    # own branch at the top of main(), before the credential loading and
-    # auto-login every other subcommand goes through (see cmd_gui's
-    # docstring), so nothing ever calls `args.func(backend, args)` for it.
+    # own branch at the top of main(), before main()'s own shared credential
+    # loading and auto-login (see main()'s early `if args.cmd == "gui"`), so
+    # nothing ever calls `args.func(backend, args)` for it. cmd_gui() still
+    # resolves credentials and attempts a login -- see its own docstring --
+    # just through its own path rather than main()'s, because it needs a
+    # different backend (never DirectBackend) and a different response to a
+    # refusal (a login screen, not a parser.error()).
     return parser
 
 
@@ -290,16 +294,25 @@ def cmd_connect(backend, args):
 
 
 def cmd_gui(args):
-    """Handle `catchfree gui`, standalone -- no credentials, no pre-login.
+    """Handle `catchfree gui`, standalone -- its own credential resolution, its
+    own backend, its own login (attempted once, before the page opens).
 
     Shaped differently from every other cmd_* here on purpose: those all take
     `(backend, args)` and run after main() has already resolved credentials
     and logged in, because that is what a one-shot CLI command needs. The GUI
-    needs the opposite -- it shows its own login screen, interactively, once
-    the page is open (see docs/superpowers/specs's GUI design) -- so
-    main() special-cases `args.cmd == "gui"` before any of that, and this
-    function does not receive a backend at all; it builds its own, or
-    refuses to.
+    used to need the opposite -- an interactive login screen, always shown,
+    once the page opened -- so main() special-cases `args.cmd == "gui"`
+    before any of that, and this function does not receive a backend at all;
+    it builds its own, or refuses to. What changed (see docs/superpowers/
+    specs/2026-09-07-gui-over-loopback-http.md's "Credentials at startup",
+    and the 2026-09-04 design it was always supposed to satisfy) is that a
+    box already set up for the CLI -- ~/.catchfree.json, or CATCHFREE_ACCOUNT/
+    _USER/_PASSWORD -- must not need a second, interactive setup for the GUI:
+    credentials are resolved here exactly like every other subcommand
+    resolves them, and handed to gui_server.run() to attempt a login with
+    before the browser ever sees a login screen. Missing or refused
+    credentials still land on that screen -- see gui_server.run()'s and
+    Bridge.startup_login()'s own docstrings for how it explains itself.
 
     That backend is never DirectBackend. The GUI must not run as root
     (CLAUDE.md; the GUI design doc) -- it now serves HTTP on a loopback
@@ -317,13 +330,29 @@ def cmd_gui(args):
     """
     from .gui import server as gui_server
 
+    # Exactly what main() does for every other subcommand below (same
+    # function, same file-permission warning) -- gui gets no special
+    # treatment here, only a different place to call it from.
+    stored = load_credentials(args.credentials)
+    account, user, password = resolve_credentials(args, stored)
+
     if args.backend == "fake":
-        # Logged in before the page opens. FakeBackend accepts any
-        # credentials at all, so its login screen asks a question with no
-        # right answer and no purpose -- there is no account behind it. This
-        # mode exists to demo and review the app, so it should open into
-        # the app. The topbar's "fake data" marker is what keeps that honest;
-        # it is driven by the backend kind, not by how the session started.
+        # Logged in before the page opens, with FakeBackend's own canned
+        # identity -- so a bare `catchfree gui --backend fake` still opens
+        # straight into the demo fleet on a box with no credentials file at
+        # all, exactly as before this task. FakeBackend accepts any
+        # credentials at all and never calls Talk2M, so if a full
+        # account/user/password DID resolve below (a developer demoing this
+        # mode on a box that also has a real ~/.catchfree.json), letting
+        # gui_server.run() attempt its usual auto-login with them is
+        # harmless -- it only relabels the same canned fleet with a real
+        # account/user instead of "demo-account"/"demo-user" -- and it is
+        # what lets this exact code path (credentials file in, auto-login
+        # attempted, snapshot exposes account/user and never password) be
+        # exercised end to end without a daemon, root, or a network call.
+        # The topbar's "fake data" marker is what keeps the data itself
+        # honest either way; it is driven by the backend kind, never by
+        # whose name is on the session.
         backend = FakeBackend()
         backend.login("demo-account", "demo-user", "demo")
     elif args.backend == "direct":
@@ -346,7 +375,9 @@ def cmd_gui(args):
         backend = ServiceBackend(args.socket)
 
     try:
-        return gui_server.run(backend, open_browser=not args.no_browser)
+        return gui_server.run(backend, open_browser=not args.no_browser,
+                              account=account, user=user, password=password,
+                              sms_code=args.sms_code, send_sms=args.send_sms)
     finally:
         # A clean shutdown already released this backend, inside run()
         # itself: GuiServer.close() -> Bridge.close() -> backend.release()

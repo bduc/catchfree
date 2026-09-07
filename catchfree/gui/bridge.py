@@ -335,7 +335,8 @@ class Bridge(object):
 
     ERROR_ENVELOPE = ERROR_ENVELOPE
 
-    def __init__(self, backend, on_event=None, settings_path=None):
+    def __init__(self, backend, on_event=None, settings_path=None,
+                 default_account=None, default_user=None):
         self._backend = backend
         # The class name, not a friendlier label invented here: this is a
         # debugging aid, folded into snapshot() and read by the log pane's
@@ -347,6 +348,25 @@ class Bridge(object):
         self._on_event = on_event
         self._account = None
         self._user = None
+        # What ~/.catchfree.json or CATCHFREE_ACCOUNT/CATCHFREE_USER resolved
+        # to, if anything -- set once at construction, from the same
+        # cli.load_credentials()/resolve_credentials() every other subcommand
+        # already uses (see gui/server.py's run()). Never the password: these
+        # two exist for exactly one purpose, pre-filling the login form's
+        # account/user fields so a refused auto-login only leaves the
+        # password to correct (see snapshot()'s own "defaultAccount"/
+        # "defaultUser" and CLAUDE.md's rule that a credential never reaches
+        # the browser -- there is no default_password parameter here, on
+        # purpose, and there must never be one).
+        self._default_account = default_account
+        self._default_user = default_user
+        # The outcome of startup_login(), for a login screen that has not
+        # been shown yet to explain itself with -- see snapshot()'s
+        # "loginError"/"twoStep" and startup_login()'s own docstring. Both
+        # start None: no auto-login has been attempted (no stored credentials,
+        # or this Bridge was never asked to try).
+        self._startup_error = None
+        self._startup_two_step = None
         self._fleet = []
         # Tri-state, not a bool: None means "never probed", so snapshot() knows
         # to ask once; True/False is the cached answer after that. See
@@ -496,6 +516,29 @@ class Bridge(object):
             "deviceCount": len(self._fleet),
             "serviceOk": service_ok,
             "backendKind": self._backend_kind,
+            # The account/user this Bridge was constructed with (from
+            # ~/.catchfree.json or CATCHFREE_ACCOUNT/CATCHFREE_USER -- see
+            # __init__), for a login screen to pre-fill. Deliberately NOT
+            # "account"/"user" above, which mean "who this session belongs
+            # to" and stay None until a login (this Bridge's own, or a
+            # rediscovered one) actually proves it -- these two are only ever
+            # a form default, present or not regardless of whether login ever
+            # succeeds. NEVER a defaultPassword: the whole point of this pair
+            # is that the browser gets the two fields safe to show and never
+            # the third.
+            "defaultAccount": self._default_account,
+            "defaultUser": self._default_user,
+            # startup_login()'s own outcome, so a login screen the auto-login
+            # already tried and failed against can say so the moment it is
+            # first shown, without an extra round trip: the failure already
+            # happened before the page ever loaded (see gui/server.py's
+            # run()). Both None until startup_login() runs, and stay whatever
+            # it last recorded even after a manual login attempt -- the login
+            # surface stops being shown the moment loggedIn turns True, so a
+            # stale value here is never rendered again for the rest of this
+            # Bridge's life (see startup_login()'s own docstring).
+            "loginError": self._startup_error,
+            "twoStep": self._startup_two_step,
         }
 
     def _probe_logged_in(self, service_ok):
@@ -646,6 +689,37 @@ class Bridge(object):
             return _error(exc)
 
     # -- writes
+
+    def startup_login(self, account, user, password, sms_code=None, send_sms=False):
+        """Attempt a login before anything has asked for one, from stored credentials.
+
+        Called at most once, by gui/server.py's run() right after this Bridge
+        is constructed and before the HTTP server starts accepting -- so the
+        very first snapshot() a browser ever fetches already reflects the
+        outcome, with no visible login screen at all when it succeeds (see
+        the task this implements: "why do I need to log in to the GUI if I
+        have a ~/.catchfree.json"). This is a thin wrapper around login()
+        itself -- same envelope, same redaction, same "never raises" contract
+        -- that additionally remembers the outcome in self._startup_error /
+        self._startup_two_step, because login()'s return value would
+        otherwise be seen by nobody: there is no browser attached yet to hand
+        it to. See snapshot()'s "loginError"/"twoStep" for where it resurfaces.
+
+        The password lives only in this call's argument and the one it
+        forwards to login() -- never assigned to self, never returned, never
+        logged. Never raises, because login() itself never does.
+        """
+        result = self.login(account, user, password, sms_code=sms_code, send_sms=send_sms)
+        if result.get("ok"):
+            self._startup_error = None
+            self._startup_two_step = None
+        elif result.get("twoStep") is not None:
+            self._startup_two_step = result["twoStep"]
+            self._startup_error = None
+        else:
+            self._startup_error = result.get("error")
+            self._startup_two_step = None
+        return result
 
     def login(self, account, user, password, sms_code=None, send_sms=False):
         try:

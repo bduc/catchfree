@@ -79,6 +79,95 @@ test("loggedIn false shows the login screen even if account/user were somehow se
     assert.strictEqual(app.doc.body.dataset.surface, "login");
   });
 
+// -- credentials at startup: bridge.py's defaultAccount/defaultUser/
+// loginError/twoStep, and app.js's applyLoginDefaults() -- see CLAUDE.md's
+// "why do I need to log in to the GUI if I have a ~/.catchfree.json".
+
+test("the login screen pre-fills account and user from the snapshot's defaults",
+  async function () {
+    var app = await idleApp({
+      loggedIn: false, defaultAccount: "Acme", defaultUser: "bob"
+    });
+    assert.strictEqual(app.doc.body.dataset.surface, "login");
+    var form = app.el("login-form");
+    assert.strictEqual(form.elements.account.value, "Acme");
+    assert.strictEqual(form.elements.user.value, "bob");
+    // Never a password field filled from anything but a person typing --
+    // there is no defaultPassword on the wire at all (see bridge.py's
+    // snapshot()), and this asserts the form agrees.
+    assert.strictEqual(form.elements.password.value, "");
+  });
+
+test("no defaults means the plain, empty login screen, unchanged",
+  async function () {
+    var app = await idleApp({
+      loggedIn: false, defaultAccount: null, defaultUser: null,
+      loginError: null, twoStep: null
+    });
+    var form = app.el("login-form");
+    assert.strictEqual(form.elements.account.value, "");
+    assert.strictEqual(form.elements.user.value, "");
+    assert.strictEqual(app.el("login-error").hidden, true);
+    assert.strictEqual(app.el("two-step").hidden, true);
+  });
+
+test("a refused auto-login shows the real error on first render, account and user filled in",
+  async function () {
+    var app = await idleApp({
+      loggedIn: false, defaultAccount: "Acme", defaultUser: "bob",
+      loginError: { code: "InvalidCredentials",
+                   message: "Incorrect account, user or password.",
+                   hint: "All three have to match." }
+    });
+    var form = app.el("login-form");
+    assert.strictEqual(form.elements.account.value, "Acme");
+    assert.strictEqual(form.elements.user.value, "bob");
+    assert.strictEqual(app.el("login-error").hidden, false);
+    assert.match(app.el("login-error").textContent, /Incorrect account, user or password\./);
+    assert.match(app.el("login-error").textContent, /InvalidCredentials/);
+    assert.strictEqual(app.el("two-step").hidden, true);
+  });
+
+test("a two-step-required auto-login lands on the two-step prompt, never a generic error",
+  async function () {
+    var app = await idleApp({
+      loggedIn: false, defaultAccount: "Acme", defaultUser: "bob",
+      loginError: null,
+      twoStep: { primaryPhoneNumberTail: "42", remainingAttemptCount: 3,
+                isWrongTwoStepAuthenticationCode: false }
+    });
+    assert.strictEqual(app.el("two-step").hidden, false);
+    assert.match(app.el("two-step-hint").textContent, /ending 42/);
+    assert.match(app.el("two-step-hint").textContent, /3 attempts left/);
+    assert.strictEqual(app.el("login-error").hidden, true);
+  });
+
+test("applyLoginDefaults never overwrites a field a person has already typed into",
+  async function () {
+    // The pre-fill only ever runs once, off the very first snapshot -- but
+    // it is asserted here at the function level too, since that is the
+    // actual guarantee (see applyLoginDefaults's own comment: it must not
+    // clobber typing even if something calls it again later).
+    var app = await idleApp({ loggedIn: false, defaultAccount: "Acme", defaultUser: "bob" });
+    var form = app.el("login-form");
+    assert.strictEqual(form.elements.account.value, "Acme");
+    form.elements.account.value = "typed-over-by-a-person";
+    app.win.applyLoginDefaults(harness.snapshot({
+      loggedIn: false, defaultAccount: "somebody-else", defaultUser: "someone-else"
+    }));
+    assert.strictEqual(form.elements.account.value, "typed-over-by-a-person");
+  });
+
+test("applyLoginDefaults does nothing once a session is logged in",
+  async function () {
+    // Defensive: loggedIn true means the main surface is showing and the
+    // login form is not even visible; this must not silently populate it in
+    // the background regardless.
+    var app = await idleApp({ loggedIn: true, defaultAccount: "Acme", defaultUser: "bob" });
+    assert.strictEqual(app.doc.body.dataset.surface, "main");
+    assert.strictEqual(app.el("login-form").elements.account.value, "");
+  });
+
 test("the connected card names the device and reads its facts", async function () {
   var app = await idleApp({
     state: "connected",

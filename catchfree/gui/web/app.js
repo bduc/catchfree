@@ -1984,6 +1984,40 @@ function wire() {
   });
 }
 
+/* Pre-fills the login form from a snapshot taken before this page ever
+ * rendered anything -- catchfree gui may have already tried (and, on
+ * refusal, already know why) a login with ~/.catchfree.json or the
+ * CATCHFREE_* env vars, entirely in Python, before the browser opened at
+ * all (see bridge.py's Bridge.startup_login() and gui/server.py's run()).
+ * s.defaultAccount/s.defaultUser are the only two fields that trip -- there
+ * is no defaultPassword, on purpose (CLAUDE.md's rule that a credential
+ * never reaches the browser), so a refused auto-login always leaves the
+ * password field for a person to fill in themselves.
+ *
+ * Called exactly once, from start(), off the very first snapshot -- never
+ * from render(), which runs on every poll and event: a snapshot taken after
+ * someone has started editing the form must not overwrite what they typed.
+ * Only touches a field that is still blank, for the same reason. */
+function applyLoginDefaults(s) {
+  if (!s || s.loggedIn || !s.serviceOk) { return; }
+  var form = el("login-form");
+  if (s.defaultAccount && !form.elements.account.value) {
+    form.elements.account.value = s.defaultAccount;
+  }
+  if (s.defaultUser && !form.elements.user.value) {
+    form.elements.user.value = s.defaultUser;
+  }
+  // twoStep first: a login refused specifically for a missing 2FA code is
+  // not a hard error, and must land on the same code-entry prompt a manual
+  // attempt would -- never the generic error box (see showLoginError vs.
+  // showTwoStep, and bridge.py's own "error is None in the twoStep case").
+  if (s.twoStep) {
+    showTwoStep(s.twoStep);
+  } else if (s.loginError) {
+    showLoginError(s.loginError);
+  }
+}
+
 function start() {
   wire();
   // Before any call: every one of them carries this header, and a page that
@@ -1995,6 +2029,8 @@ function start() {
   return Promise.resolve(window.catchfree.logs(200)).then(function (got) {
     if (got && got.ok) { ui.logs = got.rows || []; }
     return refresh();
+  }).then(function () {
+    applyLoginDefaults(ui.snapshot);
   }).catch(function (err) {
     // A rejected promise here leaves an empty window and no console anyone
     // will see, so say something rather than nothing. The overwhelmingly

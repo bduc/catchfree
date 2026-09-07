@@ -27,7 +27,9 @@ import unittest
 from contextlib import redirect_stderr
 
 from catchfree.backend import FakeBackend
+from catchfree.errors import Talk2MError, describe_fault
 from catchfree.gui import server as gui_server
+from catchfree.gui.bridge import Bridge
 from catchfree.session import Event
 
 
@@ -687,6 +689,178 @@ class RunTests(unittest.TestCase):
              redirect_stderr(io.StringIO()):
             code = gui_server.run(FakeBackend(), echo=lambda _: None)
         self.assertEqual(code, 0)
+
+
+# -- 14. credentials at startup ---------------------------------------------
+#
+# gui_server.run()'s account/user/password parameters: cmd_gui resolves
+# ~/.catchfree.json / CATCHFREE_* exactly like every other subcommand and
+# hands the result here, so a box already set up for the CLI opens the GUI
+# straight onto its fleet instead of a login screen (the gap this task
+# closes -- see cli.py's cmd_gui and bridge.py's Bridge.startup_login()).
+#
+# THE HARD CONSTRAINT, and the reason this section exists: the password must
+# never reach the browser, in a response body or a header, on any endpoint,
+# whether the login succeeds, is refused outright, or asks for a 2FA code.
+# _assert_password_nowhere below is the test that says so; every scenario
+# below runs it.
+
+class FaultyLoginBackend(FakeBackend):
+    """login() always refuses with a curated fault -- never Talk2M, never a
+    real account, but exactly the shape a bad password takes for real
+    (errors.FAULTS' own "InvalidCredentials" entry), so the auto-login
+    failure path is exercised with the same fault a person would actually
+    see.
+    """
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        raise Talk2MError("Incorrect account, user or password.",
+                          fault=describe_fault(1001, "InvalidCredentials"))
+
+
+class AutoLoginTests(unittest.TestCase):
+    def _serve(self, backend, account=None, user=None, password=None, **kwargs):
+        """A started GuiServer, built and logged in exactly the way
+        gui_server.run() builds and logs one in -- see run()'s own
+        docstring -- but without run()'s browser-opening and wait() so a
+        test can drive it with as many requests as it likes and close it on
+        its own schedule.
+        """
+        kwargs.setdefault("heartbeat", 0.05)
+        kwargs.setdefault("idle_timeout", 5.0)
+        server = gui_server.GuiServer(backend, account=account, user=user, **kwargs)
+        if account and user and password:
+            server.bridge.startup_login(account, user, password)
+        server.start()
+        self.addCleanup(server.close)
+        return server
+
+    def _all_responses(self, server):
+        """Every response this server can give, from every request shape the
+        front end actually makes: the three static assets, every /api method
+        on the allow-list, and the event stream's opening frame. Exhaustive
+        on purpose -- the password test below is only as good as this list.
+        """
+        out = [
+            _request(server, "GET", "/"),
+            _request(server, "GET", "/app.js"),
+            _request(server, "GET", "/style.css"),
+        ]
+        for name in ("snapshot", "steps", "status", "stats", "fleet"):
+            out.append(_api(server, name))
+        out.append(_api(server, "logs", {"limit": 50}))
+        status, headers, buffered, sock = _request(
+            server, "GET", "/events", token=server.token, read_all=False)
+        out.append(_Response(status, headers, buffered.readline()))
+        buffered.close()
+        sock.close()
+        return out
+
+    def _assert_password_nowhere(self, server, password):
+        needle = password.encode("utf-8")
+        for response in self._all_responses(server):
+            self.assertNotIn(needle, response.body,
+                             "password leaked in a %r body" % (response,))
+            for name, value in response.headers.items():
+                self.assertNotIn(password, value, "password leaked in header %r" % name)
+
+    def test_a_successful_auto_login_never_exposes_the_password(self):
+        password = "correct-horse-distinctive-9f2c"
+        server = self._serve(FakeBackend(), account="Acme", user="bob", password=password)
+        snap = _api(server, "snapshot").json()
+        self.assertTrue(snap["loggedIn"])
+        self.assertEqual(snap["account"], "Acme")
+        self.assertEqual(snap["user"], "bob")
+        self.assertIsNone(snap["loginError"])
+        self.assertIsNone(snap["twoStep"])
+        self._assert_password_nowhere(server, password)
+
+    def test_a_refused_auto_login_shows_the_real_error_and_prefills_account_and_user(self):
+        password = "wrong-distinctive-4b1e"
+        server = self._serve(FaultyLoginBackend(), account="Acme", user="bob", password=password)
+        snap = _api(server, "snapshot").json()
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["account"])   # never set by a login that failed
+        self.assertIsNone(snap["user"])
+        self.assertEqual(snap["defaultAccount"], "Acme")
+        self.assertEqual(snap["defaultUser"], "bob")
+        self.assertIsNotNone(snap["loginError"])
+        self.assertIn("account, user or password", snap["loginError"]["message"])
+        self.assertIsNone(snap["twoStep"])
+        self._assert_password_nowhere(server, password)
+
+    def test_a_two_step_required_auto_login_lands_on_the_two_step_field_not_a_generic_error(self):
+        password = "distinctive-2fa-7a90"
+        server = self._serve(FakeBackend(fail_at="login"),
+                             account="Acme", user="bob", password=password)
+        snap = _api(server, "snapshot").json()
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["loginError"])
+        self.assertIsNotNone(snap["twoStep"])
+        self.assertEqual(snap["twoStep"]["primaryPhoneNumberTail"], "42")
+        self.assertEqual(snap["defaultAccount"], "Acme")
+        self.assertEqual(snap["defaultUser"], "bob")
+        self._assert_password_nowhere(server, password)
+
+    def test_no_credentials_at_all_leaves_the_plain_login_screen(self):
+        server = self._serve(FakeBackend())
+        snap = _api(server, "snapshot").json()
+        self.assertFalse(snap["loggedIn"])
+        self.assertIsNone(snap["defaultAccount"])
+        self.assertIsNone(snap["defaultUser"])
+        self.assertIsNone(snap["loginError"])
+        self.assertIsNone(snap["twoStep"])
+
+    def test_incomplete_credentials_still_prefill_but_attempt_no_login(self):
+        # account and user known (say, CATCHFREE_ACCOUNT/_USER without
+        # CATCHFREE_PASSWORD) -- the login screen still shows, pre-filled,
+        # and no login is attempted at all: FakeBackend would have accepted
+        # anything, so if this fired the fleet would already be populated.
+        server = self._serve(FakeBackend(), account="Acme", user="bob", password=None)
+        snap = _api(server, "snapshot").json()
+        self.assertFalse(snap["loggedIn"])
+        self.assertEqual(snap["defaultAccount"], "Acme")
+        self.assertEqual(snap["defaultUser"], "bob")
+        self.assertEqual(snap["fleet"], [])
+
+    def test_run_performs_the_auto_login_before_the_socket_is_served(self):
+        # The ordering guarantee itself, checked at the point that matters:
+        # nothing -- not even this process's own first call to start() --
+        # can observe the socket serving with the login still outstanding.
+        order = []
+        real_start = gui_server.GuiServer.start
+
+        def spy_start(self):
+            order.append(self.bridge.snapshot()["loggedIn"])
+            real_start(self)
+
+        from unittest import mock
+        with mock.patch.object(gui_server.GuiServer, "start", spy_start), \
+             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
+            code = gui_server.run(FakeBackend(), account="Acme", user="bob",
+                                  password="order-check-pw", echo=lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertEqual(order, [True])
+
+    def test_run_attempts_no_login_when_credentials_are_incomplete(self):
+        from unittest import mock
+        with mock.patch.object(Bridge, "startup_login") as startup, \
+             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
+            gui_server.run(FakeBackend(), account="Acme", user=None,
+                           password="x", echo=lambda _: None)
+        startup.assert_not_called()
+
+    def test_run_passes_sms_code_and_send_sms_through_to_startup_login(self):
+        from unittest import mock
+        with mock.patch.object(Bridge, "startup_login") as startup, \
+             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
+            gui_server.run(FakeBackend(), account="Acme", user="bob", password="pw",
+                           sms_code="123456", send_sms=True, echo=lambda _: None)
+        startup.assert_called_once_with("Acme", "bob", "pw",
+                                        sms_code="123456", send_sms=True)
 
 
 # -- the front end's own half of the contract ------------------------------

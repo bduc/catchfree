@@ -550,7 +550,8 @@ class GuiServer:
     """
 
     def __init__(self, backend, host=HOST, port=0, token=None,
-                 idle_timeout=IDLE_TIMEOUT, heartbeat=HEARTBEAT):
+                 idle_timeout=IDLE_TIMEOUT, heartbeat=HEARTBEAT,
+                 account=None, user=None):
         # Fresh on every launch and never written to disk. 32 bytes of
         # os.urandom, URL-safe, which is what makes it something an attacker
         # cannot guess in the lifetime of one GUI session.
@@ -563,7 +564,14 @@ class GuiServer:
         self._stopping = False
         self._stopped = threading.Event()
         self._serving = None
-        self.bridge = Bridge(backend, on_event=self._publish)
+        # account/user only, never a password parameter here -- see Bridge's
+        # own default_account/default_user for why. run() resolves these the
+        # same way every CLI subcommand resolves credentials (cli.py's
+        # load_credentials/resolve_credentials) and passes them through so
+        # the login screen can pre-fill, whether or not an auto-login is
+        # attempted at all.
+        self.bridge = Bridge(backend, on_event=self._publish,
+                             default_account=account, default_user=user)
         self.api = self._build_api(self.bridge)
         # 127.0.0.1 explicitly, never 0.0.0.0 and never a name: the kernel
         # will not route a packet from another machine to this socket at all.
@@ -759,12 +767,26 @@ def _echo(text):
     print(text, flush=True)
 
 
-def run(backend, open_browser=True, host=HOST, port=0, echo=_echo):
+def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
+        account=None, user=None, password=None, sms_code=None, send_sms=False):
     """Serve the GUI against `backend` until the last tab closes, or Ctrl-C.
 
     Returns 0. Never raises for an ordinary shutdown: Ctrl-C is a way out,
     not an error, and a browser that refuses to open is a message, not a
     traceback.
+
+    account/user/password mirror what every other subcommand already does
+    with cli.py's load_credentials()/resolve_credentials() -- cmd_gui passes
+    through whatever they resolved to, unchanged. account/user alone (either
+    can be present without the other two) become the Bridge's
+    defaultAccount/defaultUser, for the login screen to pre-fill; only when
+    all three are present is a login actually attempted, synchronously,
+    before the socket is served -- so the first thing a browser ever sees is
+    either the fleet (auto-login succeeded), or a login screen that already
+    knows why it failed (see Bridge.startup_login()). password lives only in
+    this call's stack and the one Bridge.startup_login() and login() make out
+    of it; it is never stored on `server`, never logged, and this function
+    returns before a browser -- or the printed URL -- can reach anything.
 
     The printed URL carries the token, and that is deliberate: it is the
     fallback when `webbrowser.open` cannot do anything (a headless box, an
@@ -772,8 +794,15 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo):
     would carry anyway. It is not a Talk2M credential -- it authorises
     talking to this one process, for as long as it runs.
     """
-    server = GuiServer(backend, host=host, port=port)
+    server = GuiServer(backend, host=host, port=port, account=account, user=user)
     try:
+        if account and user and password:
+            # Before start(): the listening socket already exists (GuiServer
+            # binds it in __init__), but nothing is being served yet, so no
+            # request -- including this process's own browser, once opened --
+            # can observe the window between "logged in" and "not yet".
+            server.bridge.startup_login(account, user, password,
+                                        sms_code=sms_code, send_sms=send_sms)
         server.start()
         # Printed BEFORE the browser is asked to open, so the URL is on
         # screen even if that call hangs or fails.

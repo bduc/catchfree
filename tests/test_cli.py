@@ -636,7 +636,12 @@ class ReleaseVersusLogoutTests(unittest.TestCase):
 
 
 class GuiSubcommandTests(unittest.TestCase):
-    """`catchfree gui`: backend selection, no credentials, no browser.
+    """`catchfree gui`: backend selection and no browser. Credential
+    resolution and the auto-login it feeds have their own class below
+    (GuiCredentialTests); every scenario here still runs with none, via
+    `_argv`'s `--credentials /nonexistent/catchfree.json` and no
+    --account/--user/--password, so a leftover CATCHFREE_* in whoever runs
+    this suite cannot change what these particular tests are checking.
 
     gui_server.run() is mocked in every scenario here -- it serves HTTP until
     the last tab closes, which a test suite has no business waiting for, and
@@ -773,6 +778,120 @@ class GuiSubcommandTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 cli.main(self._argv(global_args=["--backend", "fake"]))
         self.assertEqual(released, [True])
+
+
+class GuiCredentialTests(unittest.TestCase):
+    """cmd_gui's credential resolution: the same load_credentials()/
+    resolve_credentials() every other subcommand goes through (CLAUDE.md's
+    "why do I need to log in to the GUI if I have a ~/.catchfree.json"),
+    wired to gui_server.run()'s account/user/password parameters instead of
+    to an immediate backend.login() the way main() does for every other
+    subcommand.
+
+    gui_server.run() is mocked throughout, exactly like GuiSubcommandTests
+    above: what is under test is what cmd_gui resolves and passes on, never
+    the auto-login itself. That runs for real, against a real server, in
+    tests/test_gui_server.py's AutoLoginTests -- including the one that
+    greps every HTTP response for a planted password, which is the test
+    that actually matters for CLAUDE.md's "never put credentials in the
+    transcript" rule; this file only has to prove the right three strings
+    reach gui_server.run()'s keyword arguments.
+    """
+
+    def _credentials_file(self, account, user, password, mode=0o600):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"account": account, "user": user, "password": password}, fh)
+        fh.close()
+        os.chmod(fh.name, mode)
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def _run_gui(self, argv, backend_up=True):
+        """cli.main() with gui_server.run() intercepted and the service
+        probe stubbed "up" -- ServiceBackend itself is mocked too, so this
+        never touches a socket, root, or a daemon.
+        """
+        with mock.patch.object(cli, "service_probe",
+                               return_value="up" if backend_up else "down"), \
+             mock.patch.object(cli, "ServiceBackend"), \
+             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(argv)
+        return code, run, err.getvalue()
+
+    def test_a_stored_credentials_file_reaches_gui_server_run(self):
+        path = self._credentials_file("Acme", "bob", "distinctive-pw-1")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, run, _err = self._run_gui(
+                ["--credentials", path, "gui", "--no-browser"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["account"], "Acme")
+        self.assertEqual(run.call_args.kwargs["user"], "bob")
+        self.assertEqual(run.call_args.kwargs["password"], "distinctive-pw-1")
+
+    def test_explicit_flags_beat_the_stored_file_for_the_gui_too(self):
+        path = self._credentials_file("Stored", "stored-user", "stored-pw")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, run, _err = self._run_gui(
+                ["--credentials", path, "--account", "Explicit", "gui", "--no-browser"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["account"], "Explicit")
+        self.assertEqual(run.call_args.kwargs["user"], "stored-user")
+        self.assertEqual(run.call_args.kwargs["password"], "stored-pw")
+
+    def test_env_vars_resolve_for_the_gui_too(self):
+        with mock.patch.dict(os.environ, {
+                "CATCHFREE_ACCOUNT": "EnvAcme", "CATCHFREE_USER": "envbob",
+                "CATCHFREE_PASSWORD": "env-pw"}, clear=True):
+            code, run, _err = self._run_gui(
+                ["--credentials", "/nonexistent/catchfree.json", "gui", "--no-browser"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["account"], "EnvAcme")
+        self.assertEqual(run.call_args.kwargs["user"], "envbob")
+        self.assertEqual(run.call_args.kwargs["password"], "env-pw")
+
+    def test_no_credentials_anywhere_passes_none_through(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, run, _err = self._run_gui(
+                ["--credentials", "/nonexistent/catchfree.json", "gui", "--no-browser"])
+        self.assertEqual(code, 0)
+        self.assertIsNone(run.call_args.kwargs["account"])
+        self.assertIsNone(run.call_args.kwargs["user"])
+        self.assertIsNone(run.call_args.kwargs["password"])
+
+    def test_the_file_permission_warning_still_fires_for_the_gui(self):
+        path = self._credentials_file("Acme", "bob", "pw", mode=0o644)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            _code, _run, err = self._run_gui(["--credentials", path, "gui", "--no-browser"])
+        self.assertIn("readable by other users", err)
+
+    def test_sms_flags_reach_gui_server_run(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, run, _err = self._run_gui([
+                "--credentials", "/nonexistent/catchfree.json",
+                "--account", "A", "--user", "u", "--password", "p",
+                "--sms-code", "123456", "--send-sms", "gui", "--no-browser"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["sms_code"], "123456")
+        self.assertTrue(run.call_args.kwargs["send_sms"])
+
+    def test_fake_backend_still_pre_logs_in_regardless_of_stored_credentials(self):
+        # --backend fake keeps demoing on its own canned identity even when a
+        # credentials file exists (e.g. a developer's own ~/.catchfree.json
+        # on the box running the demo) -- see cmd_gui's own comment on why
+        # passing those resolved credentials through to gui_server.run()
+        # anyway is still safe: FakeBackend never calls Talk2M, so the only
+        # effect is which name ends up on the same canned fleet, and it is
+        # what lets AutoLoginTests exercise this exact path without a daemon.
+        path = self._credentials_file("Acme", "bob", "distinctive-pw-2")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["--credentials", path, "--backend", "fake", "gui", "--no-browser"])
+        self.assertEqual(code, 0)
+        self.assertIsInstance(run.call_args.args[0], FakeBackend)
+        self.assertEqual(run.call_args.kwargs["account"], "Acme")
+        self.assertEqual(run.call_args.kwargs["password"], "distinctive-pw-2")
 
 
 class ImportBoundaryTests(unittest.TestCase):
