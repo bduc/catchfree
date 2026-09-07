@@ -29,15 +29,35 @@ fi
 
 # Restarting catchfreed tears down whatever tunnel it is holding. Refuse by
 # default rather than silently dropping a live session someone is working in.
-if pgrep -x openvpn >/dev/null 2>&1; then
-  if [ "${FORCE:-}" != "1" ]; then
-    echo "A tunnel is currently up -- restarting the service will drop it." >&2
-    echo "  finish, or 'catchfree disconnect', then run this again" >&2
-    echo "  or force it:  FORCE=1 mise run deploy" >&2
-    exit 1
-  fi
-  echo "note: FORCE=1 -- dropping the live tunnel."
-fi
+#
+# Ask the daemon, do not guess from the process table. This used to be
+# `pgrep -x openvpn`, which matches ANY openvpn on the machine -- including
+# the unrelated NetworkManager one an engineer may well have up to reach
+# their own corporate network. That refused to deploy for reasons that were
+# nothing to do with catchfree, and said so in a way that read as a lie.
+# hello needs no login, no credentials and no Talk2M call, and its `state` is
+# the daemon's own answer rather than an inference about it.
+STATE="$(python3 -c '
+import sys
+from catchfree.service import ServiceBackend
+try:
+    print(ServiceBackend().hello().get("state", "unknown"))
+except Exception:
+    print("unreachable")
+' 2>/dev/null || echo unreachable)"
+
+case "$STATE" in
+  idle|unreachable) ;;
+  *)
+    if [ "${FORCE:-}" != "1" ]; then
+      echo "The service is currently $STATE -- restarting it will drop that tunnel." >&2
+      echo "  finish, or 'catchfree disconnect', then run this again" >&2
+      echo "  or force it:  FORCE=1 mise run deploy" >&2
+      exit 1
+    fi
+    echo "note: FORCE=1 -- dropping the $STATE tunnel."
+    ;;
+esac
 
 echo "==> copying $(git rev-parse --short HEAD) to $DEST"
 sudo cp -r catchfree "$DEST/"
