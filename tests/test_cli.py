@@ -94,6 +94,43 @@ class ParserTests(unittest.TestCase):
             cli.build_parser().parse_args([])
 
 
+class FormatLanTests(unittest.TestCase):
+    """The lan column has to stay inside its 18-wide field.
+
+    It used to print lanIp/subnetMask, which is 27 characters for a /24 and
+    pushed every column to its right out of alignment -- invisible while
+    status was last, obvious the moment `last seen` was added after it.
+    """
+
+    def test_dotted_mask_becomes_a_prefix_length(self):
+        self.assertEqual(
+            cli.format_lan({"lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"}),
+            "192.168.77.0/24")
+
+    def test_it_fits_the_column(self):
+        got = cli.format_lan({"lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"})
+        self.assertLessEqual(len(got), 18)
+
+    def test_it_matches_what_the_gui_shows_for_the_same_row(self):
+        # app.js's subnetOf(): network address, prefix length. One column
+        # labelled "lan" in two front ends must not mean two things.
+        self.assertEqual(
+            cli.format_lan({"lanIp": "10.28.70.5", "subnetMask": "255.255.255.0"}),
+            "10.28.70.0/24")
+
+    def test_a_missing_lan_is_a_dash(self):
+        self.assertEqual(cli.format_lan({"lanIp": None, "subnetMask": None}), "-")
+
+    def test_a_missing_mask_still_shows_the_address(self):
+        self.assertEqual(cli.format_lan({"lanIp": "10.0.0.1", "subnetMask": None}),
+                         "10.0.0.1")
+
+    def test_nonsense_does_not_raise(self):
+        # A display helper must not blow up a whole listing over one odd row.
+        self.assertEqual(cli.format_lan({"lanIp": "not-an-ip", "subnetMask": "wat"}),
+                         "not-an-ip/wat")
+
+
 class CredentialTests(unittest.TestCase):
     def test_file_is_read(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:

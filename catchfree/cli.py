@@ -2,6 +2,7 @@
 
 import argparse
 import datetime
+import ipaddress
 import json
 import os
 import signal
@@ -187,6 +188,32 @@ def format_last_seen(value, now=None):
     return "%dd" % (hours / 24)
 
 
+def format_lan(row):
+    """The machine LAN as one short field: network address, prefix length.
+
+    Not `lanIp/subnetMask`, which this printed until `last seen` was added
+    after it and exposed the consequence: a dotted mask makes the field 27
+    characters against a column 18 wide, so every column to its right came
+    out ragged. Two other reasons to prefer this form. It is the same thing
+    the GUI's fleet list shows, and the two disagreeing about a column they
+    both label "lan" is a small trap of its own. And it is the network that
+    actually gets routed -- `ip route add <this> via <vpn ip>` -- rather than
+    the Ewon's own address within it, which the expanded detail still shows.
+
+    Falls back to whatever it was handed if that does not parse: a display
+    helper has no business raising on odd data from a remote fleet.
+    """
+    lan_ip, mask = row.get("lanIp"), row.get("subnetMask")
+    if not lan_ip:
+        return "-"
+    if not mask:
+        return lan_ip
+    try:
+        return str(ipaddress.IPv4Network("%s/%s" % (lan_ip, mask), strict=False))
+    except ValueError:
+        return "%s/%s" % (lan_ip, mask)
+
+
 def cmd_list(backend, _args):
     # last seen trails status rather than sitting up by id/name: it qualifies
     # status ("online, seen 3m ago") more than it identifies the device, and
@@ -195,7 +222,7 @@ def cmd_list(backend, _args):
     print("%-6s %-28s %-16s %-18s %-8s %s"
           % ("id", "name", "vpn ip", "lan", "status", "last seen"))
     for row in backend.fleet():
-        lan = "%s/%s" % (row.get("lanIp") or "-", row.get("subnetMask") or "-")
+        lan = format_lan(row)
         status = "?" if row["status"] == "unknown" else row["status"]
         print("%-6s %-28s %-16s %-18s %-8s %s"
               % (row["id"], row["name"], row.get("vpnIp") or "-", lan, status,

@@ -25,7 +25,7 @@ export CATCHFREE_ACCOUNT=YourAccount CATCHFREE_USER=automation CATCHFREE_PASSWOR
 # or write ~/.catchfree.json: {"account": "...", "user": "...", "password": "..."}
 # then: chmod 600 ~/.catchfree.json
 
-./catchfree.py list                        # fleet: id, name, vpn ip, lan, status
+./catchfree.py list                        # fleet: id, name, vpn ip, lan, status, last seen
 ./catchfree.py status                      # show the current connection, if any
 ./catchfree.py dump -o catchfree.json         # everything the API exposes, as JSON
 ./catchfree.py dump --full                 # + per-device endpoint/application/measure calls
