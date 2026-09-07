@@ -116,26 +116,30 @@ tunnel is up; on an idle connection `status --stats` prints the same single `idl
 
 ## GUI
 
-An optional desktop front end, pywebview-based, for the same protocol client. It talks to `catchfreed`
-over the same Unix socket the CLI uses and never runs privileged itself — no service, no tunnel. If
-you only ever use the CLI, none of this applies: the GUI is a separate, optional install and its
-absence changes nothing about `catchfree list`/`connect`/`status`/etc.
+An optional front end for the same protocol client, served over a loopback HTTP socket and opened in
+your own browser. It talks to `catchfreed` over the same Unix socket the CLI uses and never runs
+privileged itself — no service, no tunnel. There is nothing to install: it is `http.server` and the
+browser you already have.
 
 ```bash
-sudo apt install gir1.2-webkit2-4.1               # system WebKit runtime pywebview drives
-python3 -m venv --system-site-packages .venv-gui  # --system-site-packages so PyGObject (from apt,
-.venv-gui/bin/pip install -r requirements-gui.txt # not pip) is visible inside the venv
-
-.venv-gui/bin/python -m catchfree gui             # open the window
-.venv-gui/bin/python -m catchfree gui --check     # report what's missing, without opening a window
+catchfree gui                 # binds 127.0.0.1 on a free port, opens your browser at it
+catchfree gui --no-browser    # print the URL and wait, for a headless box or an SSH-forwarded port
 ```
 
-`catchfree gui --check` also works from the plain system interpreter (`./catchfree.py gui --check`):
-it only probes for pywebview and the WebKit typelib via `importlib.util.find_spec`, so it can report
-what to install before either is present. Since the GUI is `ServiceBackend`-only, it needs `catchfreed`
-running and the invoking user in the `catchfree` group — see "Running as a service" above; a GUI
-launched with no service reachable shows a blocking screen naming the cause and the fix rather than a
-generic connection error.
+The URL it prints carries a one-time key for that run (`?t=…`). The page reads it, removes it from
+the address bar, and sends it in a request header on every call; nothing else on the machine's
+network can reach the server, no other web page can drive it, and the key is never written to disk.
+The server stops when the last tab closes, or on Ctrl-C. Over SSH, forward the **same** port on both
+sides — `ssh -L PORT:127.0.0.1:PORT host` — and open the printed URL unchanged: the server checks
+that the `Host` header names the address and port it is serving (that is what stops a hostile page
+from reaching it by pointing a DNS name at 127.0.0.1), so a forward that renumbers the port is
+refused with a 421.
+
+Since the GUI is `ServiceBackend`-only, it needs `catchfreed` running and the invoking user in the
+`catchfree` group — see "Running as a service" above; a GUI launched with no service reachable shows
+a blocking screen naming the cause and the fix rather than a generic connection error.
+`catchfree gui --backend fake` opens the same app against canned data, with a permanent "fake data"
+marker in the topbar.
 
 ## How it works
 

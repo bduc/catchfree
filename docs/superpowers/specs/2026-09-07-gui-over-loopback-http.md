@@ -1,7 +1,7 @@
 # The GUI moves from pywebview to a loopback HTTP server
 
 Date: 2026-09-07
-Status: approved, not yet implemented
+Status: implemented (`catchfree/gui/server.py`, `tests/test_gui_server.py`, `tests/js/`)
 Supersedes: the delivery half of `2026-09-04-talk2m-gui-design.md`. That document's UI design —
 the surfaces, the adaptive card, the staged checklist, the visual direction — stands unchanged.
 
@@ -140,9 +140,17 @@ does, and a box set up for the CLI should need no second setup for the GUI.
 Every claim about this GUI is to be demonstrated against the real server, driven by a real browser.
 No claim rests on a fixture, because there is no longer a fixture.
 
-- headless Chromium against the running server, for layout and for behaviour
-- the same server driven by the JS suite
+- headless Chromium against the running server, for layout and for behaviour — **done**: the fleet
+  renders, the five connect steps arrive over `/events`, and the console is clean
+- the same server driven by the JS suite — **done**: `tests/js/server.test.js` starts the real
+  command, fetches the assets from it, and drives the page over a real socket
 - and the slice that has never once been executed end to end: the browser, the real `Bridge`, a real
-  `ServiceBackend`, the running daemon, the user's own account, one real device.
+  `ServiceBackend`, the running daemon, the user's own account, one real device. **Still not done.**
 
 Until that last one has been done, the GUI is not finished, whatever the test count says.
+
+One deviation from the shape above, decided while implementing it: `/events` is read with `fetch`
+and a stream reader rather than with `EventSource`. `EventSource` cannot set a request header, and
+the only alternative -- `/events?t=<token>` -- would put the capability back in a URL on the first
+request and on every reconnect after it, which is exactly what stripping the address bar exists to
+prevent. The wire format is unchanged; only the client is hand-rolled, in about forty lines.

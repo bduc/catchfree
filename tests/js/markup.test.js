@@ -9,6 +9,7 @@
  */
 
 var assert = require("node:assert");
+var fs = require("node:fs");
 var test = require("node:test");
 
 var harness = require("./harness.js");
@@ -58,10 +59,10 @@ test("the UI promises no settings it cannot keep", async function () {
 });
 
 test("no web asset can build a node from a string", function () {
-  // This page runs in a webview with a Python bridge attached: innerHTML is
-  // an escalation path, not a formatting shortcut. Every node goes through
-  // createElement/textContent -- see app.js's node() helper.
-  ["app.js", "mock-bridge.js", "index.html"].forEach(function (name) {
+  // This page has a Python bridge one fetch away, on a socket that can open
+  // VPN tunnels: innerHTML is an escalation path, not a formatting shortcut.
+  // Every node goes through createElement/textContent -- see app.js's node().
+  ["app.js", "index.html"].forEach(function (name) {
     var source = harness.readWeb(name);
     assert.doesNotMatch(source, /\.innerHTML\s*=/, name);
     assert.doesNotMatch(source, /insertAdjacentHTML/, name);
@@ -70,14 +71,29 @@ test("no web asset can build a node from a string", function () {
   });
 });
 
-test("the mock bridge refuses to install over a real one", async function () {
-  var bridge = harness.makeBridge({ snapshot: harness.snapshot() });
-  var app = await harness.load({
-    bridge: bridge,
-    scripts: ["mock-bridge.js", "app.js"]
+test("the page satisfies the policy the server sends", function () {
+  // server.py sends `default-src 'self'` with no unsafe-inline and no
+  // external origin. That costs nothing only for as long as the markup
+  // stays like this: an inline handler or a CDN font added later would
+  // simply not load, and the failure (a dead button, a fallback font) is
+  // easy to misread as something else entirely.
+  var html = harness.readWeb("index.html");
+  assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)/i, "no inline script");
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, "no inline event handler");
+  assert.doesNotMatch(html, /\sstyle\s*=/i, "no inline style attribute");
+  assert.doesNotMatch(html, /https?:\/\//, "nothing loaded from another origin");
+  assert.doesNotMatch(harness.readWeb("style.css"), /@import|url\(\s*['\"]?https?:/i);
+});
+
+test("the fixture is gone, and nothing refers to one", function () {
+  // The file this suite used to have a whole test file about: a hand-written
+  // second implementation of bridge.py, which raced the real one and won.
+  // Deleting it is the point of the move to HTTP -- app.js now calls real
+  // Python in every environment -- so the assertion is simply that the web
+  // directory holds three files and none of them mentions a stand-in.
+  var names = fs.readdirSync(harness.WEB_DIR).sort();
+  assert.deepStrictEqual(names, ["app.js", "index.html", "style.css"]);
+  ["app.js", "index.html"].forEach(function (name) {
+    assert.doesNotMatch(harness.readWeb(name), /mock-bridge/, name);
   });
-  assert.strictEqual(app.win.catchfree, bridge,
-    "installing a fixture over a live bridge would silently disconnect the GUI "
-    + "from the daemon that actually opens tunnels");
-  assert.strictEqual(app.win.__mock, undefined);
 });

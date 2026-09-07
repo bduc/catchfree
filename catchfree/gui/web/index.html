@@ -92,14 +92,13 @@
     </details>
   </main>
 
-  <!-- app.js and nothing else. mock-bridge.js is a TEST FIXTURE and is
-       deliberately NOT loaded here: it used to be, and because pywebview
-       publishes window.pywebview asynchronously the fixture's "is a real
-       bridge already there?" guard could be asked before the answer existed,
-       win the race, and install 280 invented sites over the live bridge --
-       in a window whose buttons open VPN tunnels to real machinery. It is
-       now fetched by app.js, and only for a URL carrying ?mock=1, which a
-       webview's own file:// URL never has. See app.js's fixtureRequested(). -->
+  <!-- app.js and nothing else, from this origin: no inline script anywhere
+       on this page, no CDN, no fixture. The server sends
+       `script-src 'self'`, so an inline script element added here would
+       simply not run, and the fixture this page used to load -- which once won a race
+       against the real bridge and showed 280 invented sites as the user's
+       fleet, in a window whose buttons open VPN tunnels to real machinery --
+       no longer exists at all. app.js talks to bridge.py over /api. -->
   <script src="app.js"></script>
 </body>
 </html>

@@ -5,11 +5,11 @@
 # Decompiled HMS code: local interoperability reference, not ours to redistribute.
 # Regenerate with CFR from an eCatcher install (see README).
 src/
-# tools/ holds cfr.jar, which is not ours to redistribute either. Ignored as a
-# glob rather than as a directory so our own development tools can be
-# re-included below: git cannot un-ignore a file inside an ignored directory.
+# tools/ holds cfr.jar, which is not ours to redistribute either. A glob
+# rather than a directory, so a development tool of our own can be re-included
+# with a `!tools/<name>` line: git cannot un-ignore a file inside an ignored
+# directory.
 tools/*
-!tools/screenshot.py
 
 # Captured session material (the pvk is an OpenVPN private key)
 *.ovpn

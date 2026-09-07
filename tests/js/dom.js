@@ -4,11 +4,12 @@
  *
  * The web layer is stdlib-only by the same rule the Python is: no npm, no
  * jsdom, no build step. So this file is the document object model, hand-cut to
- * the exact surface app.js and mock-bridge.js touch and nothing more -- a node
- * or a property nothing in catchfree/gui/web uses is not here, deliberately.
- * It is a TEST FIXTURE, not a browser:
- * where it and a real WebKit ever disagree, WebKit is right and this is the
- * bug -- the same rule mock-bridge.js lives under with respect to bridge.py.
+ * the exact surface app.js touches and nothing more -- a node or a property
+ * nothing in catchfree/gui/web uses is not here, deliberately. It is a TEST
+ * DOUBLE for a browser, and only for a browser: where it and a real Chromium
+ * ever disagree, Chromium is right and this is the bug. Nothing in this
+ * directory stands in for bridge.py any more -- that is what deleting the
+ * fixture bought, and tests/js/server.test.js is what keeps it true.
  *
  * Three things live here:
  *   - a tiny HTML parser, so the tests run against the REAL index.html rather
@@ -107,8 +108,8 @@ function parseFragment(html, doc) {
 // -- selectors ----------------------------------------------------------
 
 /* tag / #id / .class / [attr] / [attr="value"], joined by descendant
- * combinators. That is every selector app.js and mock-bridge.js use between
- * them; anything richer throws rather than quietly matching nothing. */
+ * combinators. That is every selector app.js uses; anything richer throws
+ * rather than quietly matching nothing. */
 function parseCompound(src) {
   var comp = { tag: null, id: null, classes: [], attrs: [] };
   var i = 0;

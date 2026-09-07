@@ -20,28 +20,31 @@ node --test tests/js/*.test.js
 
 `tests/js/` covers `catchfree/gui/web/`, under the same rules the Python lives under: no npm, no
 `package.json`, no third-party dependency — node's built-in test runner over a hand-cut DOM
-(`dom.js`) and a loader (`harness.js`) that parses the real `index.html` and runs *whichever scripts
-that file itself references* in a `node:vm` context. The script list is read out of the markup on
-purpose: `index.html` once loaded the browser fixture ahead of `app.js`, and a harness with
-`["app.js"]` written into it could not have seen that.
+(`dom.js`) and a loader (`harness.js`) that parses the real `index.html` and runs the real `app.js`
+in a `node:vm` context.
 
-`bridge.test.js` is the one to read first. It covers which bridge the window ends up talking to —
-that `mock-bridge.js` cannot install without an explicit `?mock=1` (which a pywebview URL never
-has), that a bridge pywebview publishes *late* is still the one adopted, and that the topbar carries
-a permanent "fake data" marker whenever `snapshot()`'s `backendKind` is not a real backend. Revert
-any part of that and five of its tests fail. It exists because the opposite once shipped: the
-fixture won the race for `window.catchfree` and the window showed 280 invented sites, each with a
-Connect button.
+`server.test.js` is the one to read first, and the reason the rest can be trusted. It starts the
+actual command — `catchfree gui --backend fake --no-browser` — fetches `index.html` and `app.js`
+**from it**, and drives the page over node's own `fetch` against its loopback port, so the fleet it
+renders and the events it receives come out of real Python. There is no stand-in for `bridge.py`
+anywhere in this directory: the one that used to exist (`mock-bridge.js`) hid three integration bugs
+and was deleted along with the webview it existed for.
 
-Two fixtures carry most of the weight:
+`transport.test.js` covers the half of the security model that lives in the browser — the capability
+token is read from the URL once, stripped from the address bar, and sent in a header on every
+request; no cookie, no query string, and a password only ever in a POST body — plus the SSE reader
+and the permanent "fake data" marker. The server's half is `tests/test_gui_server.py`.
+
+Two test doubles carry most of the weight in the other files:
 
 - a **fake clock** (`clock.tick(ms)`), because the stats poll and the uptime counter are 1 Hz
   intervals and a test must not wait on wall time for them;
-- a bridge whose **`snapshot()` can be held open** (`bridge.hold()` / `.release()`). That is not a
-  contrivance: `ServiceBackend` has one socket and `daemon.py` serves one request per connection at
-  a time, so a `snapshot()` issued during a connect gets no answer until the connect returns. Under
-  `--backend fake` it is instant and the difference is invisible, which is exactly how a bug lived
-  there — see `connecting.test.js`.
+- a transport whose **`/api/snapshot` can be held open** (`bridge.hold()` / `.release()`). That is
+  not a contrivance: `ServiceBackend` has one socket and `daemon.py` serves one request per
+  connection at a time, so a `snapshot()` issued during a connect gets no answer until the connect
+  returns. Under `--backend fake` it is instant and the difference is invisible, which is exactly
+  how a bug lived there — see `connecting.test.js`. A real server will not do this on demand, which
+  is the one thing the double is for.
 
 `tests/test_js_frontend.py` runs the same suite from the Python one and skips when `node` is missing;
 the Python suite stays runnable on a bare box.

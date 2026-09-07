@@ -1,11 +1,17 @@
 /* catchfree -- the render skeleton.
  *
  * This file holds no protocol knowledge whatsoever. It calls window.catchfree
- * (Bridge, over pywebview's js_api -- or, for a browser URL that explicitly
- * asks for it with ?mock=1, the fixture in mock-bridge.js), receives plain
- * JSON, and puts it in the DOM. It never fetches, never parses a fault code,
- * never decides what a step means. If something here starts to look like a
- * rule about Talk2M, it belongs in Python.
+ * -- which is bridge.py, over a loopback HTTP server on 127.0.0.1 (see the
+ * "the bridge" section below and catchfree/gui/server.py) -- receives plain
+ * JSON, and puts it in the DOM. It never parses a fault code, never decides
+ * what a step means. If something here starts to look like a rule about
+ * Talk2M, it belongs in Python.
+ *
+ * There is no fixture and no stand-in bridge in any environment: a
+ * developer's browser, a headless test and the user's own window all call
+ * the same Python over the same socket. That is the whole reason this GUI
+ * moved off pywebview -- see docs/superpowers/specs/2026-09-07-gui-over-
+ * loopback-http.md.
  *
  * Everything is one function over one snapshot: render() reads ui.snapshot and
  * rewrites the surfaces from it, so there is exactly one path from state to
@@ -61,9 +67,10 @@ var ui = {
 };
 
 var LOG_LIMIT = 500;      // matches backend.LOG_LIMIT
-// Escaped rather than written literally: these files are loaded from file://,
-// where a script's encoding is inherited rather than declared, and a mojibake
-// dash in every empty field is a bad way to find that out.
+// Escaped rather than written literally. The server now declares
+// `charset=utf-8` on this file, so a literal would be safe -- but these
+// characters are load-bearing punctuation in every empty field, and an escape
+// is legible in any editor, any diff and any terminal that is not.
 var DASH = "\u2014";        // em dash: what a null reads as
 var MIDDOT = " \u00b7 ";    // separator inside one field
 var ARROW_DOWN = "\u2193";  // down arrow: the receive-rate label
@@ -86,22 +93,13 @@ function node(tag, className, text) {
  * not come up yet, a rate with no baseline to difference against. Rendering
  * "null" or an empty gap would both be lies; a dash is neither.
  *
- * Named orDash, deliberately not the shorter, more obvious "value": pywebview
- * itself declares a bare, script-global `var value` as its OWN internal
- * plumbing every time a Python js_api call resolves (window.py's
- * evaluate_js() wraps the call as `var value = ` followed by a call to the
- * global eval function, not inside an IIFE, so on WebKitGTK it lands in the
- * page's real global scope, same as this file's own top-level declarations).
- * A function here named `value` gets silently overwritten by that the moment
- * the FIRST bridge call resolves --
- * window.catchfree.logs() at startup, before this page has rendered anything
- * -- turning every later call into "TypeError: value is not a function" with
- * no stack frame that points at this file. Caught only by actually opening a
- * real pywebview window (see CLAUDE.md's Chromium-caching trap for why a
- * browser-only review missed it): mock-bridge.js runs in a plain browser,
- * which never goes through this plumbing at all, so ?mock=1 review, and the
- * node:vm test harness, both render this file's `value()` calls perfectly
- * well and prove nothing about the real app. */
+ * Named orDash rather than the shorter, more obvious "value", which is a
+ * name this file no longer dares use at top level: under pywebview, every
+ * resolved bridge call declared a script-global `var value` of its own and
+ * silently replaced anything here with that name, crashing render() with
+ * "value is not a function" and no frame pointing at this file. The webview
+ * is gone, so the hazard is too -- but the name stays descriptive, which it
+ * should have been anyway. */
 function orDash(v) {
   return (v === null || v === undefined || v === "") ? DASH : String(v);
 }
@@ -136,8 +134,8 @@ function factList(label, values) {
  * its own line beneath.
  *
  * Built with createElement/textContent only. This is text a Talk2M fault
- * chose, in a webview with a Python bridge attached, and innerHTML here would
- * be an escalation path, not a formatting shortcut. */
+ * chose, on a page with a Python bridge one fetch away, and innerHTML here
+ * would be an escalation path, not a formatting shortcut. */
 function fillFault(box, error, fallback) {
   box.textContent = "";
   box.appendChild(node("span", null, (error && error.message) || fallback));
@@ -152,91 +150,130 @@ function fillFault(box, error, fallback) {
 
 // -- the bridge ---------------------------------------------------------
 
-/* window.catchfree is injected by the host: the Bridge object over pywebview's
- * js_api in the app, or -- in a plain browser, and only when the URL asks for
- * it -- mock-bridge.js. pywebview publishes its api object asynchronously and
- * announces it with "pywebviewready", so a page that renders at
- * DOMContentLoaded can be earlier than the bridge it needs.
+/* window.catchfree is bridge.py, one HTTP round trip away: every method below
+ * POSTs to /api/<name> on the loopback server that served this page, and gets
+ * that Bridge method's return value back as JSON. It is defined synchronously,
+ * right here, so there is nothing to wait for and nothing to adopt -- unlike
+ * the injected object this replaced, which arrived some time after the page
+ * had already rendered.
  *
- * The real bridge OUTRANKS whatever is already installed, rather than only
- * filling in for an absent one. Under pywebview window.catchfree is never
- * anything else, so this changes nothing there; what it buys is that no
- * fixture, however it got loaded, can outlive the daemon's arrival. That is
- * the third layer of the same rule -- index.html does not load the fixture,
- * the fixture refuses to install without ?mock=1, and if both of those were
- * somehow defeated the bridge still wins here. */
-function adopt() {
-  if (window.pywebview && window.pywebview.api) {
-    window.catchfree = window.pywebview.api;
-  }
-  return Boolean(window.catchfree);
-}
+ * AUTHORISATION IS A REQUEST HEADER, and that is the entire CSRF defence.
+ * The server mints a capability token per launch and opens the browser at
+ * `/?t=<token>`; this file reads it once, strips it out of the address bar,
+ * and sends it in TOKEN_HEADER on every call. A hostile page in another tab
+ * cannot read the token, and cannot set a custom header without a CORS
+ * preflight, which the server refuses. Nothing here may ever move that token
+ * into a cookie or onto a URL: a browser attaches a cookie by itself, which
+ * is precisely the ambient authority this design does not have. See
+ * catchfree/gui/server.py for the other half. */
 
-/* Whether this page was asked, explicitly, to run on the browser fixture.
- *
- * ?mock=1 in the URL, and nothing else. A pywebview window cannot carry it:
- * gui/app.py hands webview a file:// path to index.html with no query string,
- * and there is no navigation on this page that could add one -- so under the
- * app this returns false at every moment of the page's life, and
- * mock-bridge.js is never even fetched.
- *
- * Deliberately NOT a "is the real bridge here yet?" test. That question has
- * no stable answer at load time -- pywebview publishes window.pywebview
- * asynchronously -- so every version of it can be asked before the answer
- * exists and lose. The fixture used to ask exactly that, from an
- * unconditional <script> tag in index.html, and won: it installed its 280
- * invented Belgian sites over the live bridge and the window showed them as a
- * real fleet. A race needs two runners; the point of this shape is that the
- * fixture never starts. */
-function fixtureRequested() {
+var TOKEN_HEADER = "X-Catchfree-Token";
+// sessionStorage, not localStorage and not a cookie: scoped to this tab and
+// this origin, dropped when the tab closes, never attached to a request by
+// the browser itself. It exists for exactly one case -- a reload. The token
+// is stripped from the address bar the moment it is read, so without this
+// F5 would leave the page unable to call anything.
+var TOKEN_KEY = "catchfree.token";
+
+var token = "";
+
+function tokenFromUrl() {
   var search = (window.location && window.location.search) || "";
-  return /(^|[?&])mock=1(&|$)/.test(search);
+  var found = /[?&]t=([^&]*)/.exec(search);
+  if (!found) { return ""; }
+  try {
+    return decodeURIComponent(found[1]);
+  } catch (err) {
+    return found[1];
+  }
 }
 
-/* Fetches the fixture the way a <script src> in the markup would have, and
- * resolves once it has run. Only ever called behind fixtureRequested(). */
-function loadFixture() {
-  return new Promise(function (resolve, reject) {
-    var script = document.createElement("script");
-    script.src = "mock-bridge.js";
-    script.addEventListener("load", function () { resolve(); });
-    script.addEventListener("error", function () {
-      reject(new Error("mock-bridge.js could not be loaded"));
-    });
-    document.head.appendChild(script);
+/* Takes ?t=... out of the address bar without reloading, so the token does
+ * not linger in history, in a bookmark, or in a Referer. */
+function stripToken() {
+  var history = window.history;
+  if (!history || typeof history.replaceState !== "function") { return; }
+  var path = (window.location && window.location.pathname) || "/";
+  try {
+    history.replaceState(null, "", path);
+  } catch (err) {
+    // A browser that refuses (a sandboxed or opaque origin) is not a reason
+    // to fail to start; the token is still only ever sent as a header.
+  }
+}
+
+function rememberToken(value) {
+  try {
+    window.sessionStorage.setItem(TOKEN_KEY, value);
+  } catch (err) {
+    // Storage disabled or full: the current page still works, only a reload
+    // would have to be re-opened from the printed URL.
+  }
+}
+
+function recallToken() {
+  try {
+    return window.sessionStorage.getItem(TOKEN_KEY) || "";
+  } catch (err) {
+    return "";
+  }
+}
+
+function acquireToken() {
+  var fresh = tokenFromUrl();
+  if (fresh) {
+    rememberToken(fresh);
+    stripToken();
+    return fresh;
+  }
+  return recallToken();
+}
+
+/* One POST to the bridge. `params` are the Python method's own keyword
+ * arguments -- the server checks them against a per-method allow-list, so a
+ * name that is not in bridge.py's signature is a 400, never a TypeError.
+ *
+ * A password only ever travels in this body. Never a URL, never a query
+ * string: those end up in history, in a Referer, and in any log anyone ever
+ * adds. `credentials: "omit"` says the same thing from the other end -- this
+ * request carries no cookie, because the design has none to carry. */
+function call(method, params) {
+  var headers = { "Content-Type": "application/json" };
+  headers[TOKEN_HEADER] = token;
+  return fetch("/api/" + method, {
+    method: "POST",
+    headers: headers,
+    body: JSON.stringify(params || {}),
+    credentials: "omit",
+    cache: "no-store"
+  }).then(function (response) {
+    if (!response.ok) {
+      // The status and nothing else: a body composed by something that
+      // refused us is not text to hand on.
+      throw new Error("catchfree: " + method + " refused (" + response.status + ")");
+    }
+    return response.json();
   });
 }
 
-var bridgeWaiting = [];    // start()'s resolver, while there is no bridge yet
-
-function onPywebviewReady() {
-  adopt();
-  var waiting = bridgeWaiting.splice(0, bridgeWaiting.length);
-  waiting.forEach(function (resolve) { resolve(); });
-  /* Nobody was waiting, so the window was already running -- on a fixture,
-   * since that is the only other thing that can set window.catchfree. adopt()
-   * has just replaced it; re-read everything from the bridge that actually
-   * opens tunnels, so no invented row survives the handover. */
-  if (!waiting.length && ui.snapshot) { refresh().catch(function () {}); }
-}
-
-function bridgeReady() {
-  /* The listener goes on FIRST and stays on even when a bridge is already in
-   * hand. Two separate reasons, both learned the hard way:
-   *   - adopt() below has to run after it is registered, not before, because
-   *     pywebviewready may already have fired and a listener added afterwards
-   *     never hears it -- that would leave an empty window waiting on an
-   *     event that is in the past;
-   *   - and registering it unconditionally is what makes "the real bridge
-   *     always wins" true at every moment rather than only at this one. If a
-   *     fixture is installed (a browser URL that asked for one), the daemon
-   *     turning up later still takes the name.
-   * It is a once-listener: in a plain browser it never fires and costs
-   * nothing, and under pywebview it runs exactly once. */
-  window.addEventListener("pywebviewready", onPywebviewReady, { once: true });
-  if (adopt()) { return Promise.resolve(); }
-  return new Promise(function (resolve) { bridgeWaiting.push(resolve); });
-}
+/* The same method names, and the same shapes, the rest of this file already
+ * calls. bridge.py is the contract; this object only carries it. */
+window.catchfree = {
+  snapshot: function () { return call("snapshot"); },
+  steps: function () { return call("steps"); },
+  status: function () { return call("status"); },
+  stats: function () { return call("stats"); },
+  fleet: function () { return call("fleet"); },
+  logs: function (limit) { return call("logs", { limit: limit }); },
+  connect: function (deviceId) { return call("connect", { device_id: deviceId }); },
+  disconnect: function () { return call("disconnect"); },
+  login: function (account, user, password, smsCode, sendSms) {
+    return call("login", {
+      account: account, user: user, password: password,
+      sms_code: smsCode || null, send_sms: Boolean(sendSms)
+    });
+  }
+};
 
 /* The ordered connect steps, from the bridge and only from the bridge: a
  * hand-copied list here silently drifts the next time session.STEPS changes.
@@ -274,8 +311,8 @@ var snapshotQueued = false;    // something asked for one while it was
  * COALESCED, never concurrent. This is called once per pushed Event, and
  * openvpn writes about ten lines a second during a connect -- while the
  * daemon, being inside connect(), answers none of them. Each call is a
- * blocking round trip on ServiceBackend's one socket and a fresh thread on
- * pywebview's side, so an unguarded connect parks a couple of hundred of
+ * blocking round trip on ServiceBackend's one socket and a fresh thread in
+ * the HTTP server, so an unguarded connect parks a couple of hundred of
  * them waiting on a socket that is busy. At most one is in flight; a request
  * that arrives while one is outstanding is collapsed into a single follow-up
  * read that runs when it answers, which is what keeps the last word
@@ -391,7 +428,7 @@ function renderWho(s) {
  * class has to come here and say which of the two it is, and the default
  * while it has not is the safe one. */
 var REAL_BACKEND_KINDS = ["DirectBackend", "ServiceBackend"];
-// Escaped middle dot, like DASH/MIDDOT above: these files load from file://.
+// Escaped middle dot, like DASH/MIDDOT above.
 var FAKE_DATA_LABEL = "Fake data \u00b7 not a real Talk2M session";
 
 function isRealData(s) {
@@ -1105,8 +1142,8 @@ function pollStats() {
     paintStats(stats);
   }, function () {
     // Not a documented path (bridge.py answers with an envelope rather than
-    // raising across the webview boundary), but a rejection that left the
-    // flag latched would stop the panel for good.
+    // raising, and a refusal is an ok:false body, not a rejected fetch), but
+    // a rejection that left the flag latched would stop the panel for good.
     statsPending = false;
   });
 }
@@ -1276,7 +1313,7 @@ function maskPrefix(mask) {
 
 // lanIp AND subnetMask, octet by octet -- the network the Ewon sits on, not
 // the Ewon's own address on it. Same shape a route already takes (see
-// vpn.py's planning and mock-bridge.js's own routeFields()).
+// vpn.py's planning).
 function networkAddress(ip, mask) {
   if (!ip || !mask) { return null; }
   var ipParts = String(ip).split(".");
@@ -1588,9 +1625,7 @@ function logReport() {
  * fall through to `result.error` without ever dereferencing an absent key. */
 
 var LOGIN_LABEL = "Log in";
-// "\u2026" rather than a literal ellipsis: escaped like DASH/MIDDOT above --
-// these files load from file://, where a script inherits its encoding
-// rather than declaring one.
+// "\u2026" rather than a literal ellipsis: escaped like DASH/MIDDOT above.
 var LOGIN_BUSY_LABEL = "Logging in\u2026";
 
 var login = {
@@ -1698,10 +1733,10 @@ function attemptLogin(smsCode, sendSms) {
     })
     .catch(function () {
       // window.catchfree.login rejecting outright, rather than answering with
-      // one of its three shapes, is not a documented path -- bridge.py's own
-      // module docstring says a Bridge method must never raise across the
-      // webview boundary. Handled anyway, defensively: a rejected promise
-      // here must still leave the form usable, not stuck disabled forever.
+      // one of its three shapes, means the request itself did not get through
+      // -- the server refused it, or is gone. bridge.py never raises across
+      // the wire. Either way a rejected promise here must still leave the
+      // form usable, not stuck disabled forever.
       setLoginBusy(false);
       showLoginError({ message: "Could not reach the catchfree service." });
     });
@@ -1709,7 +1744,7 @@ function attemptLogin(smsCode, sendSms) {
 
 // -- the push channel ---------------------------------------------------
 
-/* Python calls this through evaluate_js for every Event the backend emits.
+/* Called for every Event the backend emits, off the /events stream below.
  * Keep it cheap and never let it throw: on the other side of it is the thread
  * draining openvpn's stdout. */
 window.catchfreeEvent = function (evt) {
@@ -1736,11 +1771,91 @@ window.catchfreeEvent = function (evt) {
    * arrives this way, which is why the first step's "start" sets the state
    * here rather than only in requestConnect. */
   if (began) { setLocalState("connecting"); } else { render(); }
-  // The correction, behind the paint, and only if there is a bridge to ask:
-  // an event can land before one is in hand (the mock's own hooks can push at
-  // any time). The line above has already been kept either way.
-  if (window.catchfree) { refresh(); }
+  // The correction, behind the paint. The line above has already been kept
+  // either way; this only ever overwrites it with something newer.
+  refresh();
 };
+
+/* The event stream, read with fetch rather than the browser's own EventSource.
+ *
+ * EventSource is the obvious tool and cannot be used, for one reason: it has
+ * no way to set a request header, and the token has to be in a header. The
+ * alternative would be /events?t=<token>, which puts the capability back in
+ * a URL -- on the first request and on every reconnect after it -- and that
+ * is exactly what stripToken() above exists to prevent. So the stream is read
+ * with fetch, which can carry the header, and the frames below are parsed the
+ * same way EventSource would parse them: `data:` lines up to a blank line,
+ * with `:` comment frames (the server's keep-alive) ignored.
+ *
+ * The reconnect loop is not decoration either. The server exits when its last
+ * client goes away, and this stream IS the client -- so a stream that ended
+ * on a hiccup and was never reopened would leave the window looking alive
+ * while the process behind it shut down. Bounded, so a server that really is
+ * gone stops being retried. */
+var STREAM_RETRY_MS = 1000;
+var STREAM_RETRIES = 30;
+
+var streamFailures = 0;
+
+function openEventStream() {
+  if (typeof fetch !== "function") { return; }
+  var headers = {};
+  headers[TOKEN_HEADER] = token;
+  fetch("/events", { headers: headers, credentials: "omit", cache: "no-store" })
+    .then(function (response) {
+      if (!response.ok || !response.body) {
+        throw new Error("catchfree: /events refused (" + response.status + ")");
+      }
+      streamFailures = 0;      // a stream that opened is not a failing one
+      return readEventStream(response.body.getReader());
+    })
+    .then(reopenEventStream, reopenEventStream);
+}
+
+function reopenEventStream() {
+  streamFailures++;
+  if (streamFailures > STREAM_RETRIES) { return; }
+  setTimeout(openEventStream, STREAM_RETRY_MS);
+}
+
+/* Reads until the stream ends, delivering one frame at a time. Recursive
+ * through .then(), never through the stack: each read is a new microtask. */
+function readEventStream(reader) {
+  var decoder = new TextDecoder();
+  var buffer = "";
+  function step() {
+    return reader.read().then(function (chunk) {
+      if (chunk.done) { return undefined; }
+      buffer += decoder.decode(chunk.value, { stream: true });
+      var cut = buffer.indexOf("\n\n");
+      while (cut !== -1) {
+        deliverFrame(buffer.slice(0, cut));
+        buffer = buffer.slice(cut + 2);
+        cut = buffer.indexOf("\n\n");
+      }
+      return step();
+    });
+  }
+  return step();
+}
+
+function deliverFrame(frame) {
+  var lines = frame.split("\n");
+  var data = [];
+  for (var i = 0; i < lines.length; i++) {
+    if (lines[i].charAt(0) === ":") { continue; }          // keep-alive comment
+    if (lines[i].indexOf("data:") !== 0) { continue; }
+    data.push(lines[i].slice(5).replace(/^ /, ""));
+  }
+  if (!data.length) { return; }
+  var evt = null;
+  try {
+    evt = JSON.parse(data.join("\n"));
+  } catch (err) {
+    return;                 // a frame we cannot read is not one to act on
+  }
+  window.catchfreeEvent(evt);
+}
 
 // -- wiring -------------------------------------------------------------
 
@@ -1863,30 +1978,31 @@ function wire() {
   el("blocked-retry").addEventListener("click", function () { refresh(); });
 
   /* An out-of-band "the world changed, re-read it" signal, for anything that
-   * changes state without an Event to announce it. The browser mock uses it to
-   * pose the UI for screenshots. */
+   * changes state without an Event to announce it. */
   window.addEventListener("catchfree:refresh", function () {
-    if (window.catchfree) { refresh(); }
+    refresh();
   });
 }
 
 function start() {
   wire();
-  // The fixture, if and only if the URL asked for one, BEFORE bridgeReady():
-  // in a plain browser it is the only thing that will ever set
-  // window.catchfree, so waiting for the bridge first would wait forever.
-  var fixture = fixtureRequested() ? loadFixture() : Promise.resolve();
-  return fixture.then(function () {
-    return bridgeReady();
-  }).then(function () {
-    return Promise.resolve(window.catchfree.logs(200));
-  }).then(function (got) {
+  // Before any call: every one of them carries this header, and a page that
+  // never got a token can do nothing at all.
+  token = acquireToken();
+  // Started first and not waited on: the log replay below is a round trip,
+  // and an event arriving during it must not be missed.
+  openEventStream();
+  return Promise.resolve(window.catchfree.logs(200)).then(function (got) {
     if (got && got.ok) { ui.logs = got.rows || []; }
     return refresh();
   }).catch(function (err) {
     // A rejected promise here leaves an empty window and no console anyone
-    // will see, so say something rather than nothing.
-    console.error("catchfree: could not start:", err);   // eslint-disable-line no-console
+    // will see, so say something rather than nothing. The overwhelmingly
+    // likely cause is a page opened without the token in its URL -- a
+    // bookmark of the stripped address, or a hand-typed one -- for which
+    // the fix is the URL `catchfree gui` prints.
+    console.error("catchfree: could not start (re-open the URL that "         // eslint-disable-line no-console
+      + "`catchfree gui` printed):", err);
   });
 }
 

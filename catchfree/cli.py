@@ -11,7 +11,6 @@ import time
 import xmlrpc.client
 
 from .backend import DirectBackend, FakeBackend
-from .deps import explain_missing
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
@@ -90,11 +89,10 @@ def build_parser():
                               "returning once the tunnel is up. No effect when the backend "
                               "owns the tunnel (--backend direct): that case blocks regardless.")
     connect.set_defaults(func=cmd_connect)
-    gui = sub.add_parser("gui", help="open the desktop GUI (needs pywebview; "
-                                     "see `catchfree gui --check`)")
-    gui.add_argument("--debug", action="store_true", help="open pywebview's dev tools")
-    gui.add_argument("--check", action="store_true",
-                     help="report whether the GUI can start, without opening a window")
+    gui = sub.add_parser("gui", help="serve the GUI on 127.0.0.1 and open a browser")
+    gui.add_argument("--no-browser", action="store_true",
+                     help="print the URL and wait, instead of opening a browser "
+                          "(for a headless box, or an SSH-forwarded port)")
     # No func=cmd_gui here, unlike every subparser above: gui is handled by its
     # own branch at the top of main(), before the credential loading and
     # auto-login every other subcommand goes through (see cmd_gui's
@@ -298,45 +296,32 @@ def cmd_gui(args):
     `(backend, args)` and run after main() has already resolved credentials
     and logged in, because that is what a one-shot CLI command needs. The GUI
     needs the opposite -- it shows its own login screen, interactively, once
-    the window is open (see docs/superpowers/specs's GUI design) -- so
+    the page is open (see docs/superpowers/specs's GUI design) -- so
     main() special-cases `args.cmd == "gui"` before any of that, and this
     function does not receive a backend at all; it builds its own, or
     refuses to.
 
-    That backend is never DirectBackend. A webview process must not run as
-    root (CLAUDE.md; the GUI design doc), so unlike make_backend()'s "auto",
-    which is allowed to fall back to an in-process, privileged session when
-    no service is reachable, this only ever offers ServiceBackend or, for
-    development against canned data, FakeBackend. `--backend direct` is
-    refused outright instead of silently downgraded to something else, so a
-    mistake here fails loudly rather than quietly starting a root GUI.
+    That backend is never DirectBackend. The GUI must not run as root
+    (CLAUDE.md; the GUI design doc) -- it now serves HTTP on a loopback
+    socket, which makes that rule stricter rather than looser -- so unlike
+    make_backend()'s "auto", which is allowed to fall back to an in-process,
+    privileged session when no service is reachable, this only ever offers
+    ServiceBackend or, for development against canned data, FakeBackend.
+    `--backend direct` is refused outright instead of silently downgraded to
+    something else, so a mistake here fails loudly rather than quietly
+    starting a root GUI.
 
     Returns an exit code rather than raising, same as main() itself, so
-    every path -- missing dependency, unreachable service, a pywebview
-    failure once the window is open -- ends in a short message on stderr and
-    a non-zero exit, never a traceback.
+    every path -- an unreachable service, a browser that will not open --
+    ends in a short message on stderr and a non-zero exit, never a traceback.
     """
-    from .gui import app as gui_app
-
-    if args.check:
-        ok, text = gui_app.format_check()
-        print(text)
-        return 0 if ok else 1
-
-    # Checked before touching the socket at all: on a box with no desktop
-    # packages, there is no point asking whether a service is reachable --
-    # the GUI cannot open a window either way, and this is the cheaper,
-    # more specific answer of the two.
-    missing = explain_missing(gui_app.check())
-    if missing:
-        print("error: %s" % missing, file=sys.stderr)
-        return 1
+    from .gui import server as gui_server
 
     if args.backend == "fake":
-        # Logged in before the window opens. FakeBackend accepts any
+        # Logged in before the page opens. FakeBackend accepts any
         # credentials at all, so its login screen asks a question with no
         # right answer and no purpose -- there is no account behind it. This
-        # mode exists to demo and screenshot the app, so it should open into
+        # mode exists to demo and review the app, so it should open into
         # the app. The topbar's "fake data" marker is what keeps that honest;
         # it is driven by the backend kind, not by how the session started.
         backend = FakeBackend()
@@ -361,23 +346,16 @@ def cmd_gui(args):
         backend = ServiceBackend(args.socket)
 
     try:
-        gui_app.run(backend, debug=args.debug)
-    except gui_app.GuiUnavailable as exc:
-        print("error: %s" % exc, file=sys.stderr)
-        return 1
+        return gui_server.run(backend, open_browser=not args.no_browser)
     finally:
-        # A normal window close already released this backend, inside run()
-        # itself: Bridge.close() -> backend.release() (see bridge.py). But
-        # run() can also raise GuiUnavailable *before* it ever builds a
-        # Bridge -- the defensive check just inside its own `import webview`
-        # -- and that path releases nothing. This makes the two paths look
-        # the same from here: both backends tolerate a second release()
-        # (ServiceBackend.close() and FakeBackend.logout() are each
+        # A clean shutdown already released this backend, inside run()
+        # itself: GuiServer.close() -> Bridge.close() -> backend.release()
+        # (see bridge.py). This is for the paths that do not get that far --
+        # a socket that cannot be bound, say. Both backends tolerate a second
+        # release() (ServiceBackend.close() and FakeBackend.logout() are each
         # idempotent), so calling it unconditionally, rather than tracking
-        # which of the two already happened, is the simpler and still-safe
-        # choice.
+        # whether run() already did, is the simpler and still-safe choice.
         backend.release()
-    return 0
 
 
 def main(argv=None):

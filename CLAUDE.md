@@ -47,19 +47,20 @@ Verified the hard way; do not re-derive:
 5. **The VPN is `dev tap`**, layer 2, hardcoded in eCatcher. Not tun.
 6. **Keep `comp-lzo`.** The server pushes `comp-lzo no`, meaning framing present, compression off.
    Dropping the directive causes a silent framing mismatch, not a clean error.
-7. **Chromium caches the GUI's web assets across screenshot reviews.** Reopening `tools/screenshot.py`
-   output, or the raw `index.html`, in an already-running or default-profile Chromium can silently
-   serve a stale copy of `catchfree/gui/web/` instead of what's on disk now — you review old files and
-   draw the wrong conclusion. Force a fresh `--user-data-dir` (or a brand-new profile) for every
+7. **Chromium caches the GUI's web assets across review passes.** Reopening the GUI in an
+   already-running or default-profile Chromium can silently serve a stale copy of
+   `catchfree/gui/web/` instead of what's on disk now — you review old files and draw the wrong
+   conclusion. The server sends `Cache-Control: no-store`, which is the fix for a reload; it is not
+   the fix for a profile that already has the old file. Force a fresh `--user-data-dir` for every
    review pass; this cost real time during phase 3.
-8. **The browser fixture is opt-in, and must stay that way.** `catchfree/gui/web/mock-bridge.js`
-   loads only for a URL carrying `?mock=1` — `index.html` does not reference it, `app.js` fetches it
-   and only then, and the fixture re-checks the query string itself. Do not "simplify" that back
-   into a `<script>` tag with a guard: pywebview publishes `window.pywebview` **asynchronously**, so
-   any "is the real bridge here yet?" test can be asked before the answer exists. That is exactly
-   what shipped once — the fixture won the race, claimed `window.catchfree`, and the window showed
-   280 invented Belgian sites as the user's fleet, with a Connect button on every one.
-   `tests/js/bridge.test.js` fails in five places if this is undone.
+8. **The GUI's loopback server is a security surface, not plumbing.** `catchfree/gui/server.py`
+   holds a Talk2M password and can command the daemon, and it is reachable by any page the user's
+   browser visits. Its defences are listed at the top of that file and each has a test in
+   `tests/test_gui_server.py`: the token goes in a request **header** (never a cookie, never a query
+   string on `/api` — that is the entire CSRF defence), `Host` must be the loopback address and port
+   being served, a foreign `Origin` is refused, no CORS header is ever emitted, and `/api` dispatches
+   through an explicit table of bound `Bridge` methods rather than `getattr`. Do not add a second,
+   "more convenient" way to authenticate; that is what a second thing to get wrong looks like.
 
 ## Layout
 
@@ -78,11 +79,9 @@ Verified the hard way; do not re-derive:
 | `catchfree/cli.py` | argparse, commands, credentials, `main()` |
 | `catchfree/__main__.py` | `python3 -m catchfree` entry point |
 | `catchfree.py` | executable entry point; the CLI lives in `catchfree/cli.py` |
-| `catchfree/gui/bridge.py` | all GUI logic, stdlib-only, no webview import; also settings persistence (`~/.config/catchfree/config.json`) |
-| `catchfree/gui/app.py` | the pywebview shell — the only module in the project allowed a third-party import |
-| `catchfree/gui/web/` | `index.html`, `style.css`, `app.js`, `mock-bridge.js` — no build step, no npm |
-| `tools/screenshot.py` | dev-only visual-review harness; needs `playwright` (not installed by default) in its own venv |
-| `requirements-gui.txt` | the GUI's one third-party dependency (`pywebview`), installed only in the GUI's own venv |
+| `catchfree/gui/bridge.py` | all GUI logic, stdlib-only, no transport in it; also settings persistence (`~/.config/catchfree/config.json`) |
+| `catchfree/gui/server.py` | the loopback HTTP server that exposes `Bridge` to the browser, and the security model around it |
+| `catchfree/gui/web/` | `index.html`, `style.css`, `app.js` — no build step, no npm |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
@@ -97,17 +96,16 @@ from a Windows eCatcher install.
 
 ## Conventions
 
-- Python 3.9+. Everything shipped today is standard library only; the dependency boundary is the next bullet.
+- Python 3.9+. Standard library only, everywhere, with no exceptions left.
 - One package, not one file. `catchfree/` holds the client; `catchfree.py` is the executable
   entry point. The privileged process stays standard-library only and ships as readable
-  source — no third-party code runs as root. Third-party dependencies are allowed only in the
-  unprivileged GUI (`catchfree/gui/`). The CLI stays stdlib-only so it can ship as a single zipapp.
-- **GUI dependencies live in their own venv, never the system interpreter**: `sudo apt install
-  gir1.2-webkit2-4.1` (system package, GTK WebKit runtime pywebview drives), then
-  `python3 -m venv --system-site-packages .venv-gui && .venv-gui/bin/pip install -r
-  requirements-gui.txt`. `--system-site-packages` is required — PyGObject comes from apt, not pip, and
-  has to be visible inside the venv. `catchfree gui --check` reports which of the two is missing
-  without needing either installed to run.
+  source — no third-party code runs as root. **Nothing in `catchfree/` imports a third-party
+  package**, the GUI included: it is `http.server` and the user's own browser, so the CLI, the
+  daemon and the GUI all ship as a single stdlib zipapp.
+- **The GUI installs nothing.** `catchfree gui` binds a loopback port, prints a URL carrying a
+  one-time token, and opens the user's browser at it. No venv, no system package, no `--check`.
+  `--no-browser` prints the URL and waits, which is also how you drive it over an SSH-forwarded port
+  and the only way to run it from a script without putting a window on someone's screen.
 - `%`-formatting and plain `subprocess`, matching what is there.
 - Platform-dependent behaviour goes behind `IS_WINDOWS` (`is_admin`, `find_openvpn`, `route`,
   the openvpn log regexes). Linux is the target; Windows support exists for testing next to eCatcher.
@@ -125,23 +123,25 @@ python3 -m py_compile catchfree.py
 ```
 
 The suite covers the pure logic — ovpn config, endpoint choice, openvpn log parsing, route conflict
-planning, fault translation, the connect state machine, dump redaction. It never calls Talk2M. Live
-calls are still the only proof the protocol matches, so run `list` after touching transport or login.
+planning, fault translation, the connect state machine, dump redaction — plus the GUI server's whole
+security model, endpoint by endpoint (`tests/test_gui_server.py`). It never calls Talk2M. Live calls
+are still the only proof the protocol matches, so run `list` after touching transport or login.
 
 `tests/js/` is the web layer's own suite: `tests/js/dom.js` is a hand-cut DOM (no npm, no jsdom, no
-`package.json`) and `harness.js` runs the real `index.html` plus whatever scripts that file itself
-references, in a `node:vm` context, with a fake clock and a bridge whose `snapshot()` can be held
-open — which is how the daemon really behaves during a connect. `tests/js/bridge.test.js` covers the
-bridge handover specifically: that the fixture cannot load without `?mock=1`, that a bridge
-pywebview publishes late is still adopted, and that fake data always carries its topbar marker (see
-trap 8). `tests/test_js_frontend.py` runs the lot from the Python suite too, and skips cleanly when
-`node` is absent.
+`package.json`) and `harness.js` runs the real `index.html` + `app.js` in a `node:vm` context, with a
+fake clock and a transport whose `/api/snapshot` can be held open — which is how the daemon really
+behaves during a connect. `tests/js/server.test.js` runs that same `app.js` against the **real**
+server, fetching the assets from it over the socket: there is no stand-in for `bridge.py` anywhere in
+the suite any more, which is the whole point of the move off pywebview.
+`tests/test_js_frontend.py` runs the lot from the Python suite too, and skips cleanly when `node` is
+absent.
 
-Reviewing the GUI in a browser needs the opt-in, or the page correctly comes up with no bridge and
-waits:
+Reviewing the GUI in a browser is just the program (`--no-browser` so nothing opens on the reviewer's
+screen, a fresh profile so nothing is served from cache — trap 7):
 
 ```bash
-chromium --user-data-dir=$(mktemp -d) 'file:///…/catchfree/gui/web/index.html?mock=1'
+python3 -m catchfree --backend fake gui --no-browser        # prints http://127.0.0.1:PORT/?t=...
+chromium --headless=new --user-data-dir=$(mktemp -d) --dump-dom "$URL"
 ```
 
 `CATCHFREE_BACKEND=fake` runs any command against canned data, with no account and no network.

@@ -1,10 +1,11 @@
 """catchfree/gui/bridge.py: the one seam the web layer is allowed to call.
 
 Runs against FakeBackend only -- no network, no root, no real account, no
-webview. Every value that would cross into pywebview's js_api is round-tripped
-through json.dumps here, because that marshalling is the real contract: a
-NamedTuple, a set, or an object with a __dict__ is a silent crash in the
-window, not a Python exception anywhere visible.
+browser. Every value that would leave this process is round-tripped through
+json.dumps here, because that marshalling is the real contract: a NamedTuple,
+a set, or an object with a __dict__ is a 500 out of the HTTP server (or, with
+the webview this replaced, a silent crash in the window), not a Python
+exception anywhere visible.
 """
 
 import io
@@ -24,7 +25,7 @@ from catchfree import stats
 from catchfree.backend import DirectBackend, FakeBackend
 from catchfree.errors import Fault, Talk2MError
 from catchfree.gui import bridge as bridge_module
-from catchfree.gui.app import WEB
+from catchfree.gui.server import WEB
 from catchfree.gui.bridge import Bridge
 from catchfree.service import ServiceBackend
 from catchfree.session import STEPS, Event, State
@@ -95,7 +96,7 @@ class LeakyBackend(FakeBackend):
     Nothing real does this -- errors.FAULTS is all curated, static text, and
     FakeBackend/DirectBackend/ServiceBackend never interpolate a password into
     a message -- but the password crossing Bridge.login is the one place a
-    future bug elsewhere would turn into a credential sitting in a webview's
+    future bug elsewhere would turn into a credential sitting in a browser's
     console, so the bridge is expected to defend against it anyway.
     """
 
@@ -133,7 +134,7 @@ class RawPasswordLeakBackend(FakeBackend):
 
 class BlockingCallback(object):
     """A GUI callback that blocks on its first call, standing in for
-    pywebview's window.evaluate_js hanging on a wedged/closed window.
+    an event stream writing to a socket whose browser has gone away.
 
     Only the first call blocks: whichever thread reaches it first (the direct
     caller, pre-fix, or the dedicated pump thread, post-fix) is the one that
@@ -168,7 +169,7 @@ class BridgeTest(unittest.TestCase):
     # -- snapshot
 
     def test_snapshot_is_json_serialisable_in_every_state(self):
-        # The webview bridge marshals through JSON; a datetime or an Event here
+        # The bridge marshals through JSON; a datetime or an Event here
         # is a runtime crash in the window, not a test failure.
         json.dumps(self.bridge.snapshot())
         self.bridge.login("test-account", "test-user", "test-password")
@@ -403,7 +404,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertNotIn(pw, stderr_text)
                 self.assertNotIn(repr(pw), stderr_text)
                 self.assertIn("[redacted]", stderr_text)
-                # And the envelope returned to the webview must stay clean
+                # And the envelope returned over the wire must stay clean
                 # too -- this test is about the stderr path specifically,
                 # but the invariant is absolute everywhere.
                 self.assertNotIn(pw, json.dumps(got))
@@ -666,8 +667,8 @@ class BridgeTest(unittest.TestCase):
     def test_a_blocking_on_event_callback_does_not_block_the_caller(self):
         # DirectBackend calls _push synchronously from whichever thread is
         # draining openvpn's stdout (or the thread inside connect() itself).
-        # A callback that blocks -- the next task's on_event calls pywebview's
-        # window.evaluate_js, which can -- must never delay that thread, or
+        # A callback that blocks -- on_event writes to a client's event
+        # stream, and a socket can block -- must never delay that thread, or
         # the tunnel's own event pump freezes with it. _push must hand the
         # event to a queue and return immediately; a dedicated pump thread is
         # the only thing allowed to wait on the callback.
@@ -792,7 +793,7 @@ class SettingsTest(unittest.TestCase):
     def test_get_settings_never_raises_when_the_path_is_a_directory(self):
         # os.open()/open() on a directory raises IsADirectoryError -- a plain
         # OSError subclass -- and this must degrade exactly like a missing or
-        # malformed file, never escape as a traceback into the webview.
+        # malformed file, never escape as a traceback across the wire.
         os.makedirs(self.config_path)
         got = self._bridge().get_settings()
         self.assertTrue(got["ok"])

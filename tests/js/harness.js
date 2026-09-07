@@ -1,14 +1,27 @@
 "use strict";
 
-/* Loads catchfree/gui/web/*.js into a fake page and hands the test a handle on it.
+/* Loads catchfree/gui/web/app.js into a fake page and hands the test a handle
+ * on it.
  *
- * The scripts are plain <script> files, not modules -- deliberately: they load
- * from file:// inside a webview with no build step. So they are run in a
- * node:vm context whose global IS the window object, exactly as a browser
+ * The script is a plain <script> file, not a module -- deliberately: it is
+ * served as-is by catchfree/gui/server.py, with no build step. So it is run in
+ * a node:vm context whose global IS the window object, exactly as a browser
  * would. That has one useful consequence for testing: every top-level `var`
  * and `function` in app.js becomes a property of that context, so a test can
  * call render(), read ui, or drive requestConnect() directly, with no exports
  * added to the shipped file for the tests' benefit.
+ *
+ * WHAT STANDS IN FOR WHAT, because this is the whole reason the GUI moved off
+ * pywebview. There is no stand-in for bridge.py anywhere in this directory
+ * any more: the fixture that used to be one (mock-bridge.js) is deleted, and
+ * server.test.js runs this same app.js against the REAL Python server over a
+ * real socket. What the transport below stands in for is the SERVER, and only
+ * so that a test can do the two things a real server will not: hold a request
+ * open indefinitely (which is exactly what the daemon does for the 5-20
+ * seconds of a connect) and answer with a scripted snapshot. It speaks the
+ * server's wire contract -- POST /api/<method> with the token in a header,
+ * `data:` frames on /events -- and refuses anything the real one refuses, so
+ * a front end that only works against this one is a bug this file can see.
  */
 
 var fs = require("fs");
@@ -19,22 +32,196 @@ var dom = require("./dom.js");
 
 var WEB_DIR = path.join(__dirname, "..", "..", "catchfree", "gui", "web");
 
+// Must match catchfree/gui/server.py's TOKEN_HEADER.
+var TOKEN_HEADER = "X-Catchfree-Token";
+var TOKEN = "test-token";
+
 function readWeb(name) {
   return fs.readFileSync(path.join(WEB_DIR, name), "utf8");
 }
 
+/* The methods /api will dispatch, and how each one's JSON body maps onto the
+ * bridge object below. Mirrors GuiServer._build_api: a name that is not here
+ * is a 404, exactly as it is there, so app.js cannot come to depend on a
+ * method the server would refuse. */
+var API = {
+  snapshot: function (bridge) { return bridge.snapshot(); },
+  steps: function (bridge) { return bridge.steps(); },
+  status: function (bridge) { return bridge.status(); },
+  stats: function (bridge) { return bridge.stats(); },
+  fleet: function (bridge) { return bridge.fleet(); },
+  logs: function (bridge, body) { return bridge.logs(body.limit); },
+  connect: function (bridge, body) { return bridge.connect(body.device_id); },
+  disconnect: function (bridge) { return bridge.disconnect(); },
+  login: function (bridge, body) {
+    return bridge.login(body.account, body.user, body.password,
+                        body.sms_code, body.send_sms);
+  },
+  get_settings: function (bridge) { return bridge.get_settings(); },
+  set_settings: function (bridge, body) { return bridge.set_settings(body.patch); }
+};
+
+/* A readable stream shaped like the one fetch() hands back for /events:
+ * getReader().read() resolves with {done, value}, value being bytes. */
+function makeByteStream() {
+  var waiting = [];      // readers with nothing to read yet
+  var queued = [];       // chunks with nobody reading yet
+  var done = false;
+  var stream = {
+    push: function (text) {
+      var chunk = { done: false, value: Buffer.from(text, "utf8") };
+      if (waiting.length) { waiting.shift()(chunk); return; }
+      queued.push(chunk);
+    },
+    close: function () {
+      done = true;
+      while (waiting.length) { waiting.shift()({ done: true, value: undefined }); }
+    },
+    closed: function () { return done; },
+    reader: {
+      read: function () {
+        if (queued.length) { return Promise.resolve(queued.shift()); }
+        if (done) { return Promise.resolve({ done: true, value: undefined }); }
+        return new Promise(function (resolve) { waiting.push(resolve); });
+      }
+    }
+  };
+  return stream;
+}
+
+function jsonResponse(status, value) {
+  return {
+    ok: status >= 200 && status < 300,
+    status: status,
+    body: null,
+    json: function () { return Promise.resolve(value); }
+  };
+}
+
+/* fetch(), as catchfree/gui/server.py answers it.
+ *
+ * Every request is recorded, so a test can assert on what was actually sent
+ * -- above all that the token went in a header and the password went in the
+ * body. */
+function makeTransport(bridge, options) {
+  var transport = {
+    token: options.token,
+    requests: [],
+    streams: [],
+    streamOpens: 0,
+    eventsStatus: 200,      // set to 403 to refuse the stream
+    apiStatus: null         // set to a number to refuse every /api call
+  };
+
+  transport.lastStream = function () {
+    return transport.streams[transport.streams.length - 1] || null;
+  };
+
+  /* One SSE frame, as the server writes it. The tests' `app.emit` goes
+   * through here, so every event in this suite is parsed by app.js's own
+   * stream reader rather than handed to it as an object. */
+  transport.emit = function (event) {
+    var stream = transport.lastStream();
+    if (!stream || stream.closed()) { return false; }
+    stream.push("data: " + JSON.stringify(event) + "\n\n");
+    return true;
+  };
+
+  transport.ping = function () {
+    var stream = transport.lastStream();
+    if (stream) { stream.push(": ping\n\n"); }
+  };
+
+  transport.dropStream = function () {
+    var stream = transport.lastStream();
+    if (stream) { stream.close(); }
+  };
+
+  transport.fetch = function (url, init) {
+    init = init || {};
+    var headers = init.headers || {};
+    var record = { url: url, method: init.method || "GET", headers: headers,
+                   body: init.body, credentials: init.credentials };
+    transport.requests.push(record);
+
+    if (headers[TOKEN_HEADER] !== transport.token) {
+      // Exactly what the server does: no token, no answer, whatever else the
+      // request carried.
+      return Promise.resolve(jsonResponse(403, null));
+    }
+
+    if (url === "/events") {
+      transport.streamOpens++;
+      if (transport.eventsStatus !== 200) {
+        return Promise.resolve(jsonResponse(transport.eventsStatus, null));
+      }
+      var stream = makeByteStream();
+      transport.streams.push(stream);
+      stream.push(": open\n\n");
+      return Promise.resolve({
+        ok: true, status: 200,
+        body: { getReader: function () { return stream.reader; } },
+        json: function () { return Promise.reject(new Error("not json")); }
+      });
+    }
+
+    if (url.indexOf("/api/") !== 0) { return Promise.resolve(jsonResponse(404, null)); }
+    if (transport.apiStatus) {
+      return Promise.resolve(jsonResponse(transport.apiStatus, null));
+    }
+    var name = url.slice("/api/".length);
+    var call = API[name];
+    if (!call) { return Promise.resolve(jsonResponse(404, null)); }
+    var body = {};
+    try {
+      body = JSON.parse(init.body || "{}");
+    } catch (err) {
+      return Promise.resolve(jsonResponse(400, null));
+    }
+    // The bridge's answer settles the fetch, not the other way round: a
+    // method that never resolves is a request that never gets a response,
+    // which is the daemon during a connect.
+    return Promise.resolve(call(bridge, body)).then(function (value) {
+      return jsonResponse(200, value);
+    });
+  };
+
+  return transport;
+}
+
 /* Everything the DOM shim does not own: the handful of browser globals app.js
- * and mock-bridge.js reach for, plus the clock. */
-function makeWindow(doc, clock, search) {
-  search = search || "";
+ * reaches for, plus the clock and the transport. */
+function makeWindow(doc, clock, options) {
+  var search = options.search;
+  var storage = {};
   var win = {
     document: doc,
     devicePixelRatio: 1,
     navigator: { clipboard: { writeText: function (text) { win.__clipboard = text; return Promise.resolve(); } } },
-    // search is load-bearing, not decoration: ?mock=1 is the ONLY thing that
-    // loads the browser fixture, in app.js and in mock-bridge.js both.
-    location: { href: "file:///index.html" + search, protocol: "file:", search: search },
-    console: { log: function () {}, warn: function () {}, error: function () {} },
+    location: {
+      href: "http://127.0.0.1:1/" + search,
+      protocol: "http:", host: "127.0.0.1:1", pathname: "/", search: search
+    },
+    // Recorded, not just tolerated: taking the token out of the address bar
+    // is a security property, so a test has to be able to see it happen.
+    history: {
+      replaced: [],
+      replaceState: function (state, title, url) {
+        win.history.replaced.push(url);
+        win.location.search = "";
+        win.location.href = "http://127.0.0.1:1" + url;
+      }
+    },
+    sessionStorage: {
+      getItem: function (key) {
+        return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null;
+      },
+      setItem: function (key, value) { storage[key] = String(value); },
+      removeItem: function (key) { delete storage[key]; },
+      __data: storage
+    },
+    console: { log: function () {}, warn: function () {}, error: function (a, b) { win.__errors.push([a, b]); } },
+    __errors: [],
     getComputedStyle: function () {
       // No stylesheet is loaded here, so every custom property reads empty and
       // app.js's cssVar() falls back to "currentColor" -- which is the one
@@ -42,6 +229,9 @@ function makeWindow(doc, clock, search) {
       return { getPropertyValue: function () { return ""; } };
     },
     Event: dom.DomEvent,
+    // Node's own, injected: the vm context gets V8's built-ins but no web
+    // APIs, and app.js decodes the event stream with a TextDecoder.
+    TextDecoder: TextDecoder,
     setTimeout: function (fn, ms) { return clock.setTimeout(fn, ms); },
     clearTimeout: function (id) { clock.clear(id); },
     setInterval: function (fn, ms) { return clock.setInterval(fn, ms); },
@@ -69,12 +259,16 @@ function makeWindow(doc, clock, search) {
 
 /* A bridge whose every method is scriptable from the test: how long a call
  * takes to answer, what it answers with, and how many times it was asked.
+ * This is what the transport above dispatches /api to -- it stands in for a
+ * Python Bridge over a socket, not for the Bridge's logic, which is tested in
+ * Python (tests/test_gui_bridge.py).
  *
- * The important knob is `holdSnapshot`. Over the real daemon, snapshot() is
- * two blocking RPCs on ServiceBackend's single socket, and the daemon serves
- * one request per connection at a time -- so for the whole 5-20 s of a
- * connect() there is no answer at all. holdSnapshot(true) is that, exactly:
- * snapshot() returns a promise that does not settle until the test lets it.
+ * The important knob is `hold`. Over the real daemon, snapshot() is two
+ * blocking RPCs on ServiceBackend's single socket, and the daemon serves one
+ * request per connection at a time -- so for the whole 5-20 s of a connect()
+ * there is no answer at all. hold() is that, exactly: snapshot() returns a
+ * promise that does not settle until the test lets it, and so the HTTP
+ * request does not answer either.
  */
 function makeBridge(options) {
   options = options || {};
@@ -99,6 +293,8 @@ function makeBridge(options) {
       // give up on a gateway that is not answering.
       return new Promise(function (resolve) { heldStats.push(resolve); });
     },
+    status: function () { return Promise.resolve({ ok: true, result: null }); },
+    fleet: function () { return Promise.resolve({ ok: true, rows: [] }); },
     connect: function (id) {
       bridge.calls.connect++;
       bridge.connectedId = id;
@@ -108,7 +304,12 @@ function makeBridge(options) {
       bridge.calls.disconnect++;
       return Promise.resolve(bridge.disconnectResult || { ok: true });
     },
-    login: function () { bridge.calls.login++; return Promise.resolve(bridge.loginResult || { ok: true }); },
+    login: function (account, user, password, smsCode, sendSms) {
+      bridge.calls.login++;
+      bridge.lastLogin = { account: account, user: user, password: password,
+                           smsCode: smsCode, sendSms: sendSms };
+      return Promise.resolve(bridge.loginResult || { ok: true });
+    },
     get_settings: function () { return Promise.resolve({ ok: true, settings: bridge.settings || {} }); },
     set_settings: function (patch) { bridge.savedSettings = patch; return Promise.resolve({ ok: true, settings: patch }); },
 
@@ -191,77 +392,59 @@ function event(step, status, message, detail) {
 
 /* Drains the microtask queue. Every bridge call in app.js is a promise chain
  * several links long, and setImmediate is a macrotask: scheduling one and
- * waiting for it guarantees every microtask queued before it has run. Twice,
- * because a then() can queue another then(). */
+ * waiting for it guarantees every microtask queued before it has run. Several
+ * times over, because a then() can queue another then() -- and an event now
+ * arrives through the stream reader, which is two more links again. */
 function flush() {
-  return new Promise(function (resolve) { setImmediate(resolve); })
-    .then(function () { return new Promise(function (resolve) { setImmediate(resolve); }); })
-    .then(function () { return new Promise(function (resolve) { setImmediate(resolve); }); });
+  var chain = Promise.resolve();
+  for (var i = 0; i < 6; i++) {
+    chain = chain.then(function () {
+      return new Promise(function (resolve) { setImmediate(resolve); });
+    });
+  }
+  return chain;
 }
 
-/* Builds the page, runs the scripts, and starts the app the way a browser
- * would (DOMContentLoaded). Returns everything a test needs to poke at it.
+/* Builds the page, runs app.js, and starts it the way a browser would
+ * (DOMContentLoaded). Returns everything a test needs to poke at it.
  *
- *   options.search  -- the URL's query string, e.g. "?mock=1". Empty by
- *                      default, which is what a pywebview window has.
- *   options.bridge  -- installed as window.catchfree before any script runs,
- *                      standing in for a host that had one ready.
- *   options.scripts -- which of catchfree/gui/web's scripts to run. By
- *                      default: whichever ones index.html itself references,
- *                      read out of the parsed markup rather than hard-coded
- *                      here. That is deliberate. index.html used to load
- *                      mock-bridge.js ahead of app.js, and a harness with
- *                      ["app.js"] written into it could not have seen that --
- *                      it would have been testing a page nobody ships.
+ *   options.bridge    -- what /api dispatches to (see makeBridge)
+ *   options.token     -- the capability token the transport will accept
+ *   options.search    -- the URL's query string; defaults to "?t=<token>",
+ *                        which is how the server opens the browser
+ *   options.transport -- a ready-made transport, to share one across loads
+ *   options.start     -- false to stop before DOMContentLoaded
  */
-function scriptsIn(doc) {
-  return doc.querySelectorAll("script").map(function (element) {
-    return element.getAttribute("src");
-  }).filter(Boolean);
-}
-
 function load(options) {
   options = options || {};
+  var token = options.token === undefined ? TOKEN : options.token;
+  var bridge = options.bridge || makeBridge({ snapshot: snapshot() });
+  var search = options.search === undefined
+    ? (token ? "?t=" + token : "") : options.search;
+
   var doc = dom.makeDocument(readWeb("index.html"));
   var clock = new dom.Clock();
-  var win = makeWindow(doc, clock, options.search);
+  var win = makeWindow(doc, clock, { search: search });
+  var transport = options.transport || makeTransport(bridge, { token: TOKEN });
+  win.fetch = transport.fetch;
   vm.createContext(win);
 
-  /* What the browser does with a <script src> app.js appends to the head:
-   * fetch it from the same directory and run it in this page's context.
-   * Only the web directory's own files are reachable, and only by base name. */
-  doc.loadScript = function (element) {
-    var src = path.basename(String(element.getAttribute("src")));
-    vm.runInContext(readWeb(src), win, { filename: src });
-  };
-
-  if (options.bridge) { win.catchfree = options.bridge; }
-  var scripts = options.scripts || scriptsIn(doc);
-  scripts.forEach(function (name) {
-    vm.runInContext(readWeb(name), win, { filename: name });
-  });
+  vm.runInContext(readWeb("app.js"), win, { filename: "app.js" });
 
   var app = {
     win: win,
     doc: doc,
     clock: clock,
-    bridge: options.bridge || win.catchfree,
+    bridge: bridge,
+    transport: transport,
     el: function (id) { return doc.getElementById(id); },
     text: function (id) { var found = doc.getElementById(id); return found ? found.textContent : null; },
     all: function (selector) { return doc.querySelectorAll(selector); },
     one: function (selector) { return doc.querySelector(selector); },
-    emit: function (evt) { win.catchfreeEvent(evt); },
+    /* One event, delivered the way the daemon delivers one: as an SSE frame
+     * on the open /events stream, parsed by app.js itself. */
+    emit: function (evt) { return transport.emit(evt); },
     flush: flush,
-    /* pywebview, arriving late -- which is the only way it ever arrives. The
-     * api object is published on window.pywebview and announced with
-     * "pywebviewready" some time AFTER the page's own scripts have run and
-     * DOMContentLoaded has fired. Everything about the bridge handover that
-     * is worth testing is downstream of that ordering. */
-    pywebviewReady: function (api) {
-      win.pywebview = { api: api };
-      win.dispatchEvent(new dom.DomEvent("pywebviewready", { bubbles: false }));
-      return flush();
-    },
     /* The card as three plain strings, which is all any assertion here needs:
      * what kind of card it is, its headline, and the step counter. */
     card: function () {
@@ -295,6 +478,9 @@ function load(options) {
 
 module.exports = {
   STEPS: STEPS,
+  makeWindow: makeWindow,
+  TOKEN: TOKEN,
+  TOKEN_HEADER: TOKEN_HEADER,
   WEB_DIR: WEB_DIR,
   device: device,
   event: event,
@@ -303,6 +489,7 @@ module.exports = {
   idleStatus: idleStatus,
   load: load,
   makeBridge: makeBridge,
+  makeTransport: makeTransport,
   readWeb: readWeb,
   snapshot: snapshot
 };

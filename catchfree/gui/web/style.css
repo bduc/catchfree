@@ -133,8 +133,9 @@ h1, h2, h3, p, dl, dd, pre, figure { margin: 0; }
 
 ::selection { background: var(--surface-2); }
 
-/* Thin, token-coloured scrollbars. Both syntaxes: WebKitGTK is what pywebview
- * renders with on Linux, and it has only recently grown the standard one. */
+/* Thin, token-coloured scrollbars. Both syntaxes, because this page is opened
+ * in whatever browser the user has: the standard property is recent, and the
+ * -webkit- one is what older Chromium and every WebKit build still read. */
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
