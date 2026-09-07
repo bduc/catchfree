@@ -551,13 +551,19 @@ class GuiServer:
 
     def __init__(self, backend, host=HOST, port=0, token=None,
                  idle_timeout=IDLE_TIMEOUT, heartbeat=HEARTBEAT,
-                 account=None, user=None):
+                 account=None, user=None, persistent=False):
         # Fresh on every launch and never written to disk. 32 bytes of
         # os.urandom, URL-safe, which is what makes it something an attacker
         # cannot guess in the lifetime of one GUI session.
         self.token = token or secrets.token_urlsafe(32)
         self.heartbeat = heartbeat
         self._idle_timeout = idle_timeout
+        # `catchfree gui --daemon`'s only behavioural difference from the
+        # default: see drop_stream, the one place this is read. Everything
+        # else about persistence -- detaching, the URL file, SIGTERM -- is
+        # cli.py's concern; this class only needs to know not to time itself
+        # out when nobody happens to be watching at the moment.
+        self._persistent = persistent
         self._lock = threading.Lock()
         self._streams = []
         self._idle_timer = None
@@ -712,11 +718,18 @@ class GuiServer:
         return stream
 
     def drop_stream(self, stream):
-        """Unregister a stream; start the countdown if it was the last one."""
+        """Unregister a stream; start the countdown if it was the last one.
+
+        Not for a persistent server: `--daemon` exists precisely so a
+        forgotten -- or simply closed -- tab does not take the server down
+        with it. Everything else about the countdown (why it exists at all,
+        why it is not zero) is unchanged and still applies to the default,
+        non-persistent case; see IDLE_TIMEOUT.
+        """
         with self._lock:
             if stream in self._streams:
                 self._streams.remove(stream)
-            if self._streams or self._stopping:
+            if self._streams or self._stopping or self._persistent:
                 return
             timer = threading.Timer(self._idle_timeout, self._exit_if_idle)
             timer.daemon = True
@@ -768,12 +781,24 @@ def _echo(text):
 
 
 def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
-        account=None, user=None, password=None, sms_code=None, send_sms=False):
+        account=None, user=None, password=None, sms_code=None, send_sms=False,
+        persistent=False, ready=None):
     """Serve the GUI against `backend` until the last tab closes, or Ctrl-C.
 
     Returns 0. Never raises for an ordinary shutdown: Ctrl-C is a way out,
     not an error, and a browser that refuses to open is a message, not a
     traceback.
+
+    persistent/ready exist for `catchfree gui --daemon` only and change
+    nothing about the default call (persistent=False, ready=None): the
+    server is built with GuiServer's own `persistent` (see its docstring --
+    this is the one behavioural difference, the idle-exit rule), and `ready`,
+    when given, is called with the started server right after start() and
+    before anything is printed or a browser is considered -- which is
+    exactly where cli.py hooks in the fork/pipe/URL-file machinery that
+    turns this ordinary, blocking call into a detached one from the outside.
+    This function itself never forks, backgrounds, or touches a signal
+    handler; it does not need to know it is being run that way.
 
     account/user/password mirror what every other subcommand already does
     with cli.py's load_credentials()/resolve_credentials() -- cmd_gui passes
@@ -794,7 +819,8 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
     would carry anyway. It is not a Talk2M credential -- it authorises
     talking to this one process, for as long as it runs.
     """
-    server = GuiServer(backend, host=host, port=port, account=account, user=user)
+    server = GuiServer(backend, host=host, port=port, account=account, user=user,
+                       persistent=persistent)
     try:
         if account and user and password:
             # Before start(): the listening socket already exists (GuiServer
@@ -804,6 +830,8 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
             server.bridge.startup_login(account, user, password,
                                         sms_code=sms_code, send_sms=send_sms)
         server.start()
+        if ready is not None:
+            ready(server)
         # Printed BEFORE the browser is asked to open, so the URL is on
         # screen even if that call hangs or fails.
         echo("catchfree gui: %s" % server.url)

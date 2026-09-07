@@ -605,6 +605,110 @@ class LifetimeTests(unittest.TestCase):
         server.close()          # must not hang waiting for a serve_forever loop
 
 
+# -- persistent mode: the one thing `catchfree gui --daemon` needs from this
+# module. Everything else it needs (the URL file, the fork, SIGTERM) lives
+# in cli.py and is exercised there (tests/test_cli.py, tests/test_gui_daemon.py);
+# this only has to prove the idle-exit rule really is optional.
+
+class PersistentTests(unittest.TestCase):
+    def test_a_persistent_server_ignores_the_idle_timeout(self):
+        backend = FakeBackend()
+        backend.login("demo-account", "demo-user", "demo")
+        server = gui_server.GuiServer(backend, idle_timeout=0.1, heartbeat=0.05,
+                                      persistent=True)
+        server.start()
+        self.addCleanup(server.close)
+        status, _headers, buffered, sock = _request(
+            server, "GET", "/events", token=server.token, read_all=False)
+        self.assertEqual(status, 200)
+        buffered.close()
+        sock.close()
+        # Long past idle_timeout: a non-persistent server would be gone by now
+        # (see LifetimeTests.test_the_server_exits_when_the_last_client_goes_away).
+        time.sleep(0.4)
+        self.assertEqual(_api(server, "snapshot").status, 200)
+
+    def test_a_persistent_server_still_stops_when_told_to(self):
+        backend = FakeBackend()
+        backend.login("demo-account", "demo-user", "demo")
+        server = gui_server.GuiServer(backend, idle_timeout=0.1, heartbeat=0.05,
+                                      persistent=True)
+        server.start()
+        stopped = threading.Thread(target=server.wait)
+        stopped.start()
+        time.sleep(0.2)
+        self.assertTrue(stopped.is_alive(), "persistent must not self-exit")
+        server.stop()
+        stopped.join(timeout=10)
+        self.assertFalse(stopped.is_alive(), "stop() must still work on a persistent server")
+        server.close()
+
+    def test_the_default_is_not_persistent(self):
+        server = gui_server.GuiServer(FakeBackend())
+        self.assertFalse(server._persistent)
+        server.close()
+
+
+# -- run()'s persistent/ready hooks, which cli.py's --daemon uses -----------
+
+class RunPersistentTests(unittest.TestCase):
+    def test_ready_is_called_after_start_and_before_the_browser(self):
+        from unittest import mock
+
+        order = []
+
+        def opens(_url):
+            order.append("browser")
+
+        def ready(server):
+            order.append("ready")
+            # The server really is serving by now.
+            self.assertEqual(_api(server, "snapshot").status, 200)
+            server.stop()
+
+        with mock.patch.object(gui_server.webbrowser, "open", opens):
+            code = gui_server.run(FakeBackend(), persistent=True, ready=ready,
+                                  open_browser=True, echo=lambda _line: None)
+        self.assertEqual(code, 0)
+        self.assertEqual(order, ["ready", "browser"])
+
+    def test_a_persistent_run_does_not_exit_when_a_client_leaves(self):
+        holder = {}
+
+        def ready(server):
+            holder["server"] = server
+            status, _headers, buffered, sock = _request(
+                server, "GET", "/events", token=server.token, read_all=False)
+            self.assertEqual(status, 200)
+            buffered.close()
+            sock.close()
+
+            def stop_soon():
+                time.sleep(0.3)
+                server.stop()
+            threading.Thread(target=stop_soon, daemon=True).start()
+
+        code = gui_server.run(FakeBackend(), persistent=True, ready=ready,
+                              open_browser=False, echo=lambda _line: None)
+        self.assertEqual(code, 0)
+
+    def test_the_default_call_is_still_not_persistent(self):
+        from unittest import mock
+
+        captured = {}
+        real_init = gui_server.GuiServer.__init__
+
+        def capture(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            captured["persistent"] = self._persistent
+
+        with mock.patch.object(gui_server.GuiServer, "__init__", capture), \
+             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
+            gui_server.run(FakeBackend(), echo=lambda _line: None)
+        self.assertFalse(captured["persistent"])
+
+
 # -- run(): what `catchfree gui` actually calls -----------------------------
 
 class RunTests(unittest.TestCase):

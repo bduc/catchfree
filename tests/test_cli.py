@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -892,6 +893,164 @@ class GuiCredentialTests(unittest.TestCase):
         self.assertIsInstance(run.call_args.args[0], FakeBackend)
         self.assertEqual(run.call_args.kwargs["account"], "Acme")
         self.assertEqual(run.call_args.kwargs["password"], "distinctive-pw-2")
+
+
+class GuiDaemonModeTests(unittest.TestCase):
+    """`--daemon`/`--open`/`--stop`'s wiring in cli.py.
+
+    Real fork()/setsid()/SIGTERM against a real subprocess is covered end to
+    end in tests/test_gui_daemon.py; this file mocks catchfree.gui.urlfile
+    (and os.fork/os.kill/webbrowser.open where a scenario needs them) so it
+    can check cmd_gui's own logic -- the refusals, the messages, what talks
+    to what -- the same way GuiSubcommandTests above does for the default
+    path, without ever actually forking, signalling a process or touching a
+    filesystem.
+    """
+
+    def _argv(self, sub_args):
+        return ["--credentials", "/nonexistent/catchfree.json", "gui", *sub_args]
+
+    def test_the_three_flags_are_registered_and_default_to_false(self):
+        args = cli.build_parser().parse_args(["gui"])
+        self.assertFalse(args.daemon)
+        self.assertFalse(args.open)
+        self.assertFalse(args.stop)
+
+    def test_daemon_open_and_stop_are_mutually_exclusive(self):
+        parser = cli.build_parser()
+        for combo in (["--daemon", "--open"], ["--daemon", "--stop"],
+                     ["--open", "--stop"], ["--daemon", "--open", "--stop"]):
+            with self.assertRaises(SystemExit):
+                with redirect_stderr(io.StringIO()):
+                    parser.parse_args(["gui", *combo])
+
+    def test_daemon_and_no_browser_may_be_combined(self):
+        args = cli.build_parser().parse_args(["gui", "--daemon", "--no-browser"])
+        self.assertTrue(args.daemon)
+        self.assertTrue(args.no_browser)
+
+    # -- --daemon: refused before anything is forked ------------------------
+
+    def test_daemon_refuses_when_a_server_is_already_published(self):
+        with mock.patch("catchfree.gui.urlfile.find_running",
+                        return_value={"origin": "http://127.0.0.1:4242",
+                                      "token": "t", "pid": 4242}), \
+             mock.patch.object(cli.os, "fork",
+                               side_effect=AssertionError("must not fork")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(self._argv(["--daemon", "--no-browser"]))
+        self.assertEqual(code, 1)
+        self.assertIn("already running", err.getvalue())
+        self.assertIn("127.0.0.1:4242", err.getvalue())
+        self.assertIn("--stop", err.getvalue())
+
+    def test_daemon_refuses_the_same_way_the_foreground_path_does(self):
+        # _resolve_gui_backend's refusals (--backend direct here) are shared
+        # code; this just proves --daemon actually reaches it, and before
+        # any fork.
+        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+             mock.patch.object(cli.os, "fork",
+                               side_effect=AssertionError("must not fork")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent/catchfree.json",
+                             "--backend", "direct", "gui", "--daemon"])
+        self.assertEqual(code, 1)
+        self.assertIn("privileged", err.getvalue())
+
+    def test_daemon_refuses_outright_with_no_fork_on_the_platform(self):
+        # cmd_gui_daemon's own platform gate (`hasattr(os, "fork")`), forced
+        # False without touching the real os.fork -- this process's test
+        # runner, and every other test in it, still needs a working one.
+        real_hasattr = cli.hasattr if hasattr(cli, "hasattr") else hasattr
+
+        def no_fork(obj, name):
+            if obj is cli.os and name == "fork":
+                return False
+            return real_hasattr(obj, name)
+
+        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+             mock.patch.object(cli, "hasattr", no_fork, create=True), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(self._argv(["--daemon", "--no-browser"]))
+        self.assertEqual(code, 1)
+        self.assertIn("fork", err.getvalue())
+
+    # -- --open ---------------------------------------------------------
+
+    def test_open_says_so_and_starts_nothing_when_no_server_is_published(self):
+        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+             mock.patch.object(cli, "webbrowser") as browser, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(self._argv(["--open"]))
+        self.assertEqual(code, 1)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+        self.assertIn("--daemon", err.getvalue())
+        browser.open.assert_not_called()
+
+    def test_open_opens_the_browser_at_the_published_url(self):
+        with mock.patch("catchfree.gui.urlfile.find_running",
+                        return_value={"origin": "http://127.0.0.1:9", "token": "tok9",
+                                      "pid": 1}), \
+             mock.patch.object(cli, "webbrowser") as browser, \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(self._argv(["--open"]))
+        self.assertEqual(code, 0)
+        browser.open.assert_called_once_with("http://127.0.0.1:9/?t=tok9")
+        self.assertIn("http://127.0.0.1:9", out.getvalue())
+
+    def test_open_no_browser_prints_the_url_without_opening_one(self):
+        with mock.patch("catchfree.gui.urlfile.find_running",
+                        return_value={"origin": "http://127.0.0.1:9", "token": "tok9",
+                                      "pid": 1}), \
+             mock.patch.object(cli, "webbrowser") as browser, \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(self._argv(["--open", "--no-browser"]))
+        self.assertEqual(code, 0)
+        browser.open.assert_not_called()
+        self.assertIn("http://127.0.0.1:9", out.getvalue())
+
+    # -- --stop ---------------------------------------------------------
+
+    def test_stop_says_nothing_running_when_nothing_is_published(self):
+        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+             mock.patch.object(cli.os, "kill",
+                               side_effect=AssertionError("nothing to signal")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(self._argv(["--stop"]))
+        self.assertEqual(code, 0)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+
+    def test_stop_signals_sigterm_and_confirms_once_the_pid_is_gone(self):
+        kills = []
+
+        def fake_kill(pid, sig):
+            kills.append((pid, sig))
+            if sig == 0 and len(kills) > 1:
+                raise ProcessLookupError()
+
+        with mock.patch("catchfree.gui.urlfile.find_running",
+                        return_value={"origin": "http://127.0.0.1:9", "token": "t",
+                                      "pid": 4242}), \
+             mock.patch("catchfree.gui.urlfile.remove") as remove, \
+             mock.patch.object(cli.os, "kill", side_effect=fake_kill), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(self._argv(["--stop"]))
+        self.assertEqual(code, 0)
+        self.assertIn("stopped", out.getvalue())
+        self.assertEqual(kills[0], (4242, signal.SIGTERM))
+        remove.assert_called_once()
+
+    def test_stop_cleans_up_a_file_whose_pid_is_already_gone(self):
+        with mock.patch("catchfree.gui.urlfile.find_running",
+                        return_value={"origin": "http://127.0.0.1:9", "token": "t",
+                                      "pid": 4242}), \
+             mock.patch("catchfree.gui.urlfile.remove") as remove, \
+             mock.patch.object(cli.os, "kill", side_effect=ProcessLookupError), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(self._argv(["--stop"]))
+        self.assertEqual(code, 0)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+        remove.assert_called_once()
 
 
 class ImportBoundaryTests(unittest.TestCase):
