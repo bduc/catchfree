@@ -1496,6 +1496,77 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TableFitsTheTerminalTests(unittest.TestCase):
+    """A table wider than the terminal wraps, and a wrapped row looks exactly
+    like a misaligned one -- the complaint the measured layout was meant to
+    end. Eight columns do not fit 80 characters, so it shrinks what can be
+    shrunk and then drops whole columns in a stated order."""
+
+    HEADER = ("id", "name", "vpn ip", "lan", "firmware", "status", "last seen", "held by")
+    ROWS = [
+        (4211, "VerlinAtelierNord", "10.219.12.148", "10.28.70.0/24",
+         "14.6s1", "online", "3 minutes ago", "you"),
+        (4098, "Boulangerie Prevot Ostiches", "-", "192.168.111.0/24",
+         "!13.2s0", "offline", "6 days ago", "Jan Peeters"),
+    ]
+
+    def render(self, width):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            lines = list(cli.format_table(self.HEADER, self.ROWS, right={0},
+                                          width=width, elastic=(1, 7),
+                                          expendable=(2, 4, 7, 6)))
+        return lines, err.getvalue()
+
+    def test_it_fits_every_width(self):
+        for width in (120, 100, 90, 80, 70, 60):
+            lines, _ = self.render(width)
+            self.assertLessEqual(max(len(l) for l in lines), width,
+                                 "overflowed at %d columns" % width)
+
+    def test_nothing_is_dropped_while_shrinking_still_fits(self):
+        # Dropping a column that a few characters off a long name would have
+        # saved throws away data for nothing.
+        lines, note = self.render(100)
+        self.assertEqual(note, "")
+        self.assertIn("held by", lines[0])
+
+    def test_a_hidden_column_is_announced(self):
+        _lines, note = self.render(60)
+        self.assertIn("hidden", note)
+        self.assertIn("vpn ip", note)
+
+    def test_the_note_goes_to_stderr_so_stdout_stays_parseable(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            list(cli.format_table(self.HEADER, self.ROWS, right={0}, width=60,
+                                  elastic=(1, 7), expendable=(2, 4, 7, 6)))
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("hidden", err.getvalue())
+
+    def test_name_and_status_and_lan_are_never_dropped(self):
+        lines, _ = self.render(40)
+        self.assertIn("name", lines[0])
+        self.assertIn("status", lines[0])
+        self.assertIn("lan", lines[0])
+
+    def test_a_shortened_value_is_visibly_shortened(self):
+        lines, _ = self.render(60)
+        self.assertTrue(any("\u2026" in line for line in lines),
+                        "a cut value must not look like a short one")
+
+    def test_a_pipe_is_never_truncated(self):
+        # width=None is what table_width() returns when stdout is not a tty.
+        lines = list(cli.format_table(self.HEADER, self.ROWS, right={0},
+                                      width=None, elastic=(1, 7),
+                                      expendable=(2, 4, 7, 6)))
+        joined = "\n".join(lines)
+        self.assertIn("Boulangerie Prevot Ostiches", joined)
+        self.assertIn("10.219.12.148", joined)
+        self.assertNotIn("\u2026", joined)
+
+
 class CellFlatteningTests(unittest.TestCase):
     """A cell has to draw at the width it was measured at.
 

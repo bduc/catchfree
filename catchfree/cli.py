@@ -5,6 +5,7 @@ import datetime
 import ipaddress
 import json
 import os
+import shutil
 import signal
 import ssl
 import subprocess
@@ -352,7 +353,96 @@ def _cell(value):
     return " ".join(text.split())
 
 
-def format_table(header, rows, right=()):
+def table_width():
+    """How many columns there are to draw into, or None when it does not matter.
+
+    None when stdout is not a terminal. A table going into a pipe, a file or
+    `grep` must be complete -- truncating there would corrupt data on its way
+    somewhere else, and nothing is going to wrap it. COLUMNS is honoured by
+    get_terminal_size(), which is what makes this testable without a tty.
+    """
+    if not sys.stdout.isatty():
+        return None
+    return shutil.get_terminal_size((80, 24)).columns
+
+
+def fit_columns(header, cells, width, elastic, floor=8):
+    """Shrink the elastic columns until the table fits `width`. -> widths.
+
+    Measuring the columns from the data made every row align with every other
+    row, which is right, and then the fleet grew a firmware, a last seen and a
+    held-by column and the whole table grew past the terminal. Every line then
+    wraps, and a wrapped line looks exactly like a misaligned one -- the same
+    complaint the measuring was supposed to have fixed.
+
+    Only `elastic` columns give way, longest first, and never below `floor`:
+    a name is prose and survives losing its tail, while an address, a version
+    or a status word is either complete or useless. Truncated text ends in a
+    single-character ellipsis so a shortened value is never mistaken for a
+    short one.
+    """
+    widths = [len(title) for title in header]
+    for row in cells:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+    if width is None:
+        return widths
+
+    def total():
+        return sum(widths) + len(widths) - 1        # one space between columns
+
+    while total() > width:
+        # Take from whichever elastic column is currently widest; that keeps
+        # two long columns shrinking together instead of one collapsing to
+        # the floor while the other keeps its full width.
+        candidates = [i for i in elastic if widths[i] > floor]
+        if not candidates:
+            return widths                            # nothing left to give
+        widest = max(candidates, key=lambda i: widths[i])
+        widths[widest] -= 1
+    return widths
+
+
+def drop_columns(header, cells, width, elastic, expendable):
+    """Remove whole columns, least useful first, until the rest can fit.
+
+    Shrinking the elastic columns is the first answer, but there is a width
+    below which eight columns simply do not go: everything except a name is
+    an address, a version or a status word, none of which survives being cut
+    in half. Wrapping is not an option either -- a wrapped row is exactly the
+    "wobbly table" this whole layout exists to avoid.
+
+    So below that point, columns are dropped whole and in a stated order,
+    rather than every column being squeezed into uselessness together.
+    Returns (header, cells, elastic, dropped-titles).
+    """
+    keep = list(range(len(header)))
+    dropped = []
+
+    def fits(keep):
+        # Ask what the layout would be AFTER shrinking, not before: dropping
+        # a column that a few characters off a long name would have saved
+        # throws away data for nothing.
+        sub_elastic = tuple(keep.index(i) for i in elastic if i in keep)
+        widths = fit_columns([header[i] for i in keep],
+                             [[row[i] for i in keep] for row in cells],
+                             width, sub_elastic)
+        return sum(widths) + len(widths) - 1 <= width
+
+    for index in expendable:
+        if fits(keep):
+            break
+        if index not in keep:
+            continue
+        keep.remove(index)
+        dropped.append(header[index])
+    header = tuple(header[i] for i in keep)
+    cells = [[row[i] for i in keep] for row in cells]
+    elastic = tuple(keep.index(i) for i in elastic if i in keep)
+    return header, cells, elastic, dropped
+
+
+def format_table(header, rows, right=(), width=False, elastic=(), expendable=()):
     """Lay a table out to fit its own contents. Yields finished lines.
 
     Fixed widths were the whole problem: every column was sized for what the
@@ -370,18 +460,36 @@ def format_table(header, rows, right=()):
     Every cell is flattened first -- see `_cell`. Measuring is only half of
     staying aligned; the other half is that what was measured is what the
     terminal actually draws.
+
+    `width` is the number of columns available: pass False to measure the
+    terminal (and to leave a table that is going into a pipe untouched), None
+    never to shrink, or an integer to fix it. `elastic` names the columns
+    allowed to give way when it does not fit -- see `fit_columns`.
     """
     cells = [[_cell(value) for value in row] for row in rows]
-    widths = [len(title) for title in header]
-    for row in cells:
-        for index, value in enumerate(row):
-            widths[index] = max(widths[index], len(value))
+    if width is False:
+        width = table_width()
+    if width is not None and expendable:
+        header, cells, elastic, dropped = drop_columns(
+            header, cells, width, elastic, expendable)
+        if dropped:
+            # Say what is not being shown. A column that silently vanishes on
+            # a narrow terminal is a listing quietly lying about the fleet.
+            print("note: %s hidden -- widen the terminal, or pipe this to see "
+                  "every column" % ", ".join(dropped), file=sys.stderr)
+    right = {index for index in right if index < len(header)}
+    widths = fit_columns(header, cells, width, elastic)
+
+    def clip(value, limit):
+        # One character of ellipsis, so a value that was cut is visibly cut.
+        return value if len(value) <= limit else value[:limit - 1] + "…"
 
     def lay_out(row):
         parts = []
         for index, value in enumerate(row):
+            value = clip(value, widths[index])
             if index == len(row) - 1:
-                parts.append(value)
+                parts.append(value)          # never padded: no trailing space
             elif index in right:
                 parts.append(value.rjust(widths[index]))
             else:
@@ -421,7 +529,22 @@ def cmd_list(backend, args):
              format_last_seen(row.get("lastSeen")),
              format_holders(row))
             for row in fleet]
-    for line in format_table(header, rows, right={0}):
+    # Only name (1) and held by (7) may give way when the terminal is narrow.
+    # A name is prose and still identifies the site once shortened; a person's
+    # name likewise. Everything else is an address, a version or a status word
+    # -- values that are either complete or misleading, never usefully partial.
+    # Only name (1) and held by (7) may give way when the terminal is narrow.
+    # A name is prose and still identifies the site once shortened; a person's
+    # name likewise. Everything else is an address, a version or a status word
+    # -- values that are either complete or misleading, never usefully partial.
+    #
+    # Below the width where shrinking those two is enough, whole columns go,
+    # in this order: vpn ip first (it is "-" for every device but the one
+    # connected), then firmware, then held by, then last seen. Never name,
+    # status or lan -- what the site is called, whether it can be reached,
+    # and which network you would land on are the reasons to run this at all.
+    for line in format_table(header, rows, right={0}, elastic=(1, 7),
+                             expendable=(2, 4, 7, 6)):
         print(line)
     # The one command that already has fleet rows in hand -- see
     # warn_stale_service's own docstring for why that matters: a missing key
