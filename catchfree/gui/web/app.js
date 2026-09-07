@@ -35,6 +35,8 @@ var ui = {
   snapshot: null,   // the last snapshot(), verbatim
   steps: [],        // the connect steps, from the bridge -- never a literal here
   filter: "",       // the search box, lowercased
+  fleetFilter: "all",  // the fleet chip: "all" | "online" | "offline" | "connected"
+  fleetSort: "name",   // the fleet sort: "name" | "lastSeen"
   logs: [],         // events, oldest first, capped
   logSource: "all",
   // Two different things, deliberately kept apart: `selected` is the
@@ -1273,12 +1275,185 @@ function matches(row, filter) {
   return false;
 }
 
-/* The filtered view every render, keyboard move and the perf harness all
- * share -- one definition of "what's on screen right now", so a selection
- * index computed here can never disagree with what renderFleet() drew. */
+/* The device id of the tunnel THIS session holds, or null. The only correct
+ * source of "which row is green" and "which row is the one Connected chip
+ * always includes" -- never a row's own vpnIp (see fleetRow()'s own comment:
+ * Talk2M fills that in for devices we have no tunnel to at all) and never
+ * status.device alone without checking state, which stays populated for a
+ * beat after a connect has already unwound (see renderCard()'s ui.lastDevice). */
+function connectedDeviceId(s) {
+  if (!s || s.state !== "connected") { return null; }
+  return (s.status && s.status.device) ? s.status.device.id : null;
+}
+
+/* The four fleet chips. "Offline" is deliberately connectBlocked(): the chip
+ * promises "cannot be reached now", and that is already the exact rule the
+ * row's own Connect button refuses on -- offline (Talk2M cannot see it) and
+ * disabled (Talk2M turned it off) both fail every connect attempt, so both
+ * belong here. "waking" and "approval" are mid-transition, not unreachable,
+ * and "unknown" is "we were not told", not "no" -- none of the three is a
+ * claim this chip can honestly make, so they stay out of it and show only
+ * under All. Nothing is ever invisible for it: All always includes them. */
+function chipMatches(row, filterMode, connectedId) {
+  if (filterMode === "online") { return row.status === "online"; }
+  if (filterMode === "offline") { return connectBlocked(row.status); }
+  if (filterMode === "connected") { return isHeldRow(row, connectedId); }
+  return true;   // "all"
+}
+
+/* The Connected chip's own membership test: the device THIS session holds,
+ * union whatever DeviceConnectionInfo.connectedUserIds says is held by
+ * anyone at all. Never invented -- see heldByOther() below for the same rule
+ * applied to what a row is allowed to SAY about it. */
+function isHeldRow(row, connectedId) {
+  if (connectedId != null && String(row.id) === String(connectedId)) { return true; }
+  return !!(row.connectedUsers && row.connectedUsers.length);
+}
+
+/* True only when SOMEONE ELSE is holding this device's tunnel right now --
+ * never the device this session itself holds (that is not "another user"),
+ * and never guessed: connectedUsers is Talk2M's own DeviceConnectionInfo
+ * field (see backend.py's _connected_users()), and this is nothing more than
+ * "is it non-empty and not ours". connectDevice is exclusive per Talk2M user,
+ * so this is the one fact that has to be said out loud before someone
+ * connects here and knocks that person off. */
+function heldByOther(row, connectedId) {
+  if (connectedId != null && String(row.id) === String(connectedId)) { return false; }
+  return !!(row.connectedUsers && row.connectedUsers.length);
+}
+
+/* Most-recent-first, unknown last. Stable (ES2019 guarantees Array#sort is),
+ * so rows with no lastSeen -- or when sorting by name at all -- keep the
+ * order they arrived in, which is already alphabetical: fleet_rows() sorts
+ * by name server-side, and this never reorders anything unless asked to. */
+function sortRows(rows, sortMode) {
+  if (sortMode !== "lastSeen") { return rows; }
+  var withTime = rows.map(function (row) {
+    return { row: row, ms: row.lastSeen ? parseLastSeen(row.lastSeen) : null };
+  });
+  withTime.sort(function (a, b) {
+    if (a.ms !== null && b.ms !== null) { return b.ms - a.ms; }
+    if ((a.ms !== null) !== (b.ms !== null)) { return a.ms !== null ? -1 : 1; }
+    return 0;
+  });
+  return withTime.map(function (entry) { return entry.row; });
+}
+
+/* The filtered, sorted view every render, keyboard move and the perf harness
+ * all share -- one definition of "what's on screen right now", so a
+ * selection index computed here can never disagree with what renderFleet()
+ * drew. The chip and the search box combine (both apply), never replace one
+ * another. */
 function shownRows(s) {
   var rows = (s && s.fleet) || [];
-  return ui.filter ? rows.filter(function (row) { return matches(row, ui.filter); }) : rows;
+  var connectedId = connectedDeviceId(s);
+  var filtered = rows.filter(function (row) {
+    return chipMatches(row, ui.fleetFilter, connectedId) && matches(row, ui.filter);
+  });
+  return sortRows(filtered, ui.fleetSort);
+}
+
+// -- last seen -------------------------------------------------------------
+
+/* lastSeen is Talk2M's lastStatusDate, and it is not yet confirmed that HMS
+ * populates it for every account (see the fleet section below, and
+ * anyLastSeen()) -- so every function here treats a null/unparsable value as
+ * "nothing to say", never as "unreachable" or "0s ago", both of which would be
+ * claims this data does not support.
+ *
+ * Deliberately NOT cli.py's format_last_seen(): "45s"/"3m"/"4h"/"6d" is right
+ * for a fixed-width table column in a terminal. This surface has room, so it
+ * reads as a sentence fragment instead -- "3 minutes ago", "yesterday" -- and
+ * past about two months a relative age stops being something anyone can
+ * picture ("eleven weeks ago" means nothing; for a site that has been dark
+ * that long, the actual date is what someone needs in order to go and ask
+ * why), so it switches to an absolute date there. The two front ends
+ * deliberately disagree on the WORDING; they must never disagree on the
+ * VALUE, which is why both are built from the same lastSeen string and the
+ * same "elapsed = now - seen" arithmetic. */
+
+var LAST_SEEN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/* Talk2M's dateTime.iso8601 carries no UTC offset, and protocol.py's
+ * XML-RPC transport hands it on as a naive datetime -- backend.py's own
+ * _last_seen() says so, and cli.py's format_last_seen() treats a tz-less
+ * value as UTC rather than local time for exactly that reason. A browser's
+ * Date parser does the opposite: an offset-less ISO string is parsed as
+ * LOCAL time (ECMA-262's date-time production). Left alone, that is the same
+ * instant described as two different ages depending which front end you are
+ * looking at -- so a value with no trailing Z/offset gets one appended here
+ * before it ever reaches Date.parse, forcing the same UTC reading cli.py
+ * already gives it. A value that already carries an offset (every FakeBackend
+ * row does; see backend.py's FAKE_DEVICES) is passed through untouched. */
+function parseLastSeen(value) {
+  if (!value) { return null; }
+  var hasOffset = /(Z|[+-]\d{2}:?\d{2})$/i.test(value);
+  var ms = Date.parse(hasOffset ? value : value + "Z");
+  return isNaN(ms) ? null : ms;
+}
+
+function lastSeenPlural(n, unit) {
+  return n + " " + unit + (n === 1 ? "" : "s") + " ago";
+}
+
+/* The relative-age ladder. Each fixed phrase ("a minute ago", "an hour ago",
+ * "yesterday", "last week") IS the correct singular for its unit, sitting
+ * exactly where its numeric neighbour would otherwise have said "1 X ago" --
+ * elapsed can only reach a numeric tier ("N minutes ago" and the rest) once
+ * it has passed 1.5 units, and Math.round of anything >= 1.5 is >= 2, so
+ * those numeric branches never need the singular case in practice (verified
+ * in tests/js/fleet.test.js). lastSeenPlural still spells it out correctly
+ * regardless, rather than assuming that will always stay true. */
+function lastSeenText(value, now) {
+  var seenMs = parseLastSeen(value);
+  if (seenMs === null) { return null; }
+  var reference = (now === null || now === undefined) ? Date.now() : now;
+  var elapsed = (reference - seenMs) / 1000;
+  if (elapsed < 0) { elapsed = 0; }   // a clock that stepped backwards
+  if (elapsed < 45) { return "just now"; }
+  if (elapsed < 90) { return "a minute ago"; }
+  if (elapsed < 60 * 60) { return lastSeenPlural(Math.round(elapsed / 60), "minute"); }
+  if (elapsed < 90 * 60) { return "an hour ago"; }
+  if (elapsed < 24 * 60 * 60) { return lastSeenPlural(Math.round(elapsed / 3600), "hour"); }
+  if (elapsed < 48 * 60 * 60) { return "yesterday"; }
+  if (elapsed < 7 * 24 * 60 * 60) { return lastSeenPlural(Math.round(elapsed / 86400), "day"); }
+  if (elapsed < 14 * 24 * 60 * 60) { return "last week"; }
+  if (elapsed < 8 * 7 * 24 * 60 * 60) { return lastSeenPlural(Math.round(elapsed / (7 * 86400)), "week"); }
+  // Past ~8 weeks, a relative age is no longer something anyone can picture:
+  // an absolute date instead, day+month within the current year ("12 Mar"),
+  // month+year once it is not ("Mar 2026") -- read in UTC on both sides of
+  // the comparison so the year boundary lands on the same instant it would in
+  // cli.py, regardless of the machine's own timezone.
+  var seen = new Date(seenMs);
+  var ref = new Date(reference);
+  return seen.getUTCFullYear() === ref.getUTCFullYear()
+    ? seen.getUTCDate() + " " + LAST_SEEN_MONTHS[seen.getUTCMonth()]
+    : LAST_SEEN_MONTHS[seen.getUTCMonth()] + " " + seen.getUTCFullYear();
+}
+
+/* text plus a title for the element that shows it -- the exact instant,
+ * always, on hover, regardless of how coarse the relative wording is. The
+ * ISO string itself is that instant; formatting it further would only be a
+ * second place for the two to disagree. null (nothing to show) propagates,
+ * never a dash from in here -- the fleet row decides what an absent value
+ * looks like, the same way orDash() does for every other field. */
+function lastSeenMeta(value, now) {
+  var text = lastSeenText(value, now);
+  return text === null ? null : { text: text, title: value };
+}
+
+/* Whether ANY row in the whole fleet -- not just what search/filters are
+ * currently showing -- carries a lastSeen. Decided fresh from the data on
+ * every render, never a flag set once at load: HMS has not yet confirmed this
+ * account gets lastStatusDate populated at all, so the column and the sort
+ * option both have to be able to appear or disappear the moment a real fleet
+ * answers that question, in either direction. */
+function anyLastSeen(rows) {
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].lastSeen) { return true; }
+  }
+  return false;
 }
 
 // Talk2M has to reach the Ewon before a tunnel can open; an offline or
@@ -1320,8 +1495,17 @@ function statusWord(status) {
 // the .dot rules in style.css), so status has to be in here explicitly,
 // spelled out in words, rather than assumed from colour or shape alone. Also
 // doubles as the mouse tooltip -- one string, not two to keep in sync.
-function rowLabel(row) {
+//
+// opts.held and opts.lastSeenText are read out too, not just shown as pixels
+// (the .row-flag chip and the .row-seen column): this string becomes the
+// button's aria-label, which REPLACES its whole subtree for a screen reader,
+// so anything only ever written as a child node's own textContent would go
+// unheard.
+function rowLabel(row, opts) {
+  opts = opts || {};
   var parts = [row.name, statusWord(row.status)];
+  if (opts.held) { parts.push("connected by another Talk2M user"); }
+  if (opts.lastSeenText) { parts.push("last seen " + opts.lastSeenText); }
   if (row.sn) { parts.push(row.sn); }
   if (row.description) { parts.push(row.description); }
   return parts.join(MIDDOT);
@@ -1369,29 +1553,58 @@ function subnetOf(row) {
   return network + "/" + prefix;
 }
 
-/* The fleet list: searchable, one row expandable at a time, a keyboard
- * cursor independent of which row is expanded. Rebuilding on every event
- * would be wasteful during a connect (the openvpn pump emits a line at a
- * time), so the list is rebuilt only when something it actually depends on
- * changed -- the key covers the row set, the filter, both cursors, and the
- * connected device (a row's vpnIp fills in once the tunnel is up, and the
- * device id is already set while it is still coming up, so the id alone
- * would leave the connected row unmarked). Rows are built in one pass into a
+/* The pressed state on the filter/sort chips, and whether "Last seen" is even
+ * offered -- cheap DOM writes done on every render regardless of the fleetKey
+ * cache below, the same way el("fleet-count") already is: a handful of
+ * buttons, not 280 rows, so there is nothing here worth gating. */
+function renderFleetControls(seenAvailable) {
+  var filterButtons = document.querySelectorAll(".fleet-filters button[data-filter]");
+  Array.prototype.forEach.call(filterButtons, function (button) {
+    button.setAttribute("aria-pressed", button.dataset.filter === ui.fleetFilter ? "true" : "false");
+  });
+
+  var lastSeenButton = el("sort-last-seen");
+  lastSeenButton.hidden = !seenAvailable;
+
+  var sortButtons = document.querySelectorAll(".fleet-sort button[data-sort]");
+  Array.prototype.forEach.call(sortButtons, function (button) {
+    button.setAttribute("aria-pressed", button.dataset.sort === ui.fleetSort ? "true" : "false");
+  });
+}
+
+/* The fleet list: searchable, filterable by chip, sortable, one row
+ * expandable at a time, a keyboard cursor independent of which row is
+ * expanded. Rebuilding on every event would be wasteful during a connect (the
+ * openvpn pump emits a line at a time), so the list is rebuilt only when
+ * something it actually depends on changed -- the key covers the row set,
+ * the search filter, the chip, the sort, both cursors, the connected device
+ * (a row's vpnIp fills in once the tunnel is up, and the device id is
+ * already set while it is still coming up, so the id alone would leave the
+ * connected row unmarked), and whether any row has a lastSeen (the column
+ * and the sort option both depend on it). Rows are built in one pass into a
  * DocumentFragment and swapped in with a single textContent clear plus one
  * append -- never 280 individual appendChild calls into a live list, which
  * would force a layout read between every one of them. */
 function renderFleet(s) {
   var rows = s.fleet || [];
   var filter = ui.filter;
+  var connectedId = connectedDeviceId(s);
+  var seenAvailable = anyLastSeen(rows);
+  // The data stopped supporting a sort that was already in effect (a fleet
+  // re-fetch with no lastSeen at all any more) -- fall back rather than sort
+  // by a column that is about to disappear out from under it.
+  if (!seenAvailable && ui.fleetSort === "lastSeen") { ui.fleetSort = "name"; }
   var shown = shownRows(s);
-  var connected = (s.status && s.status.device) ? s.status.device.id : "";
 
-  el("fleet-count").textContent = filter ? shown.length + " / " + rows.length : String(rows.length);
+  el("fleet-count").textContent =
+    (filter || ui.fleetFilter !== "all") ? shown.length + " / " + rows.length : String(rows.length);
   el("fleet-empty").hidden = shown.length !== 0;
+  renderFleetControls(seenAvailable);
 
-  // A selection or an expanded row that just filtered off-screen points at
-  // nothing on screen to scroll to or connect -- drop it rather than leave
-  // it a ghost until it happens to reappear.
+  // A selection or an expanded row that just filtered off-screen (by search
+  // OR by a chip -- shownRows() already combines both) points at nothing on
+  // screen to scroll to or connect -- drop it rather than leave it a ghost
+  // until it happens to reappear.
   if (ui.selected !== null && !shown.some(function (row) { return String(row.id) === String(ui.selected); })) {
     ui.selected = null;
   }
@@ -1399,16 +1612,18 @@ function renderFleet(s) {
     ui.expanded = null;
   }
 
-  var key = [rows.length, s.deviceCount, filter, ui.selected, ui.expanded, s.state, connected,
+  var key = [rows.length, s.deviceCount, filter, ui.fleetFilter, ui.fleetSort, seenAvailable,
+             ui.selected, ui.expanded, s.state, connectedId,
              rows.length ? rows[0].id : "", rows.length ? rows[rows.length - 1].id : ""].join("|");
   if (key === ui.fleetKey) { return; }
   ui.fleetKey = key;
 
   var list = el("fleet-rows");
+  list.classList.toggle("has-last-seen", seenAvailable);
   var frag = document.createDocumentFragment();
   var selectedNode = null;
   for (var i = 0; i < shown.length; i++) {
-    var item = fleetRow(shown[i], s.state === "connected" ? connected : null);
+    var item = fleetRow(shown[i], connectedId, seenAvailable);
     frag.appendChild(item);
     if (selectedNode === null && String(shown[i].id) === String(ui.selected)) {
       selectedNode = item;
@@ -1421,11 +1636,13 @@ function renderFleet(s) {
   if (selectedNode) { selectedNode.scrollIntoView({ block: "nearest" }); }
 }
 
-function fleetRow(row, connectedId) {
+function fleetRow(row, connectedId, seenAvailable) {
   var item = document.createElement("li");
   var expanded = String(ui.expanded) === String(row.id);
   var selected = String(ui.selected) === String(row.id);
-  var label = rowLabel(row);
+  var held = heldByOther(row, connectedId);
+  var seen = seenAvailable ? lastSeenMeta(row.lastSeen) : null;
+  var label = rowLabel(row, { held: held, lastSeenText: seen ? seen.text : null });
 
   var button = node("button", "row");
   button.type = "button";
@@ -1452,15 +1669,28 @@ function fleetRow(row, connectedId) {
 
   button.appendChild(node("span", "dot"));
   button.appendChild(node("span", "row-name", row.name));
-  button.appendChild(node("span", "row-note", row.description || ""));
+
+  // held-by-someone-else is a fact about THIS row, so it rides in the same
+  // cell the description already occupies -- a plain textContent-only span
+  // could not carry both, so this one is built from two children instead.
+  var noteCell = node("span", "row-note");
+  if (held) { noteCell.appendChild(node("span", "row-flag", "In use")); }
+  noteCell.appendChild(document.createTextNode(row.description || ""));
+  button.appendChild(noteCell);
+
   button.appendChild(node("span", "row-ip mono", subnetOf(row)));
+  if (seenAvailable) {
+    var seenCell = node("span", "row-seen mono", seen ? seen.text : DASH);
+    if (seen) { seenCell.title = seen.title; }
+    button.appendChild(seenCell);
+  }
   item.appendChild(button);
 
-  if (expanded) { item.appendChild(fleetDetail(row)); }
+  if (expanded) { item.appendChild(fleetDetail(row, held)); }
   return item;
 }
 
-function fleetDetail(row) {
+function fleetDetail(row, held) {
   var wrap = document.createElement("div");
   wrap.className = "row-detail";
   wrap.id = "fleet-detail-" + row.id;
@@ -1474,6 +1704,17 @@ function fleetDetail(row) {
   facts.appendChild(fact("Subnet mask", row.subnetMask));
   facts.appendChild(fact("VPN address", row.vpnIp));
   wrap.appendChild(facts);
+
+  // Same amber "needs attention, not broken" vocabulary as the card's own
+  // route-conflict note (renderConnectedCard): nothing here is wrong, but
+  // connectDevice is exclusive per Talk2M user and connecting from here would
+  // disconnect whoever this is.
+  if (held) {
+    var note = node("p", "card-note",
+      "Connected by another Talk2M user right now. Connecting here will disconnect them.");
+    note.dataset.note = "warn";
+    wrap.appendChild(note);
+  }
 
   var blocked = connectBlocked(row.status);
   var connect = node("button", "connect-btn", "Connect");
@@ -1913,6 +2154,31 @@ function wire() {
 
   el("search").addEventListener("input", function (event) {
     setFilter(event.target.value);
+  });
+
+  /* The fleet chips: combine with the search box (shownRows() applies both),
+   * never replace it -- so a click here only ever swaps ui.fleetFilter and
+   * re-renders, the same shape setFilter() already has. */
+  var fleetFilterButtons = document.querySelectorAll(".fleet-filters button[data-filter]");
+  Array.prototype.forEach.call(fleetFilterButtons, function (button) {
+    button.addEventListener("click", function () {
+      ui.fleetFilter = button.dataset.filter;
+      if (ui.snapshot) { renderFleet(ui.snapshot); }
+    });
+  });
+
+  var fleetSortButtons = document.querySelectorAll(".fleet-sort button[data-sort]");
+  Array.prototype.forEach.call(fleetSortButtons, function (button) {
+    button.addEventListener("click", function () {
+      // #sort-last-seen starts (and can go back to) `hidden` the moment the
+      // data stops supporting it -- hidden already keeps it out of the tab
+      // order and off screen, but a click dispatched some other way (a test,
+      // a stale reference) must not be able to select a sort that is not on
+      // offer.
+      if (button.hidden) { return; }
+      ui.fleetSort = button.dataset.sort;
+      if (ui.snapshot) { renderFleet(ui.snapshot); }
+    });
   });
 
   /* One delegated listener for the card's controls, because renderCard

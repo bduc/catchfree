@@ -379,7 +379,10 @@ function device(over) {
   var row = {
     id: "1001", name: "Boulangerie Lambert", description: "chaufferie",
     sn: "2118-0001-42", status: "online", lanIp: "192.168.120.10",
-    subnetMask: "255.255.255.0", vpnIp: null
+    subnetMask: "255.255.255.0", vpnIp: null,
+    // backend.fleet_rows()'s own defaults: unconfirmed-populated (see
+    // CLAUDE.md/task notes on lastStatusDate) and "nobody else holds this".
+    lastSeen: null, connectedUsers: []
   };
   Object.keys(over || {}).forEach(function (key) { row[key] = over[key]; });
   return row;

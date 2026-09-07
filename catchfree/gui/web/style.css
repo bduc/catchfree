@@ -732,6 +732,40 @@ body[data-surface="main"] #main {
   white-space: nowrap;
 }
 
+/* Filter chips (left) and sort chips (right), same row, wrapping independently
+ * of each other on a narrow window. Same idiom as .log-filters below: a plain
+ * button, pressed state carried by aria-pressed rather than a class, so the
+ * one attribute drives both the look and what a screen reader announces. */
+.fleet-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--gap-s) var(--gap);
+  padding-bottom: var(--gap);
+}
+
+.fleet-filters, .fleet-sort {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--gap-s);
+}
+
+.fleet-sort .eyebrow { margin-right: var(--gap-s); }
+
+.fleet-filters button, .fleet-sort button {
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+}
+
+.fleet-filters button[aria-pressed="true"],
+.fleet-sort button[aria-pressed="true"] {
+  background: var(--surface-2);
+  border-color: var(--text-dim);
+  color: var(--text);
+}
+
 .rows {
   list-style: none;
   margin: 0;
@@ -757,6 +791,14 @@ body[data-surface="main"] #main {
   padding: var(--gap-s) var(--pad);
   font-size: var(--fs-body);
   transition: background var(--speed);
+}
+
+/* A fifth column, added only when app.js's anyLastSeen() found something to
+ * put in it -- see renderFleet(). .rows carries the modifier, not each .row
+ * individually, so the column either exists for the whole list or not at all;
+ * a table with some rows five-wide and some four-wide would misalign. */
+.rows.has-last-seen .row {
+  grid-template-columns: 10px minmax(0, 1.1fr) minmax(0, 1fr) auto auto;
 }
 
 .rows li:last-child .row { border-bottom: 0; }
@@ -803,6 +845,24 @@ body[data-surface="main"] #main {
   font-size: var(--fs-small);
   color: var(--text-dim);
   white-space: nowrap;
+}
+
+.row-seen {
+  font-size: var(--fs-small);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+/* "Someone else is holding this tunnel" -- amber, the same "needs attention
+ * before you act" vocabulary as the route-conflict note on the card, never a
+ * failure colour: nothing is broken, connecting here would just knock that
+ * person off (see app.js's heldByOther()). */
+.row-flag {
+  color: var(--warn);
+  font-size: var(--fs-micro);
+  letter-spacing: var(--track-wide);
+  text-transform: uppercase;
+  margin-right: var(--gap-s);
 }
 
 /* Filled dot = reachable now. Hollow = not. Amber = moving or waiting on
@@ -951,8 +1011,9 @@ body[data-surface="main"] #main {
 }
 
 @media (max-width: 560px) {
-  .row { grid-template-columns: 10px minmax(0, 1fr) auto; }
+  .row, .rows.has-last-seen .row { grid-template-columns: 10px minmax(0, 1fr) auto; }
   .row-note { display: none; }
+  .row-seen { display: none; }
   .who { display: none; }
 }
 

@@ -76,6 +76,27 @@
                aria-label="Search devices">
         <span id="fleet-count" class="mono" aria-live="polite"></span>
       </div>
+      <!-- Combine with the search box above, they do not replace it (see
+           app.js's shownRows()). Same chip look as the log pane's own
+           .log-filters, reused rather than reinvented -- see style.css. The
+           state is aria-pressed, not a class, because renderFleetControls()
+           needs one source of truth it can also announce to a screen reader. -->
+      <div class="fleet-controls">
+        <div class="fleet-filters" role="group" aria-label="Filter devices">
+          <button type="button" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="online" aria-pressed="false">Online</button>
+          <button type="button" data-filter="offline" aria-pressed="false">Offline</button>
+          <button type="button" data-filter="connected" aria-pressed="false">Connected</button>
+        </div>
+        <!-- #sort-last-seen starts hidden: whether "last seen" is a sortable
+             thing at all depends on the data, decided fresh on every render by
+             app.js's anyLastSeen(), never by a flag set once at load. -->
+        <div class="fleet-sort" role="group" aria-label="Sort devices">
+          <span class="eyebrow">Sort</span>
+          <button type="button" data-sort="name" aria-pressed="true">Name</button>
+          <button type="button" data-sort="lastSeen" aria-pressed="false" id="sort-last-seen" hidden>Last seen</button>
+        </div>
+      </div>
       <ul id="fleet-rows" class="rows" aria-label="Fleet"></ul>
       <p id="fleet-empty" class="empty" role="status" hidden>No device matches.</p>
     </section>
