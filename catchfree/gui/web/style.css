@@ -101,6 +101,32 @@
   --w-name: minmax(0, 1.4fr);   /* prose: takes what is left, ellipsises */
   --w-note: minmax(0, 1fr);     /* prose: holder + description */
 
+  /* -- the connecting checklist's columns ------------------------------ */
+  /* The identical defect, on a five-row list instead of a 280-row one: .step
+   * is display:grid too, so it is its own separate grid per row, and its
+   * middle track was `auto` -- sized to THAT row's own label text ("Tunnel
+   * up" vs. "Talk2M sees the tunnel"), so no two rows agreed on where their
+   * message column began. Same fix, same reasoning as --w-sn/--w-lan/--w-seen
+   * above: a fixed length, never `auto`.
+   *
+   * No --t- / --w- two-layer indirection here, unlike the fleet: there is no optional
+   * column to switch on and off (the five steps and three columns are always
+   * all present, from session.STEPS), so one token per track is the whole of
+   * it. --w-dot is reused as-is -- it is the same 8px .dot plus slack the
+   * fleet already measured, and this list uses the very same dot.
+   *
+   * --w-step-label is the widest of the five labels in STEP_LABELS (app.js),
+   * "Talk2M sees the tunnel" at 23 characters, measured in Chromium in the
+   * actual --sans stack at --fs-small (proportional, so this is a real
+   * rendered width and not a per-character estimate the way the mono columns
+   * above are): 158px, plus slack against a system-ui substitution on a box
+   * without the preferred faces -> 184px. Sized, like the fleet's data
+   * columns, so the ellipsis on .step-label never fires for a label this file
+   * ships -- only an unmapped future step id (see STEP_LABELS' own fallback)
+   * could ever be long enough to need it, which is why .step-label still
+   * carries the overflow rule below rather than assuming it can never wrap. */
+  --w-step-label: 184px;
+
   /* -- line and edge -------------------------------------------------- */
   --hair: 1px;            /* every border that is not a state rail */
   --rail: 2px;            /* the state rail: topbar underline, card edge */
@@ -711,7 +737,15 @@ body[data-surface="main"] #main {
 /* Five rows, one per session.STEPS entry, each carrying what that step said:
  * the endpoint chosen, the interface and address, the route installed. The
  * message is truncated to one line -- the whole of it is in the title, and in
- * the log pane below. */
+ * the log pane below.
+ *
+ * Each .step is its own grid -- same reason the fleet's .row is (see the
+ * tokens in :root): five separate rows, not one shared table, so the only
+ * thing that keeps their columns lined up is every row reading the exact same
+ * fixed tracks (below), never one sized from that row's own content. .steps
+ * itself stays a plain single-column list -- it only spaces the five rows
+ * apart (--gap-s), the same as before this fix; the column layout is entirely
+ * .step's. */
 .steps {
   list-style: none;
   margin: 0;
@@ -722,7 +756,7 @@ body[data-surface="main"] #main {
 
 .step {
   display: grid;
-  grid-template-columns: 10px auto minmax(0, 1fr);
+  grid-template-columns: var(--w-dot) var(--w-step-label) minmax(0, 1fr);
   align-items: center;
   gap: var(--gap);
   font-size: var(--fs-small);
@@ -734,6 +768,17 @@ body[data-surface="main"] #main {
 .step[data-step="done"] .step-label { color: var(--text); }
 .step[data-step="active"] .step-label { color: var(--warn); }
 .step[data-step="failed"] .step-label { color: var(--bad); }
+
+/* --w-step-label already fits every label this file ships (see :root). This
+ * is only for the id STEP_LABELS has no word for -- a step Python added that
+ * app.js does not know how to say yet (see stepList()) -- so that one unmapped
+ * id clips inside its own column instead of pushing the message column along,
+ * which is the same wobble this whole fix removed. */
+.step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .step[data-step="done"] .dot { background: var(--ok); border-color: var(--ok); }
 .step[data-step="active"] .dot { background: transparent; border-color: var(--warn); }
