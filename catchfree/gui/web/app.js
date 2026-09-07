@@ -1375,7 +1375,7 @@ function renderFleet(s) {
   var frag = document.createDocumentFragment();
   var selectedNode = null;
   for (var i = 0; i < shown.length; i++) {
-    var item = fleetRow(shown[i]);
+    var item = fleetRow(shown[i], s.state === "connected" ? connected : null);
     frag.appendChild(item);
     if (selectedNode === null && String(shown[i].id) === String(ui.selected)) {
       selectedNode = item;
@@ -1388,7 +1388,7 @@ function renderFleet(s) {
   if (selectedNode) { selectedNode.scrollIntoView({ block: "nearest" }); }
 }
 
-function fleetRow(row) {
+function fleetRow(row, connectedId) {
   var item = document.createElement("li");
   var expanded = String(ui.expanded) === String(row.id);
   var selected = String(ui.selected) === String(row.id);
@@ -1405,9 +1405,17 @@ function fleetRow(row) {
   // aria-current, not aria-selected: this is a roving keyboard cursor over a
   // plain list of buttons, not an ARIA listbox with managed option focus.
   if (selected) { button.setAttribute("aria-current", "true"); }
-  // vpnIp is filled in for the connected device and nothing else, so it is
-  // also the answer to "which of these 280 do I have a tunnel to".
-  if (row.vpnIp) { button.dataset.connected = "true"; }
+  /* The green row means "this is the tunnel you are holding", so it is
+   * decided by the session's own device, never by the row's vpnIp. vpnIp
+   * comes from Talk2M's DeviceConnectionInfos and is filled in for plenty of
+   * devices we are NOT connected to (see backend.fleet_rows), so keying off
+   * it painted most of a real fleet green -- claiming hundreds of live
+   * tunnels in a client whose whole job is to hold exactly one. The deleted
+   * browser fixture only ever set vpnIp on connect, which is precisely why
+   * this looked right until it met a real account. */
+  if (connectedId != null && String(row.id) === String(connectedId)) {
+    button.dataset.connected = "true";
+  }
 
   button.appendChild(node("span", "dot"));
   button.appendChild(node("span", "row-name", row.name));

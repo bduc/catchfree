@@ -305,3 +305,55 @@ test("bytes are formatted the way cli.py formats them", async function () {
   assert.strictEqual(app.win.formatBytes(1048575), "1.0 MiB");
   assert.strictEqual(app.win.formatBytes(null), "—");
 });
+
+test("only the device we hold a tunnel to is marked connected", async function () {
+  /* Regression, found on a real ~280-site account. This used to key off the
+   * row's own vpnIp, on the belief that Talk2M fills it in for the connected
+   * device and nothing else. It does not -- DeviceConnectionInfos carries a
+   * vpnIp for plenty of devices we have no tunnel to -- so most of a real
+   * fleet rendered green, each row claiming to be the live connection in a
+   * client that holds exactly one. The deleted browser fixture only ever set
+   * vpnIp on connect, which is why it looked correct until it met a real
+   * account. */
+  var fleet = [
+    harness.device({ id: "1", name: "Aaa", vpnIp: "10.219.1.1" }),
+    harness.device({ id: "2", name: "Bbb", vpnIp: "10.219.1.2" }),
+    harness.device({ id: "3", name: "Ccc", vpnIp: "10.219.1.3" })
+  ];
+  var app = await harness.load({
+    bridge: harness.makeBridge({
+      snapshot: harness.snapshot({
+        fleet: fleet,
+        state: "connected",
+        status: harness.connectedStatus
+          ? harness.connectedStatus({ device: { id: "2", name: "Bbb" } })
+          : { state: "connected", device: { id: "2", name: "Bbb" },
+              gateway: "10.219.0.1", ifname: "tap0", vpnIp: "10.219.1.2",
+              routes: ["192.168.120.0/24"], routeMode: "subnet",
+              conflict: null, since: 1 }
+      })
+    })
+  });
+  var marked = app.all('#fleet-rows .row[data-connected="true"]');
+  assert.strictEqual(marked.length, 1,
+    "every row carrying a vpnIp used to be painted as the live connection");
+  assert.match(marked[0].getAttribute("aria-label"), /Bbb/);
+});
+
+test("no row is marked connected while merely connecting", async function () {
+  // Green means "connected" everywhere else in this UI; the card is already
+  // amber for connecting, and a green row beside it would contradict it.
+  var fleet = [harness.device({ id: "7", name: "Ggg", vpnIp: "10.219.1.7" })];
+  var app = await harness.load({
+    bridge: harness.makeBridge({
+      snapshot: harness.snapshot({
+        fleet: fleet,
+        state: "connecting",
+        status: { state: "connecting", device: { id: "7", name: "Ggg" },
+                  gateway: null, ifname: null, vpnIp: null, routes: [],
+                  routeMode: "none", conflict: null, since: null }
+      })
+    })
+  });
+  assert.strictEqual(app.all('#fleet-rows .row[data-connected="true"]').length, 0);
+});
