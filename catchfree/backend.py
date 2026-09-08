@@ -17,7 +17,7 @@ from typing import List, NamedTuple, Optional
 
 from . import dump as dump_module
 from . import stats as stats_module
-from .errors import Fault, Talk2MError
+from .errors import Fault, Talk2MError, describe_fault
 from .protocol import Talk2M
 from .session import ConnectSession, Event, State, STEPS
 
@@ -1458,6 +1458,29 @@ class FakeBackend(Backend):
                 self._connected = None
                 self._status = idle_status()
                 raise Talk2MError(_FAKE_FAILURES[step])
+            if step == "device" and not device["online"]:
+                # Mirrors DirectBackend/ConnectSession: connectDevice is the
+                # call an offline Ewon actually refuses -- real Talk2M's own
+                # EwonOffline/DeviceNotOnline fault, see errors.FAULTS -- and
+                # it happens at exactly this step, after endpoint/tunnel/
+                # registered have already succeeded, not as a pre-check
+                # before the sequence even starts. Before this fix, a fake
+                # fleet row correctly marked "offline" (fleet_rows()'s own
+                # STATUS_NAMES, driven by this same device["online"] flag --
+                # see fleet() above) could still be connect()ed to without
+                # complaint: a fixture telling a story the real backend would
+                # never tell, since DirectBackend always fails here for real.
+                # Both front ends already grey out Connect for an offline
+                # row, which is exactly why nothing exercised this path
+                # until a test asked for it directly -- three other bugs
+                # this week came from a fixture diverging from the real
+                # account this way; this was the fourth waiting to happen.
+                fault = describe_fault(
+                    None, "biz.ewon.talk2m.exception.EwonOffline: device is not reachable")
+                self._emit(Event(step, "fail", fault.message))
+                self._connected = None
+                self._status = idle_status()
+                raise Talk2MError(fault.message, fault=fault)
             self._advance(step, device)
             if step == "route":
                 ok_message = self._route_message(device)

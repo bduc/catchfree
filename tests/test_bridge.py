@@ -71,6 +71,45 @@ class CountingFleetBackend(FakeBackend):
         return super(CountingFleetBackend, self).fleet()
 
 
+class FlakyFleetBackend(FakeBackend):
+    """Counts fleet() calls like CountingFleetBackend, and can be told to
+    fail on demand -- for the fleet-refresh-throttle tests that need to
+    prove a failed refresh still backs off by the interval (not retried on
+    every snapshot() while it keeps failing) and still leaves the previous
+    fleet in place.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super(FlakyFleetBackend, self).__init__(*args, **kwargs)
+        self.fleet_calls = 0
+        self.fail_fleet = False
+
+    def fleet(self):
+        self.fleet_calls += 1
+        if self.fail_fleet:
+            raise Talk2MError("boom", fault=Fault(None, "InternalError", "boom", "", ""))
+        return super(FlakyFleetBackend, self).fleet()
+
+
+class BlockingFleetBackend(FakeBackend):
+    """fleet() blocks until released, so a test can catch several concurrent
+    snapshot() calls all mid-refresh at once and prove only one of them
+    actually reached the backend.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super(BlockingFleetBackend, self).__init__(*args, **kwargs)
+        self.fleet_calls = 0
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def fleet(self):
+        self.fleet_calls += 1
+        self.entered.set()
+        self.release.wait(2.0)
+        return super(BlockingFleetBackend, self).fleet()
+
+
 class UnavailableBackend(FakeBackend):
     """status() fails the way ServiceBackend does when catchfreed is not running."""
 
@@ -750,6 +789,200 @@ class BridgeTest(unittest.TestCase):
         backend.logout = lambda: calls.append("logout")
         Bridge(backend).close()
         self.assertEqual(calls, ["release"])
+
+
+class FleetRefreshThrottleTests(unittest.TestCase):
+    """snapshot() must keep the fleet current in a long-lived front end --
+    the bug this task fixes: self._fleet was only ever set by login() and
+    the login-discovery probe (_probe_logged_in), so every fleet row stayed
+    frozen at whatever it was the moment a window logged in, however long
+    that window then stayed open.
+
+    The fix is a THROTTLE, not a refresh on every call: snapshot() is polled
+    once a second by the desktop window and called on every pushed event by
+    the browser's own event stream (a burst of them during a connect), and
+    behind a ServiceBackend, fleet() is a full socket round trip carrying up
+    to ~280 device rows -- not the trivial cost of status()/stats(). These
+    tests use Bridge's injectable `clock` (matching DirectBackend's own
+    `clock` parameter and CONNECTION_INFO_TTL tests in
+    test_direct_backend.py, which this suite is deliberately styled after)
+    to move time deterministically instead of sleeping real seconds.
+    """
+
+    def _bridge(self, backend=None, now=None):
+        now = now if now is not None else [1000.0]
+        backend = backend if backend is not None else CountingFleetBackend()
+        bridge = Bridge(backend, clock=lambda: now[0])
+        bridge.login("test-account", "test-user", "test-password")
+        return bridge, backend, now
+
+    def test_two_snapshots_inside_the_interval_cost_exactly_one_fleet_call(self):
+        # From a completely fresh backend: login() itself makes the one
+        # fleet() call that builds its own LoginResult (see FakeBackend.login)
+        # and that answer already primes the throttle (bridge.py's
+        # login()/_store_fleet) -- so two snapshot() calls taken right after,
+        # both inside the interval, must not add a second or third fleet()
+        # call re-confirming what login() just established. ONE fleet() call
+        # for "log in, then poll twice" is exactly what this guards.
+        now = [1000.0]
+        backend = CountingFleetBackend()
+        bridge = Bridge(backend, clock=lambda: now[0])
+        bridge.login("test-account", "test-user", "test-password")
+        bridge.snapshot()
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls, 1,
+                         "two snapshots inside the interval must cost exactly one fleet() call")
+
+    def test_a_further_snapshot_still_inside_the_interval_adds_no_call(self):
+        # Same guarantee as above, phrased as a delta against a Bridge that
+        # has already settled (so the assertion isolates snapshot()'s own
+        # behaviour from login()'s one unavoidable fleet() call).
+        bridge, backend, _now = self._bridge()
+        before = backend.fleet_calls
+        bridge.snapshot()
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 0,
+                         "a snapshot inside the interval must not refetch the fleet")
+
+    def test_a_snapshot_after_the_interval_elapses_refetches(self):
+        bridge, backend, now = self._bridge()
+        before = backend.fleet_calls
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 0)
+        now[0] += bridge_module._FLEET_REFRESH_INTERVAL + 0.5
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 1,
+                         "did not refetch once the throttle interval elapsed")
+
+    def test_a_second_snapshot_still_within_a_longer_wait_does_not_refetch_twice(self):
+        bridge, backend, now = self._bridge()
+        before = backend.fleet_calls
+        now[0] += bridge_module._FLEET_REFRESH_INTERVAL - 0.5
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 0,
+                         "refetched before the throttle interval elapsed")
+
+    def test_connect_invalidates_the_throttle_so_the_next_snapshot_refreshes_immediately(self):
+        bridge, backend, now = self._bridge()
+        bridge.snapshot()
+        before = backend.fleet_calls
+        bridge.connect(DEVICE)
+        self.assertEqual(backend.fleet_calls, before,
+                         "connect() itself must not call fleet()")
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 1,
+                         "the very next snapshot after connect() must refresh, not wait "
+                         "out the throttle interval")
+
+    def test_disconnect_invalidates_the_throttle_so_the_next_snapshot_refreshes_immediately(self):
+        bridge, backend, now = self._bridge()
+        bridge.connect(DEVICE)
+        bridge.snapshot()
+        before = backend.fleet_calls
+        bridge.disconnect()
+        self.assertEqual(backend.fleet_calls, before,
+                         "disconnect() itself must not call fleet()")
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 1,
+                         "the very next snapshot after disconnect() must refresh, not "
+                         "wait out the throttle interval")
+
+    def test_a_failing_refresh_leaves_the_previous_fleet_in_place(self):
+        backend = FlakyFleetBackend()
+        now = [1000.0]
+        bridge = Bridge(backend, clock=lambda: now[0])
+        bridge.login("test-account", "test-user", "test-password")
+        good_snapshot = bridge.snapshot()
+        good_fleet = good_snapshot["fleet"]
+        self.assertTrue(good_fleet)
+
+        backend.fail_fleet = True
+        now[0] += bridge_module._FLEET_REFRESH_INTERVAL + 0.5
+        snap = bridge.snapshot()
+
+        # A caller cannot tell "just refreshed" from "refresh failed" --
+        # both look like a complete snapshot with the last known-good fleet.
+        self.assertEqual(snap["fleet"], good_fleet)
+        self.assertEqual(set(snap), set(good_snapshot))
+        json.dumps(snap)   # still fully serialisable, nothing half-written
+
+    def test_a_failing_refresh_still_backs_off_by_the_interval(self):
+        # Mirrors DirectBackend._refresh_connections' own contract (see
+        # test_direct_backend.py's test_a_faulting_refresh_still_backs_off_by_the_ttl):
+        # a role-gated or flaky refresh must not be retried on every single
+        # snapshot() while it keeps failing.
+        backend = FlakyFleetBackend()
+        now = [1000.0]
+        bridge = Bridge(backend, clock=lambda: now[0])
+        bridge.login("test-account", "test-user", "test-password")
+        backend.fail_fleet = True
+        now[0] += bridge_module._FLEET_REFRESH_INTERVAL + 0.5
+        before = backend.fleet_calls
+        bridge.snapshot()
+        bridge.snapshot()
+        self.assertEqual(backend.fleet_calls - before, 1,
+                         "a failing refresh must not be retried on every snapshot() either")
+
+    def test_a_failing_refresh_never_raises_out_of_snapshot(self):
+        backend = FlakyFleetBackend()
+        backend.login("test-account", "test-user", "test-password")
+        backend.fail_fleet = True
+        bridge = Bridge(backend, clock=lambda: 2000.0)
+        snap = bridge.snapshot()   # must not raise
+        json.dumps(snap)
+
+    def test_concurrent_snapshots_do_not_produce_a_torn_or_duplicated_refresh(self):
+        backend = BlockingFleetBackend()
+        # FakeBackend.login() itself calls fleet() to build its own
+        # LoginResult (see backend.py) -- pre-release the gate so THAT call
+        # goes straight through instead of blocking this test before the
+        # concurrent burst under test even starts.
+        backend.release.set()
+        bridge = Bridge(backend)
+        bridge.login("test-account", "test-user", "test-password")
+        before = backend.fleet_calls
+        # Re-arm the gate for the burst below, and force the throttle to
+        # look expired regardless of how much (real) time login() itself
+        # took, so the burst is guaranteed to be the refresh under test.
+        backend.release.clear()
+        backend.entered.clear()
+        bridge._fleet_refreshed_at = None
+
+        results = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(6)
+
+        def call():
+            barrier.wait(timeout=2)
+            snap = bridge.snapshot()
+            with results_lock:
+                results.append(snap)
+
+        threads = [threading.Thread(target=call) for _ in range(6)]
+        for t in threads:
+            t.start()
+
+        self.assertTrue(backend.entered.wait(2), "no thread ever reached fleet()")
+        # The one thread that won the throttle is now blocked inside
+        # backend.fleet(), holding no Bridge lock -- every OTHER concurrent
+        # snapshot() call must find the throttle already stamped and return
+        # on its own, not sit here waiting on the slow backend call too.
+        for t in threads:
+            t.join(1)
+        still_running = [t for t in threads if t.is_alive()]
+        self.assertEqual(len(still_running), 1,
+                         "a concurrent snapshot() blocked behind another one's fleet() call")
+
+        backend.release.set()
+        still_running[0].join(2)
+        self.assertFalse(still_running[0].is_alive(), "the winning refresh never finished")
+
+        self.assertEqual(backend.fleet_calls - before, 1,
+                         "several concurrent snapshot() calls must cost at most one fleet() call")
+        self.assertEqual(len(results), 6)
+        for result in results:
+            json.dumps(result)
+            self.assertTrue(result["fleet"])
 
 
 class StartupLoginTests(unittest.TestCase):

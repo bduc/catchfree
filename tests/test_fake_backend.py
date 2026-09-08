@@ -84,16 +84,19 @@ class FakeBackendTests(unittest.TestCase):
         self.assertNotIn(FAKE_USER_ID, {h["id"] for h in row["connectedUsers"]})
 
     def test_connecting_to_a_device_someone_else_already_holds_keeps_both_holders(self):
-        # PUMP-7 (id 2) is canned held by a named colleague (58204). Connecting
-        # to it ourselves (a state Talk2M would actually refuse in real life for
+        # LINE-3 (id 3) is canned held by an unresolvable colleague (93841),
+        # and -- unlike PUMP-7 -- is online, so this exercises "someone else
+        # already has it open" without also tripping the offline refusal
+        # (see test_connect_refuses_an_offline_device below). Connecting to
+        # it ourselves (a state Talk2M would actually refuse in real life for
         # most device roles, but nothing in this fake models that refusal) must
         # not silently drop the existing holder -- see fleet()'s own comment.
         from catchfree.backend import FAKE_USER_ID
         self.backend.login("Acme", "bob", "hunter2")
-        self.backend.connect(2)
-        row = [r for r in self.backend.fleet() if r["id"] == 2][0]
+        self.backend.connect(3)
+        row = [r for r in self.backend.fleet() if r["id"] == 3][0]
         holder_ids = {h["id"] for h in row["connectedUsers"]}
-        self.assertEqual(holder_ids, {FAKE_USER_ID, 58204})
+        self.assertEqual(holder_ids, {FAKE_USER_ID, 93841})
 
     def test_two_step_can_be_simulated(self):
         backend = FakeBackend(fail_at="login")
@@ -114,6 +117,37 @@ class FakeBackendTests(unittest.TestCase):
             self.assertEqual(seen[-1].step, step)
             self.assertEqual(seen[-1].status, "fail")
             self.assertEqual(backend.status()["state"], "idle")
+
+    def test_connect_refuses_an_offline_device(self):
+        # PUMP-7 (id 2) is canned offline. The real backend cannot connect to
+        # an offline Ewon -- Talk2M's own connectDevice refuses with
+        # EwonOffline/DeviceNotOnline (see errors.FAULTS) -- so the fake must
+        # refuse it too, or fake mode shows a tunnel to a row it itself just
+        # marked "offline" in the same fleet() answer.
+        self.backend.login("Acme", "bob", "hunter2")
+        with self.assertRaises(Talk2MError) as ctx:
+            self.backend.connect(2)
+        self.assertEqual(ctx.exception.fault.name, "EwonOffline")
+        self.assertEqual(self.backend.status()["state"], "idle")
+
+    def test_connect_refuses_an_offline_device_by_name(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        with self.assertRaises(Talk2MError):
+            self.backend.connect("PUMP-7")
+
+    def test_an_offline_refusal_emits_a_fail_event_at_the_device_step(self):
+        # Mirrors DirectBackend/ConnectSession: endpoint/tunnel/registered
+        # still succeed first -- an offline Ewon is only discovered at the
+        # connectDevice call, i.e. the "device" step -- not refused up front.
+        self.backend.login("Acme", "bob", "hunter2")
+        seen = []
+        self.backend.subscribe(seen.append)
+        with self.assertRaises(Talk2MError):
+            self.backend.connect(2)
+        ok_steps = [e.step for e in seen if e.status == "ok"]
+        self.assertEqual(ok_steps, ["endpoint", "tunnel", "registered"])
+        self.assertEqual(seen[-1].step, "device")
+        self.assertEqual(seen[-1].status, "fail")
 
     def test_a_device_whose_lan_collides_uses_host_routes(self):
         self.backend.login("Acme", "bob", "hunter2")

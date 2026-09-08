@@ -34,6 +34,7 @@ import os
 import queue
 import sys
 import threading
+import time
 
 from . import stats as stats_module
 from .backend import DEVICE_LOG_LINES
@@ -68,6 +69,48 @@ _DRAIN_POLL_INTERVAL = 0.1
 # Sentinel telling _drain to stop, distinct from any real Event. Best-effort
 # only -- see _DRAIN_POLL_INTERVAL above for what backs up its loss.
 _STOP = object()
+
+# How often snapshot() may ask the backend to refresh self._fleet, on this
+# Bridge's own clock -- the fix for the staleness bug this module exists to
+# fix: self._fleet used to be set only by login() and the login-discovery
+# probe (_probe_logged_in), so a fleet row stayed exactly as it was at
+# login for as long as the window then stayed open, however long a device
+# went offline, a colleague connected to it, or lastSeen moved on.
+#
+# This is NOT backend.CONNECTION_INFO_TTL (5s): that bounds how often
+# DirectBackend actually asks TALK2M for the live half of a row, one layer
+# down. This bounds how often THIS Bridge asks its BACKEND at all -- which
+# matters because snapshot() itself is called far more often than a fleet
+# actually needs to be re-read: the desktop window polls it once a second
+# while visible (desktop/model.py), and the browser calls it once per
+# pushed event, which during a connect sequence (five steps, plus a log
+# line per line of openvpn's own output) can be dozens of calls inside a
+# minute. Every one of those, over a ServiceBackend, is a full socket round
+# trip carrying the WHOLE fleet -- up to ~280 device rows for this user, not
+# the handful of bytes status()/stats() cost -- so refreshing on every
+# snapshot() would turn "the window is open" into a socket-traffic storm,
+# doubled again the moment a second front end (this task's own premise: a
+# browser tab and a Qt window, both open at once) is polling the same
+# daemon.
+#
+# 10s -- double CONNECTION_INFO_TTL -- rather than matching it exactly:
+# the daemon's own answer cannot be any fresher than CONNECTION_INFO_TTL to
+# begin with, so asking at exactly that cadence would frequently spend a
+# round trip re-reading a value the daemon itself has not refreshed yet.
+# Doubling it means this Bridge is essentially never the reason a refresh
+# comes back looking stale, while still keeping local traffic well under
+# "one fleet() per poll tick" -- a fleet row goes stale for at most ~10s of
+# a long-lived window, an order of magnitude tighter than "frozen until the
+# process restarts," and comparable to CONNECTION_INFO_TTL's own "a handful
+# of seconds" bar for what counts as fresh enough.
+#
+# connect()/disconnect() bypass this entirely (see _invalidate_fleet_throttle
+# and their own callers below) -- mirroring DirectBackend's own
+# self._connections_fetched_at = None on a change THIS session made itself:
+# the interval exists to bound staleness from changes made elsewhere (another
+# window, another user on the account), never a change this session just
+# caused, which must show up on the very next snapshot().
+_FLEET_REFRESH_INTERVAL = 10.0
 
 # The shape every failed write returns, documented as data rather than only
 # in prose so a front-end (or its own tests) has one place to check it
@@ -319,9 +362,25 @@ class Bridge(object):
     Holds a Backend (any implementation) plus this front-end's own view of
     it -- the account/user this Bridge itself logged in as (None if the
     session predates it, see _probe_logged_in), and the fleet from the last
-    successful login, fleet() call, or login probe -- so snapshot() can
-    answer instantly without a round trip to Talk2M (or the daemon) on every
-    render.
+    successful login, fleet() call, login probe, or throttled background
+    refresh -- so snapshot() can answer instantly without a round trip to
+    Talk2M (or the daemon) on every render.
+
+    That fleet is kept current, not merely populated once: snapshot() asks
+    the backend to refresh it, throttled to _FLEET_REFRESH_INTERVAL (see
+    that constant's own comment for why 10s and why a throttle rather than
+    either "once at login" or "every render"). _store_fleet() is the one
+    place self._fleet is ever written, from every source that can supply a
+    fresh answer -- login(), the login-discovery probe, an explicit fleet()
+    RPC, and _refresh_fleet()'s own throttled read -- so that no matter
+    which of those most recently ran, the next one always sees an
+    up-to-date throttle clock and never spends a redundant round trip
+    confirming what was just established. `_fleet_lock` guards only that
+    clock and the swap of self._fleet itself -- never held across the
+    backend.fleet() call that fills it, for the same reason `_lock` below
+    is never held across a call into the backend: a ServiceBackend's
+    fleet() is a socket round trip, callable at once from a Qt worker
+    thread, an HTTP handler thread, and this Bridge's own pump thread.
 
     Event delivery is decoupled from whatever thread produces an event.
     DirectBackend._emit calls _push synchronously, on either the thread
@@ -355,7 +414,7 @@ class Bridge(object):
     ERROR_ENVELOPE = ERROR_ENVELOPE
 
     def __init__(self, backend, on_event=None, settings_path=None,
-                 default_account=None, default_user=None):
+                 default_account=None, default_user=None, clock=time.monotonic):
         self._backend = backend
         # The class name, not a friendlier label invented here: this is a
         # debugging aid, folded into snapshot() and read by the log pane's
@@ -387,6 +446,25 @@ class Bridge(object):
         self._startup_error = None
         self._startup_two_step = None
         self._fleet = []
+        # time.monotonic() by default -- this only ever measures an elapsed
+        # interval against _FLEET_REFRESH_INTERVAL, never a wall-clock
+        # reading, so it must never be confused by an NTP step, DST, or a
+        # suspended laptop (see backend.DirectBackend's own `clock`
+        # parameter for the same reasoning, one layer down). Injectable so
+        # tests can move "time" deterministically instead of sleeping real
+        # seconds to observe the throttle.
+        self._clock = clock
+        # When self._fleet was last written by _store_fleet(), on self._clock
+        # -- None means "never", which _refresh_fleet() always treats as
+        # "the throttle has elapsed" so the very first refresh after a login
+        # is never held back by an interval that has not started yet.
+        # connect()/disconnect() reset this to None on success (see
+        # _invalidate_fleet_throttle) so a change THIS session just made is
+        # never delayed behind the throttle either.
+        self._fleet_refreshed_at = None
+        # Guards only `_fleet_refreshed_at` and the swap of `_fleet` -- never
+        # the backend.fleet() call in between. See the class docstring.
+        self._fleet_lock = threading.Lock()
         # Tri-state, not a bool: None means "never probed", so snapshot() knows
         # to ask once; True/False is the cached answer after that. See
         # _probe_logged_in() for what "ask" means and why it is safe to cache.
@@ -520,6 +598,19 @@ class Bridge(object):
         # snapshot the fleet a beat too early on the exact render this whole
         # fix is for: the first one after a rediscovered session.
         logged_in = self._probe_logged_in(service_ok)
+        # THIS call is the fix for the staleness bug this task exists to
+        # close: without it, self._fleet is set once (by login() or the
+        # probe just above) and never again for the rest of this Bridge's
+        # life, however long the window stays open. Only reachable once a
+        # session is known to exist -- a Bridge nobody has logged into has
+        # no fleet to refresh, and _probe_logged_in already returned False
+        # without spending a call finding that out. Throttled to
+        # _FLEET_REFRESH_INTERVAL inside _refresh_fleet() itself, so calling
+        # it unconditionally on every snapshot() here is exactly right: the
+        # throttle, not this call site, is what keeps a render (or a burst
+        # of connect events) from turning into one fleet() round trip each.
+        if logged_in:
+            self._refresh_fleet()
         return {
             "state": (status or {}).get("state", State.IDLE),
             "status": status,
@@ -619,6 +710,106 @@ class Bridge(object):
             "daemonVersion": skew.daemon_version,
         }
 
+    def _store_fleet(self, rows):
+        """The one place self._fleet is ever written -- from login(), the
+        login-discovery probe, an explicit fleet() RPC, or _refresh_fleet()'s
+        own throttled read, whichever most recently produced a real answer.
+
+        Also stamps the fleet-refresh throttle clock (self._fleet_refreshed_at)
+        to "now": every one of those callers just gave self._fleet an answer
+        as fresh as this moment, so the throttle must treat it that way too
+        -- otherwise _refresh_fleet(), running moments later inside the same
+        or the very next snapshot(), would see a throttle that still looks
+        "expired" and spend a redundant round trip confirming what login()
+        or the probe just established. That redundant call is exactly what
+        test_the_login_probe_is_cached_not_repeated and
+        test_a_bridge_that_logs_in_itself_never_probes (test_bridge.py) guard
+        against.
+
+        `_fleet_lock` here is deliberately the entire critical section: the
+        backend call that produced `rows` already happened in the caller,
+        outside any lock, so there is nothing blocking to hold this one
+        across.
+        """
+        with self._fleet_lock:
+            self._fleet = rows
+            self._fleet_refreshed_at = self._clock()
+
+    def _invalidate_fleet_throttle(self):
+        """Force the next _refresh_fleet() to run regardless of how recently
+        the last one did.
+
+        Called by connect() and disconnect() on their own success, mirroring
+        DirectBackend._refresh_connections' own `self._connections_fetched_at
+        = None` one layer down: THIS session just changed the account's
+        connection state, and the whole point of this task is that the
+        change must be visible on the very next snapshot(), not up to
+        _FLEET_REFRESH_INTERVAL seconds later. The throttle exists to bound
+        staleness from changes made elsewhere (another window, another user
+        on the account); a change this session made itself is never worth
+        delaying.
+        """
+        with self._fleet_lock:
+            self._fleet_refreshed_at = None
+
+    def _refresh_fleet(self):
+        """Ask the backend for a fresh fleet, at most once every
+        _FLEET_REFRESH_INTERVAL seconds of self._clock.
+
+        The check-and-stamp of the throttle clock is one atomic critical
+        section (`with self._fleet_lock`), and the stamp happens BEFORE the
+        backend is ever called -- both on purpose, mirroring
+        DirectBackend._refresh_connections' own "stamped before the call,
+        success or failure alike" contract one layer down:
+
+        - Atomic check-and-stamp is what makes concurrent callers safe. Two
+          threads racing into this method cannot both see the throttle as
+          "expired": whichever gets the lock first stamps it immediately, so
+          the second one finds it already fresh and returns without ever
+          calling self._backend.fleet() at all -- at most one refresh per
+          interval, however many threads ask, and never a "torn" read where
+          two answers interleave into self._fleet.
+        - Stamping before the call, rather than only after a success, means
+          a FAILING refresh backs off by the same interval as a successful
+          one: a role-gated or flaky backend must not be retried on every
+          single snapshot() while it keeps failing, the same "do not hammer
+          it" rule backend.py's own _fetch_firmware/_fetch_users/
+          _fetch_log_categories already follow for their own best-effort
+          fetches.
+
+        The lock is released before self._backend.fleet() is ever called --
+        never held across a backend call, the hard-won invariant this
+        project already keeps for DirectBackend._sampler_lock and every
+        other lock in this file (see the class docstring, and close()'s own
+        `_lock`). A ServiceBackend's fleet() is a socket round trip; holding
+        a lock across it would serialize every concurrent snapshot() caller
+        (a Qt worker thread, an HTTP handler thread, this Bridge's own pump)
+        behind whichever one happened to reach here first.
+
+        Never raises, and a failure leaves self._fleet exactly as it was:
+        the same "keep the last known-good answer" contract
+        DirectBackend._refresh_connections makes for the live half of a row,
+        applied one layer up. A caller of snapshot() cannot distinguish "just
+        refreshed" from "refresh failed, still showing the last good fleet"
+        -- both look like a complete, usable snapshot, and neither should
+        need separate handling.
+        """
+        with self._fleet_lock:
+            now = self._clock()
+            if (self._fleet_refreshed_at is not None
+                    and now - self._fleet_refreshed_at < _FLEET_REFRESH_INTERVAL):
+                return
+            self._fleet_refreshed_at = now
+        try:
+            fleet = self._backend.fleet()
+        except Talk2MError:
+            return
+        except Exception as exc:
+            _diagnostic("snapshot.fleet", exc)
+            return
+        with self._fleet_lock:
+            self._fleet = fleet
+
     def _probe_logged_in(self, service_ok):
         """Whether a Talk2M session exists, discovered rather than remembered.
 
@@ -638,6 +829,11 @@ class Bridge(object):
         same case). A hit is doubly useful: it also seeds self._fleet, so a
         rediscovered session renders its fleet immediately instead of an empty
         list until something else happens to call fleet().
+
+        The fleet this seeds also stamps _refresh_fleet()'s own throttle (see
+        _store_fleet) -- so the snapshot() call that just ran this probe does
+        not immediately follow it with a second, redundant fleet() call of
+        its own.
 
         Cached in self._logged_in once known, because snapshot() is called on
         every render and every pushed event -- polling fleet() that often
@@ -665,7 +861,7 @@ class Bridge(object):
         if not service_ok:
             return False
         try:
-            self._fleet = self._backend.fleet()
+            self._store_fleet(self._backend.fleet())
             self._logged_in = True
         except Talk2MError:
             self._logged_in = False
@@ -705,8 +901,14 @@ class Bridge(object):
 
     def fleet(self):
         try:
-            self._fleet = self._backend.fleet()
-            return {"ok": True, "rows": list(self._fleet)}
+            rows = self._backend.fleet()
+            # An explicit ask, so it always goes to the backend regardless of
+            # _refresh_fleet()'s own throttle -- but it still counts as a
+            # fresh answer for that throttle's own purposes (see
+            # _store_fleet), so the automatic refresh inside the next
+            # snapshot() does not immediately repeat this same call.
+            self._store_fleet(rows)
+            return {"ok": True, "rows": list(rows)}
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
@@ -841,7 +1043,11 @@ class Bridge(object):
             return {"ok": False, "twoStep": result.two_step or {}, "error": None}
         self._account = account
         self._user = user
-        self._fleet = list(result.fleet or [])
+        # _store_fleet(), not a direct assignment: this also stamps the
+        # fleet-refresh throttle (see _refresh_fleet), so a snapshot() taken
+        # moments later does not spend a redundant fleet() call re-confirming
+        # what login() just established.
+        self._store_fleet(list(result.fleet or []))
         # Known now, without a probe: this call is itself the proof. Also
         # short-circuits _probe_logged_in for the rest of this Bridge's life,
         # so a snapshot() taken moments later does not spend a fleet() call
@@ -852,22 +1058,29 @@ class Bridge(object):
 
     def connect(self, device_id):
         try:
-            return {"ok": True, "result": self._backend.connect(device_id)}
+            result = self._backend.connect(device_id)
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
             _diagnostic("connect", exc)
             return _error(exc)
+        # THIS session just changed the account's connection state -- the
+        # next snapshot() must show it immediately, not up to
+        # _FLEET_REFRESH_INTERVAL seconds later. See
+        # _invalidate_fleet_throttle's own docstring.
+        self._invalidate_fleet_throttle()
+        return {"ok": True, "result": result}
 
     def disconnect(self):
         try:
             self._backend.disconnect()
-            return {"ok": True}
         except Talk2MError as exc:
             return _error(exc)
         except Exception as exc:
             _diagnostic("disconnect", exc)
             return _error(exc)
+        self._invalidate_fleet_throttle()   # see connect()'s own comment
+        return {"ok": True}
 
     def add_device_log(self, device_id, message, categories=None):
         """Write one line to a device's Talk2M logbook. The only write here.
