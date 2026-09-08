@@ -116,6 +116,7 @@ Verified the hard way; do not re-derive:
 | `catchfree/daemon.py` | `catchfreed`: the privileged service — owns the `Backend`, the socket, the idle reaper |
 | `catchfree/service.py` | `ServiceBackend`: the `Backend` interface spoken over the daemon's socket, for unprivileged clients |
 | `catchfree/cli.py` | argparse, commands, credentials, `main()` |
+| `catchfree/display.py` | the display helpers every front end shares — byte counts, relative ages, LAN networks, firmware, holder structure. Stdlib only. Moved out of `cli.py`: a GUI importing from the command line is the arrow pointing backwards. Wording that is deliberately different per front end does NOT live here |
 | `catchfree/__main__.py` | `python3 -m catchfree` entry point |
 | `catchfree.py` | executable entry point; the CLI lives in `catchfree/cli.py` |
 | `catchfree/bridge.py` | all front-end logic, stdlib-only, no transport in it, shared by every front end; also settings persistence (`~/.config/catchfree/config.json`) |
@@ -123,9 +124,13 @@ Verified the hard way; do not re-derive:
 | `catchfree/web/urlfile.py` | where a running `catchfree web --daemon` publishes itself |
 | `catchfree/web/assets/` | `index.html`, `style.css`, `app.js` — no build step, no npm |
 | `catchfree/desktop/qt.py` | the ONLY door into the Qt front end: the three soft-failure modes, `--check`. Stdlib-only at module scope — every PyQt6 import is inside a function |
-| `catchfree/desktop/menu.py` | what the tray's menu *says*, decided without Qt: the four icon states, the headline, uptime/throughput, the recent list. Stdlib only |
+| `catchfree/desktop/menu.py` | what the tray's menu *says*, decided without Qt: the five icon states, the headline, uptime/throughput, the recent list. Stdlib only |
+| `catchfree/desktop/fleet.py` | what the fleet *window* shows, decided without Qt: the eight columns, the search, the four chips, the sort keys, the checklist, the recent-id codec. Stdlib only |
 | `catchfree/desktop/icon.py` | the tray icon, painted with `QPainter` — no PNGs. Follows the session's colour scheme, so the palette is `style.css`'s two blocks |
-| `catchfree/desktop/tray.py` | `QSystemTrayIcon`, its menu, and the two thread crossings (`EventRelay`, `Worker`) |
+| `catchfree/desktop/tray.py` | `QSystemTrayIcon`, its menu, and the two thread crossings (`EventRelay`, `Worker`). Owns the Bridge, the poller and the window |
+| `catchfree/desktop/model.py` | `FleetModel` (`QAbstractTableModel`) + `FleetProxy` (`QSortFilterProxyModel`). Decides nothing; `fleet.py` does |
+| `catchfree/desktop/window.py` | the fleet window. Holds no session: it renders what the tray hands it and emits intents back |
+| `tools/fleetdemo.py` | dev-only: the window against a generated 280-site fleet, for measuring and screenshotting offscreen |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
@@ -151,10 +156,11 @@ from a Windows eCatcher install.
   that blocks `PyQt6` in `sys.meta_path` and then runs the CLI.
 - **The desktop front end fails softly, in three distinct modes**, and this is a requirement rather
   than a nicety (see the spec). No PyQt6 → name the apt package. Qt cannot start → point at
-  `catchfree web`, which needs no display. No system tray → say so; today that is fatal because the
-  tray *is* the front end, and it stops being fatal the moment the fleet window lands. Every one
-  ends in one short line and a non-zero exit; **no traceback ever reaches the user**.
-  `catchfree gui --check` reports all three without opening anything.
+  `catchfree web`, which needs no display. Both end in one short line and a non-zero exit; **no
+  traceback ever reaches the user**. The third — no system tray — is **no longer fatal**: the fleet
+  window opens, one line says there is no icon, Quit comes from the window (its button or Ctrl+Q),
+  and `--check` reports it beside an exit code of **0**. `catchfree gui --check` reports all three
+  without opening anything.
 - **The web UI installs nothing.** `catchfree web` binds a loopback port, prints a URL carrying a
   one-time token, and opens the user's browser at it. No venv, no system package, no `--check`.
   `--no-browser` prints the URL and waits, which is also how you drive it over an SSH-forwarded port
@@ -180,13 +186,19 @@ planning, fault translation, the connect state machine, dump redaction — plus 
 security model, endpoint by endpoint (`tests/test_web_server.py`). It never calls Talk2M. Live calls
 are still the only proof the protocol matches, so run `list` after touching transport or login.
 
-The desktop front end is split across two files for the same reason its package is:
-`tests/test_desktop.py` runs with no Qt at all (the menu's wording and state rules, the three
-soft-failure messages, and the subprocess that blocks `PyQt6` outright), and
-`tests/test_desktop_tray.py` drives a real `QApplication` under `offscreen` — the queued signal
-proved to run its slot on the GUI thread and not the emitter's, a slow or raising slot proved not to
-reach Bridge's pump thread, and Quit proved not to disconnect. It skips whole when PyQt6 is absent,
-so the suite still runs on a bare box.
+The desktop front end is split across four files for the same reason its package is. Two need no Qt
+at all: `tests/test_desktop.py` (the menu's wording and state rules, the three soft-failure
+messages, and the subprocess that blocks `PyQt6` outright) and `tests/test_desktop_fleet.py` (the
+window's columns, search, chips, sort keys, holder wording, checklist and recent-id codec). Two
+drive a real `QApplication` under `offscreen` and skip whole when PyQt6 is absent, so the suite
+still runs on a bare box: `tests/test_desktop_tray.py` — the queued signal proved to run its slot on
+the GUI thread and not the emitter's, a slow or raising slot proved not to reach Bridge's pump
+thread, and Quit proved not to disconnect — and `tests/test_desktop_window.py`, which loads 280 rows,
+counts each filter, connects through the window's own button and watches the checklist advance.
+
+Anything asserting on a widget's `isVisible()` has to `show()` the window first: Qt answers "is this
+on screen", not "would this be drawn", so every child of a hidden window reports False regardless of
+its own state. Offscreen, so nothing appears on anyone's desktop.
 
 `tests/js/` is the web layer's own suite: `tests/js/dom.js` is a hand-cut DOM (no npm, no jsdom, no
 `package.json`) and `harness.js` runs the real `index.html` + `app.js` in a `node:vm` context, with a

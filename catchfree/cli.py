@@ -1,8 +1,6 @@
 """The command line: argv in, backend calls, text out. No protocol, no openvpn."""
 
 import argparse
-import datetime
-import ipaddress
 import json
 import os
 import shutil
@@ -15,6 +13,13 @@ import webbrowser
 import xmlrpc.client
 
 from .backend import DEVICE_LOG_LINES, DirectBackend, FakeBackend, log_message
+# Re-exported, not merely used: these six were defined in this file until the
+# fleet window became their third caller, and a GUI importing from the command
+# line is the dependency arrow pointing backwards (see display.py's own
+# docstring). They keep their `cli.format_*` names here so nothing that already
+# reaches for them -- the tests included -- has to care that they moved.
+from .display import (format_bytes, format_firmware, format_holders, format_lan,
+                      format_last_seen, format_rate)
 from .dump import json_default
 from .errors import Talk2MError
 from .protocol import ACCOUNT_SERVER
@@ -234,120 +239,6 @@ def warn_stale_service(backend, rows=None, warned=None):
 
 
 # -- commands
-
-def format_last_seen(value, now=None):
-    """`lastSeen` (an ISO-8601 string, or None) -> a short relative age.
-
-    45s, 3m, 4h, 6d -- the coarsest unit that fits, floored. `None` -- absent
-    from Talk2M, or a value that failed to parse -- renders as "-", the same
-    "not measured" convention as format_bytes/format_rate, never as an empty
-    column and never as the word "never" (Talk2M not reporting a date is not
-    the same claim as "this device has never been seen").
-
-    Talk2M's dateTime.iso8601 values carry no UTC offset; the decompiled
-    encoder (XmlRpcDateUtils, see src/) always formats in UTC, so a naive
-    (offset-less) value here is treated as UTC rather than local time.
-    """
-    if not value:
-        return "-"
-    try:
-        seen = datetime.datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        return "-"
-    if seen.tzinfo is None:
-        seen = seen.replace(tzinfo=datetime.timezone.utc)
-    reference = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
-    if reference.tzinfo is None:
-        reference = reference.replace(tzinfo=datetime.timezone.utc)
-    elapsed = max(0.0, (reference - seen).total_seconds())
-    if elapsed < 60:
-        return "%ds" % elapsed
-    minutes = elapsed / 60
-    if minutes < 60:
-        return "%dm" % minutes
-    hours = minutes / 60
-    if hours < 24:
-        return "%dh" % hours
-    return "%dd" % (hours / 24)
-
-
-def format_lan(row):
-    """The machine LAN as one short field: network address, prefix length.
-
-    Not `lanIp/subnetMask`, which this printed until `last seen` was added
-    after it and exposed the consequence: a dotted mask makes the field 27
-    characters against a column 18 wide, so every column to its right came
-    out ragged. Two other reasons to prefer this form. It is the same thing
-    the GUI's fleet list shows, and the two disagreeing about a column they
-    both label "lan" is a small trap of its own. And it is the network that
-    actually gets routed -- `ip route add <this> via <vpn ip>` -- rather than
-    the Ewon's own address within it, which the expanded detail still shows.
-
-    Falls back to whatever it was handed if that does not parse: a display
-    helper has no business raising on odd data from a remote fleet.
-    """
-    lan_ip, mask = row.get("lanIp"), row.get("subnetMask")
-    if not lan_ip:
-        return "-"
-    if not mask:
-        return lan_ip
-    try:
-        return str(ipaddress.IPv4Network("%s/%s" % (lan_ip, mask), strict=False))
-    except ValueError:
-        return "%s/%s" % (lan_ip, mask)
-
-
-def format_firmware(row):
-    """`firmware`/`firmwareStatus` -> one short field: version, security flag folded in.
-
-    "which of my sites need a security update" is the actual question this data
-    answers (see backend._fetch_firmware), so that fact has to be visible in a
-    fixed-width table without a column of its own -- a `!` prefix does that: it
-    lands in the same character position on every row (this column is
-    left-aligned), so scanning straight down catches it the way scanning the
-    `status` column already catches "offline" without reading the whole word.
-    A prefix rather than a suffix on purpose, for that same reason: a suffix's
-    position drifts with the length of the version string above and below it.
-
-    `None` (genuinely unknown -- see backend._unknown_firmware_status) renders
-    as "-", the same "not measured" convention as format_bytes/format_last_seen.
-    Uses .get() throughout: a row from a daemon whose fleet_rows() predates
-    these two keys entirely must still render, not KeyError.
-    """
-    version = row.get("firmware") or "-"
-    status = row.get("firmwareStatus") or {}
-    return ("!" + version) if status.get("securityUpgradeAvailable") else version
-
-
-def format_holders(row):
-    """`connectedUsers` (a list of backend._holder() dicts) -> one short field:
-    free / ours / someone else's.
-
-    "-" when nobody has the device open, or when the row predates the key
-    entirely (a stale daemon's fleet_rows(), same tolerance format_firmware
-    and format_last_seen already have). "you" when this session's own user is
-    one of the holders -- decided by the holder's own `isMe`, which backend.py
-    already decided by comparing ids, never by comparing names, so this
-    function does not need to and must not repeat that comparison itself.
-    Otherwise the first holder's name, or "user <id>" when Talk2M's own
-    UserInfo could not be resolved for it (see backend._fetch_users) -- never
-    a blank, and never a guessed name. A second (or third...) holder is
-    folded into a trailing "+N" rather than listed out: connectDevice is
-    exclusive per Talk2M user, so more than one holder at a time is the
-    unusual case, and this is a summary for a fixed-width table, not a full
-    accounting (`dump` is that). When one of several holders is us, "you"
-    still wins the headline -- the fact this session already has the device
-    is more actionable than naming whoever else also shows up connected.
-    """
-    holders = row.get("connectedUsers") or []
-    if not holders:
-        return "-"
-    mine = next((h for h in holders if h.get("isMe")), None)
-    headline = mine or holders[0]
-    label = "you" if headline.get("isMe") else (headline.get("name") or "user %s" % headline.get("id"))
-    extra = len(holders) - 1
-    return label if extra <= 0 else "%s +%d" % (label, extra)
-
 
 def _cell(value):
     """One table cell, flattened to something a terminal draws at its own length.
@@ -579,27 +470,6 @@ def cmd_list(backend, args):
     # already treats "no shared guard" (None) the same as "nothing to share
     # this with".
     warn_stale_service(backend, fleet, warned=getattr(args, "_skew_warned", None))
-
-
-def format_bytes(value):
-    """Human-readable byte count. `None` (not measured) renders as "-", never "0".
-
-    The unit is chosen on the value rounded to the one decimal place actually
-    printed, not on the raw float -- 1048575 bytes is 1023.999... KiB, and
-    printing that unrounded would pick "KiB" and then display "1024.0 KiB",
-    a magnitude that has already spilled into the next unit up.
-    """
-    if value is None:
-        return "-"
-    scaled = float(value)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if unit == "TiB" or round(scaled, 1) < 1024:
-            return "%d B" % scaled if unit == "B" else "%.1f %s" % (scaled, unit)
-        scaled /= 1024.0
-
-
-def format_rate(value):
-    return "-" if value is None else "%s/s" % format_bytes(value)
 
 
 def cmd_status(backend, args):

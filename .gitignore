@@ -10,6 +10,7 @@ src/
 # with a `!tools/<name>` line: git cannot un-ignore a file inside an ignored
 # directory.
 tools/*
+!tools/fleetdemo.py
 
 # Captured session material (the pvk is an OpenVPN private key)
 *.ovpn

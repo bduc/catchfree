@@ -188,13 +188,24 @@ marker in the topbar.
 
 ## Desktop front end
 
-`catchfree gui` puts a system tray icon on the panel — the connection's state in one glance, and a
-menu with the current device, its uptime and throughput, Disconnect, a short list of devices to
-connect to, a way into the web UI, and Quit. Like the web UI it is `ServiceBackend`-only and never
-runs privileged; unlike it, it needs a desktop.
+`catchfree gui` is a native KDE application: a system tray icon, and a fleet window.
+
+The **tray icon** carries the connection's state in one glance — green connected, amber connecting or
+degraded, grey idle, red failed — and its menu has the current device with its uptime and throughput,
+Disconnect, a short list of recent sites, the fleet window, a way into the web UI, and Quit.
+
+The **fleet window** is the whole account in one sortable, searchable table: status, name, serial,
+description, LAN, last seen, who has it open, and firmware with a marker on anything waiting for a
+security update. Search matches name, description, serial and LAN; the four filters are All, Online,
+Offline and Connected, and they combine with the search rather than replacing it. Above the table is
+the connection itself: the five-step checklist while connecting, then the live gateway, interface,
+routes, throughput and latency, and Disconnect. A left click on the tray icon raises it, and closing
+it leaves the application running in the panel.
+
+Like the web UI it is `ServiceBackend`-only and never runs privileged; unlike it, it needs a desktop.
 
 ```bash
-catchfree gui             # the tray icon
+catchfree gui             # the tray icon and the fleet window
 catchfree gui --check     # report whether it can run here, and exit; opens nothing
 ```
 
@@ -210,9 +221,14 @@ display       wayland
 system tray   available
 ```
 
-**Quitting the tray never drops a tunnel.** `catchfreed` holds it, so quitting is exactly like
-closing a terminal — the tunnel stays up and `catchfree status` still sees it. Only `disconnect`
-(from the menu, the CLI or the web UI) tears one down.
+A session with no system tray at all — a bare window manager, or a Plasma session with the tray
+widget removed — is not an error: the window opens anyway, one line says there is no icon, and Quit
+comes from the window itself (its Quit button, or Ctrl+Q).
+
+**Quitting never drops a tunnel.** `catchfreed` holds it, so quitting is exactly like closing a
+terminal — the tunnel stays up and `catchfree status` still sees it. Only `disconnect` (from the
+menu, the window, the CLI or the web UI) tears one down. Closing the fleet window is not even
+quitting: the tray stays, the way a panel application behaves.
 
 ## How it works
 
@@ -251,10 +267,10 @@ is in **[PROTOCOL.md](PROTOCOL.md)**. Read it before changing the client.
 - **NAP/stunnel (443) fallback** for sites where both UDP 1194 and TCP are blocked. eCatcher wraps
   OpenVPN in stunnel there; see `Talk2MClientStunnel.ovpn` and `stunnel.conf` in the eCatcher install.
 - **Multi-device access** in one process (needs one Talk2M user per concurrent device).
-- **The desktop fleet window.** `catchfree gui` is the tray icon only; the sortable, filterable fleet
-  list and the connection card belong in a real window next to it. Until it exists, a session with no
-  system tray has nothing to fall back on and `catchfree gui` refuses there rather than running
-  invisibly — see `catchfree/desktop/qt.py`'s `TRAY_MESSAGE`.
+- **A device's Talk2M logbook in the fleet window.** `Bridge.device_log`/`add_device_log` are there
+  and the CLI uses them; the window shows neither yet, so leaving a note on disconnect is still
+  `catchfree disconnect --note`.
+- **Remembering the window's own geometry and column widths** across restarts.
 
 ## Regenerating the decompiled reference
 

@@ -100,6 +100,23 @@ SETTINGS_DEFAULTS = {
     "apiHost": "",             # CATCHFREE_SERVER escape hatch; "" = the built-in host
     "clientRevision": "",      # CATCHFREE_REVISION escape hatch; "" = the built-in one
     "logVerbosity": "normal",  # "quiet" | "normal" | "verbose"
+    # Device ids this desktop front end has connected to, most recent first,
+    # comma-separated. A STRING and not a list, because every field in this
+    # schema is a plain string and _valid_setting() enforces exactly that --
+    # adding the first non-string field would mean a type check per key here
+    # and a type check per key in every front end, for one value. The desktop
+    # front end owns the encoding (see desktop/fleet.py's recent_ids/
+    # recent_setting, which also cap it) and treats anything unparsable as an
+    # empty list, the same way _load_settings treats an unreadable file.
+    #
+    # This is device IDENTIFIERS, nothing else: no names, no addresses, and
+    # certainly nothing credential-shaped. It is the one piece of front-end
+    # state that is genuinely worthless if it does not survive a restart --
+    # "the sites I actually use" is the whole value of a recent list, and a
+    # tray that forgets it every login has none. Before this, menu.py's
+    # recent_devices() carried a paragraph explaining that there was nowhere
+    # to put it; there is now.
+    "recentDevices": "",
 }
 
 # The only accepted values for the two fields that are not free text. Any

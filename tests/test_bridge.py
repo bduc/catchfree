@@ -857,6 +857,10 @@ DEFAULT_SETTINGS = {
     "apiHost": "",
     "clientRevision": "",
     "logVerbosity": "normal",
+    # The desktop front end's recent-device list, comma-separated ids. Empty
+    # until something has been connected to; see SETTINGS_DEFAULTS' own note
+    # on why it is a string rather than the first list-shaped field.
+    "recentDevices": "",
 }
 
 
@@ -947,6 +951,7 @@ class SettingsTest(unittest.TestCase):
             "apiHost": "client.api.talk2m.com",
             "clientRevision": "7.0.3",
             "logVerbosity": "verbose",
+            "recentDevices": "3,1,42",
         }
         put = bridge.set_settings(patch)
         self.assertTrue(put["ok"])

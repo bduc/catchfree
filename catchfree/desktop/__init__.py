@@ -7,12 +7,20 @@ module (PyQt6), and the boundary is drawn deliberately:
   inside the function that needs it, so it can be imported -- and its three
   failure messages tested -- on a box with no Qt at all. It is what `cli.py`
   reaches for, and the only door into the rest of this package.
-- `menu.py` is stdlib-only, full stop: what the tray's menu SAYS, decided
-  without a toolkit, so the wording and the state rules are testable bare and
-  can be reused by the window when it lands.
-- `icon.py` and `tray.py` import PyQt6 at module scope, because a QObject
-  subclass cannot be declared without it. Nothing imports them directly;
-  `qt.front_end()` does, after `qt.load()` has already proved Qt is there.
+- `menu.py` and `fleet.py` are stdlib-only, full stop: what the tray's menu
+  SAYS and what the fleet window SHOWS, both decided without a toolkit, so the
+  wording, the state rules, the columns, the filters and the sort orders are
+  all testable bare. Anything that is a decision belongs in one of these two.
+- `icon.py`, `tray.py`, `model.py` and `window.py` import PyQt6 at module
+  scope, because a QObject subclass cannot be declared without it. Nothing
+  imports them directly; `qt.front_end()` does, after `qt.load()` has already
+  proved Qt is there. `tray.py` is the only entry point among them -- it owns
+  the Bridge and builds the window; the window owns no session and asks for
+  things by emitting signals at the tray.
+
+Shared display helpers -- byte counts, LAN networks, holder structure -- live
+in `catchfree/display.py`, not in `cli.py`. The dependency arrow points from
+every front end towards that module and never between two front ends.
 
 That layering is the whole soft-failure story (see the spec's "Missing
 libraries must fail softly"): `import catchfree.cli` must succeed with no Qt

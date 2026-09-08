@@ -20,11 +20,24 @@ SHAPE CARRIES STATE TOO, not just colour. A tray icon is 22 pixels in the
 corner of a screen, far from any label, and a person who cannot separate green
 from red gets nothing at all from a palette:
 
-    connected   a filled disc          -- settled, live
+    connected   a filled disc, green   -- settled, live
+    degraded    a filled disc, amber   -- live, but one subnet went to host
+                                          routes; the shape says "there is a
+                                          tunnel", the colour says "not the
+                                          way you asked for"
     connecting  a thick hollow ring    -- in progress; the web UI's own
                                           "active step" dot, which is hollow
     idle        a thin hollow ring     -- the web UI's idle dot, grey
     failed      a filled disc with a transparent bar punched through it
+
+DEGRADED SHARES CONNECTING'S AMBER AND CONNECTED'S SHAPE, deliberately. Those
+are the two facts about it, and each is carried by the channel that already
+means it here: colour is state, shape is progress. A fifth colour would be a
+fifth thing to distinguish at 22 pixels for no gain, and a fifth shape would
+imply it is a different KIND of thing from a connection, which it is not -- it
+is a connection with a caveat. The web UI reaches the same place from the other
+direction: `body[data-card="conflict"] { --state: var(--warn) }` is the same
+amber as connecting, on a card that is otherwise the connected one.
 
 The bar is punched with CompositionMode_Clear rather than painted in a
 background colour, because the background is a panel this process cannot see:
@@ -34,21 +47,24 @@ a transparent cut reads on any panel, a "white" bar reads on exactly one.
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 
-from .menu import CONNECTED, CONNECTING, FAILED, IDLE
+from .menu import CONNECTED, CONNECTING, DEGRADED, FAILED, IDLE
 
 # style.css :root -- the dark theme's state colours, plus --text-dim for idle
 # (idle is not a state worth a colour; the web UI's idle dot is grey too).
+# DEGRADED reads --warn, the same variable style.css gives a conflicted card.
 DARK = {
     CONNECTED: "#4cc38a",
     CONNECTING: "#e0a13a",
+    DEGRADED: "#e0a13a",
     FAILED: "#e5615a",
     IDLE: "#8b959d",
 }
 
-# style.css's `@media (prefers-color-scheme: light)` block, same four names.
+# style.css's `@media (prefers-color-scheme: light)` block, same five names.
 LIGHT = {
     CONNECTED: "#1a7f52",
     CONNECTING: "#8a5a05",
+    DEGRADED: "#8a5a05",
     FAILED: "#c33a33",
     IDLE: "#5b666e",
 }

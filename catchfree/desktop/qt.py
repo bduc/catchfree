@@ -73,18 +73,24 @@ PLUGIN_MESSAGE = (
     "       that is not installed.\n"
     "       the browser UI needs none of it: catchfree web")
 
-# Mode 3. Today this is a refusal, because the tray is the whole front end and
-# without one there is nothing left to show -- and a process with no window and
-# no tray icon is invisible and, on a session with no tray, effectively
-# unkillable from the desktop. ONCE THE FLEET WINDOW EXISTS THIS MUST STOP
-# BEING FATAL: open the window, skip the tray, print one line saying so, and
-# let Quit come from the window's own menu (see the spec's mode 3, and
-# `run()`'s own comment at the point where this is raised).
+# Mode 3, and it is NOT a refusal any more. It was one while the tray was the
+# whole front end: a process with no window and no tray icon is invisible and,
+# on a session with no tray, effectively unkillable from the desktop. The fleet
+# window removed that objection -- `tray.run()` now opens the window, skips the
+# icon, prints one line saying so, and Quit comes from the window itself. This
+# text is therefore a WARNING, printed by `--check` beside an exit code of 0,
+# and `Unavailable(REASON_TRAY)` is no longer raised anywhere.
+#
+# REASON_TRAY itself is kept rather than deleted. `--check` still reports the
+# condition, callers still branch on the reason, and a front end that genuinely
+# cannot run without a tray -- if one ever exists -- would want it back with its
+# meaning intact.
 TRAY_MESSAGE = (
     "Qt started, but this session has no system tray to put an icon in.\n"
     "       that is a bare window manager, or a Plasma session with the system\n"
     "       tray widget removed.\n"
-    "       use the browser UI instead: catchfree web")
+    "       the fleet window opens anyway; quit it from the window itself\n"
+    "       (its Quit button, or Ctrl+Q).")
 
 # What cli.py returns for any of the three. One code, because from a shell's
 # point of view they are one thing: the desktop front end did not start.
@@ -315,9 +321,11 @@ def check(out=None, verbose=False):
     real session that means a connection to the compositor and nothing
     visible.
 
-    Exit 1 for a missing tray is a statement about TODAY, when the tray is the
-    whole front end. Once the fleet window exists, no tray becomes a warning
-    with a 0 beside it -- see TRAY_MESSAGE.
+    A MISSING TRAY EXITS 0. It is a warning, not a blocker: the fleet window
+    opens without one, and `catchfree gui` on such a session works. Reporting
+    it is still worth doing -- "where did my icon go" is a real question -- but
+    exiting non-zero for it would make every script that gates on `--check`
+    refuse to start a front end that runs perfectly well. See TRAY_MESSAGE.
     """
     stream = out or sys.stdout
 
@@ -345,8 +353,8 @@ def check(out=None, verbose=False):
     line("display", app.platformName() or "unknown")
 
     if not tray_available():
-        line("system tray", "not available")
-        advice("this session has no system tray; use the browser UI: catchfree web")
-        return EXIT_UNAVAILABLE
+        line("system tray", "not available (the window still opens)")
+        advice("no icon on the panel; quit from the window itself, or Ctrl+Q")
+        return 0
     line("system tray", "available")
     return 0

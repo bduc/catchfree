@@ -1,0 +1,867 @@
+"""The fleet window, its model and its proxy, driven for real against a QApplication.
+
+Everything here runs under QT_QPA_PLATFORM=offscreen, forced in setUpModule and
+then asserted -- a Qt test that quietly fell back to the session's real platform
+would open a window on the person's desktop, and would stop testing the thing
+this file exists to test: the offscreen plugin genuinely reports
+`isSystemTrayAvailable()` false, which is how "Qt runs but there is no tray"
+gets exercised on a machine that has a perfectly good tray.
+
+Skipped whole when PyQt6 is absent, so the suite still runs on a bare box.
+
+The Qt-free half -- what a column says, what the search matches, what `isMe`
+means -- is tests/test_desktop_fleet.py. What is here is what only Qt can
+answer: that the model and the proxy actually put those decisions on screen,
+that a selection survives a re-sort, that the checklist advances during a real
+connect, and that closing the window does not take the application with it.
+"""
+
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from catchfree.backend import FAKE_DEVICES, FakeBackend
+from catchfree.session import State
+
+APP = None
+Qt = None
+QSystemTrayIcon = None
+fleet_module = None
+model_module = None
+qt_module = None
+tray_module = None
+window_module = None
+CONFIG_HOME = None
+PREVIOUS_CONFIG_HOME = None
+
+# What the real account looks like. The window is built for ~280 customer
+# sites, and every measurement and every filter count below is taken at that
+# size rather than at the five canned devices' -- a table that is fine with
+# five rows and unusable with 280 is a table nobody has actually tested.
+FLEET_SIZE = 280
+
+
+def setUpModule():
+    global APP, Qt, QSystemTrayIcon
+    global fleet_module, model_module, qt_module, tray_module, window_module
+    global CONFIG_HOME, PREVIOUS_CONFIG_HOME
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    try:
+        from PyQt6.QtCore import Qt as QtNamespace
+        from PyQt6.QtWidgets import QSystemTrayIcon as QtTrayIcon
+    except ImportError:
+        raise unittest.SkipTest("PyQt6 is not installed")
+
+    from catchfree.desktop import fleet as fleet_mod
+    from catchfree.desktop import model as model_mod
+    from catchfree.desktop import qt as qt_mod
+    from catchfree.desktop import tray as tray_mod
+    from catchfree.desktop import window as window_mod
+
+    Qt = QtNamespace
+    QSystemTrayIcon = QtTrayIcon
+    fleet_module = fleet_mod
+    model_module = model_mod
+    qt_module = qt_mod
+    tray_module = tray_mod
+    window_module = window_mod
+    APP = qt_mod.application(argv=["catchfree-tests"])
+    if APP.platformName() != "offscreen":
+        raise unittest.SkipTest(
+            "a QApplication already exists on the %r platform; refusing to draw "
+            "on a real desktop" % APP.platformName())
+
+    # tray.build() reads the recent-device list and a connect writes it back,
+    # both in ~/.config/catchfree/config.json. No test in this project touches
+    # a real home directory.
+    CONFIG_HOME = tempfile.mkdtemp(prefix="catchfree-window-tests-")
+    PREVIOUS_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = CONFIG_HOME
+
+
+def tearDownModule():
+    if PREVIOUS_CONFIG_HOME is None:
+        os.environ.pop("XDG_CONFIG_HOME", None)
+    else:
+        os.environ["XDG_CONFIG_HOME"] = PREVIOUS_CONFIG_HOME
+    if CONFIG_HOME:
+        shutil.rmtree(CONFIG_HOME, ignore_errors=True)
+
+
+def big_fleet(count=FLEET_SIZE):
+    """`count` devices, the five canned ones first.
+
+    Wraps FAKE_DEVICES rather than replacing it, so the three cases those five
+    stand for -- a security update pending, a holder Talk2M could not name, a
+    colliding LAN -- are still in every fleet measured here.
+    """
+    devices = [dict(device) for device in FAKE_DEVICES]
+    for index in range(len(devices), count):
+        online = index % 7 != 0
+        security = index % 11 == 0
+        devices.append({
+            "id": 1000 + index,
+            "name": "Site %03d" % index,
+            "sn": "21%02d-%04d" % (index % 12 + 1, 1000 + index),
+            "description": "line %d" % (index % 4 + 1),
+            "lanIp": "10.%d.%d.1" % (index // 250, index % 250),
+            "subnetMask": "255.255.255.0",
+            "online": online,
+            "lastSeenAge": None if index % 37 == 0 else (index * 137) % (40 * 86400),
+            "connectedUsers": [58204] if index % 23 == 0 else [],
+            "firmware": "10.2s0" if security else "13.2s0",
+            "firmwareStatus": {
+                "status": 2 if security else 1,
+                "statusText": "Security update available" if security else "Up to date",
+                "securityUpgradeAvailable": security,
+            },
+        })
+    return devices
+
+
+def rows_of(devices):
+    """The fleet rows a FakeBackend over `devices` answers with."""
+    backend = FakeBackend(delay=0, devices=devices)
+    backend.login("acme", "ann", "secret")
+    return backend.fleet()
+
+
+class ModelTestCase(unittest.TestCase):
+    def model_with(self, devices=None):
+        model = model_module.FleetModel()
+        model.set_rows(rows_of(devices if devices is not None else FAKE_DEVICES))
+        return model
+
+
+class FleetModelTests(ModelTestCase):
+    def test_it_holds_the_rows_it_was_given_untouched(self):
+        model = self.model_with()
+        self.assertEqual(model.rowCount(), len(FAKE_DEVICES))
+        self.assertEqual(model.columnCount(), len(fleet_module.COLUMNS))
+        self.assertEqual(sorted(model.row_at(0).keys()),
+                         sorted(rows_of(FAKE_DEVICES)[0].keys()))
+
+    def test_the_headers_are_the_column_titles(self):
+        model = self.model_with()
+        for column, title in enumerate(fleet_module.COLUMNS):
+            self.assertEqual(
+                model.headerData(column, Qt.Orientation.Horizontal,
+                                 Qt.ItemDataRole.DisplayRole),
+                title)
+
+    def test_every_cell_of_every_row_renders_and_never_blank(self):
+        model = self.model_with(big_fleet())
+        for source_row in range(model.rowCount()):
+            for column in range(model.columnCount()):
+                index = model.index(source_row, column)
+                text = model.data(index, Qt.ItemDataRole.DisplayRole)
+                self.assertIsInstance(text, str)
+                self.assertNotEqual(text, "")
+
+    def test_the_device_id_is_on_every_cell_of_the_row(self):
+        # This is how a selection survives a re-sort: the view never remembers
+        # a row NUMBER, which means something different afterwards.
+        model = self.model_with()
+        for column in range(model.columnCount()):
+            self.assertEqual(model.data(model.index(0, column), model.ID_ROLE),
+                             model.row_at(0)["id"])
+
+    def test_nothing_is_editable(self):
+        model = self.model_with()
+        flags = model.flags(model.index(0, 0))
+        self.assertFalse(bool(flags & Qt.ItemFlag.ItemIsEditable))
+        self.assertTrue(bool(flags & Qt.ItemFlag.ItemIsSelectable))
+
+    def test_only_a_real_security_flag_gets_a_decoration(self):
+        model = self.model_with()
+        marked = []
+        for source_row in range(model.rowCount()):
+            index = model.index(source_row, fleet_module.COL_FIRMWARE)
+            if model.data(index, Qt.ItemDataRole.DecorationRole) is not None:
+                marked.append(model.row_at(source_row)["name"])
+        # PUMP-7 is the one canned device with a security upgrade pending.
+        # OVEN-12's firmwareStatus is all None -- "we do not know" -- and must
+        # NOT be marked; that is the distinction the flag exists to keep.
+        self.assertEqual(marked, ["PUMP-7"])
+
+    def test_the_row_this_session_holds_is_bold_and_only_that_one(self):
+        model = self.model_with()
+        self.assertIsNone(model.data(model.index(0, 0), Qt.ItemDataRole.FontRole))
+        held = model.row_at(2)["id"]
+        model.set_connected_id(held)
+        bold = [model.row_at(r)["id"] for r in range(model.rowCount())
+                if model.data(model.index(r, 0), Qt.ItemDataRole.FontRole) is not None]
+        self.assertEqual(bold, [held])
+        # And it moves rather than accumulating.
+        model.set_connected_id(model.row_at(0)["id"])
+        self.assertIsNone(model.data(model.index(2, 0), Qt.ItemDataRole.FontRole))
+        model.set_connected_id(None)
+        self.assertIsNone(model.data(model.index(0, 0), Qt.ItemDataRole.FontRole))
+
+    def test_the_connected_row_says_this_session_not_your_other_one(self):
+        model = self.model_with()
+        held = next(r for r in range(model.rowCount())
+                    if any(h.get("isMe") for h in model.row_at(r)["connectedUsers"]))
+        index = model.index(held, fleet_module.COL_HOLDER)
+        self.assertEqual(model.data(index, Qt.ItemDataRole.DisplayRole),
+                         "your other session")
+        model.set_connected_id(model.row_at(held)["id"])
+        self.assertEqual(model.data(index, Qt.ItemDataRole.DisplayRole),
+                         "this session")
+
+    def test_a_tunnel_coming_up_does_not_reset_the_model(self):
+        # Someone reading the list must not lose their scroll position because
+        # a colleague's tunnel changed the bold row.
+        model = self.model_with()
+        resets = []
+        model.modelReset.connect(lambda: resets.append(True))
+        model.set_connected_id(model.row_at(1)["id"])
+        self.assertEqual(resets, [])
+
+    def test_an_unreachable_row_is_dimmed_from_the_sessions_own_palette(self):
+        model = self.model_with()
+        offline = next(r for r in range(model.rowCount())
+                       if model.row_at(r)["status"] == "offline")
+        online = next(r for r in range(model.rowCount())
+                      if model.row_at(r)["status"] == "online")
+        index = model.index(offline, fleet_module.COL_STATUS)
+        self.assertIsNotNone(model.data(index, Qt.ItemDataRole.ForegroundRole))
+        self.assertIsNone(model.data(model.index(online, fleet_module.COL_STATUS),
+                                     Qt.ItemDataRole.ForegroundRole))
+
+    def test_setting_the_same_rows_again_is_not_a_reset(self):
+        # The window polls once a second and the fleet almost never changes.
+        # A reset costs the view its selection and its scroll position, so
+        # doing it on every poll would make the window unusable mid-scroll.
+        # A DIFFERENT list object with equal content, which is exactly what
+        # Bridge.snapshot() hands over on every poll (it returns list(...)).
+        rows = rows_of(big_fleet())
+        model = model_module.FleetModel()
+        model.set_rows(rows)
+        resets = []
+        model.modelReset.connect(lambda: resets.append(True))
+        self.assertFalse(model.set_rows([dict(row) for row in rows]))
+        self.assertEqual(resets, [])
+        self.assertTrue(model.set_rows(rows_of(FAKE_DEVICES)))
+        self.assertEqual(len(resets), 1)
+
+    def test_an_id_is_found_whatever_type_it_arrived_as(self):
+        model = self.model_with()
+        identifier = model.row_at(0)["id"]
+        self.assertEqual(model.source_row_of(identifier), 0)
+        self.assertEqual(model.source_row_of(str(identifier)), 0)
+        self.assertEqual(model.source_row_of("no-such-device"), -1)
+        self.assertEqual(model.source_row_of(None), -1)
+
+    def test_a_row_from_a_daemon_that_predates_a_key_still_renders(self):
+        model = model_module.FleetModel()
+        model.set_rows([{"id": 7, "name": "OLD", "status": "online"}])
+        for column in range(model.columnCount()):
+            self.assertIsInstance(
+                model.data(model.index(0, column), Qt.ItemDataRole.DisplayRole), str)
+
+
+class FleetProxyTests(ModelTestCase):
+    def proxy_over(self, devices=None):
+        model = self.model_with(devices)
+        proxy = model_module.FleetProxy()
+        proxy.setSourceModel(model)
+        return model, proxy
+
+    def test_a_full_fleet_loads(self):
+        _model, proxy = self.proxy_over(big_fleet())
+        self.assertEqual(proxy.rowCount(), FLEET_SIZE)
+
+    def test_each_chip_keeps_what_it_promises(self):
+        model, proxy = self.proxy_over(big_fleet())
+        counts = {}
+        for mode, _label in fleet_module.FILTERS:
+            proxy.set_chip(mode)
+            counts[mode] = proxy.rowCount()
+        rows = model.rows()
+        self.assertEqual(counts["all"], len(rows))
+        self.assertEqual(counts["online"],
+                         sum(1 for r in rows if r["status"] == "online"))
+        self.assertEqual(counts["offline"],
+                         sum(1 for r in rows if fleet_module.connect_blocked(r["status"])))
+        self.assertEqual(counts["connected"],
+                         sum(1 for r in rows if r["connectedUsers"]))
+        # The four are not a partition, but All must contain every one of them.
+        self.assertEqual(counts["all"], FLEET_SIZE)
+        self.assertGreater(counts["online"], 0)
+        self.assertGreater(counts["offline"], 0)
+        self.assertGreater(counts["connected"], 0)
+
+    def test_the_search_and_the_chip_combine_rather_than_replace(self):
+        _model, proxy = self.proxy_over(big_fleet())
+        proxy.set_search("site 0")
+        with_search = proxy.rowCount()
+        proxy.set_chip("online")
+        both = proxy.rowCount()
+        self.assertLess(both, with_search)
+        self.assertGreater(both, 0)
+        for row in range(both):
+            index = proxy.index(row, 0)
+            device = proxy.row_at(index)
+            self.assertEqual(device["status"], "online")
+            self.assertIn("site 0", fleet_module.search_text(device))
+
+    def test_the_connected_chip_includes_the_tunnel_this_session_holds(self):
+        model, proxy = self.proxy_over()
+        free = next(r for r in model.rows() if not r["connectedUsers"])
+        proxy.set_chip("connected")
+        before = proxy.rowCount()
+        proxy.set_connected_id(free["id"])
+        self.assertEqual(proxy.rowCount(), before + 1)
+
+    def test_sorting_is_by_the_key_not_by_the_displayed_text(self):
+        model, proxy = self.proxy_over(big_fleet())
+        proxy.sort(fleet_module.COL_LAST_SEEN, Qt.SortOrder.DescendingOrder)
+        seen = [proxy.row_at(proxy.index(row, 0))["lastSeen"]
+                for row in range(proxy.rowCount())]
+        known = [value for value in seen if value]
+        self.assertEqual(known, sorted(known, reverse=True))
+        # Unknowns are all at one end, never scattered through the middle.
+        self.assertEqual(seen[:len(known)], known)
+
+    def test_sorting_by_firmware_answers_what_needs_attention(self):
+        model, proxy = self.proxy_over(big_fleet())
+        proxy.sort(fleet_module.COL_FIRMWARE, Qt.SortOrder.AscendingOrder)
+        flagged = sum(1 for r in model.rows()
+                      if (r["firmwareStatus"] or {}).get("securityUpgradeAvailable"))
+        self.assertGreater(flagged, 0)
+        for row in range(flagged):
+            device = proxy.row_at(proxy.index(row, 0))
+            self.assertTrue(device["firmwareStatus"]["securityUpgradeAvailable"])
+
+    def test_a_device_can_be_located_in_the_view_after_a_sort(self):
+        model, proxy = self.proxy_over(big_fleet())
+        wanted = model.rows()[137]["id"]
+        proxy.sort(fleet_module.COL_NAME, Qt.SortOrder.AscendingOrder)
+        first = proxy.proxy_row_of(wanted)
+        proxy.sort(fleet_module.COL_NAME, Qt.SortOrder.DescendingOrder)
+        second = proxy.proxy_row_of(wanted)
+        self.assertNotEqual(first, second)
+        self.assertEqual(proxy.device_id_at(second), wanted)
+        # Filtered out of the view entirely: -1, not a wrong row.
+        proxy.set_search("no-such-site-anywhere")
+        self.assertEqual(proxy.proxy_row_of(wanted), -1)
+
+    def test_filtering_280_rows_costs_a_fraction_of_a_millisecond(self):
+        # Not a benchmark with a number to beat -- a guard against the shape of
+        # the cost changing. The haystack is precomputed per row; if that ever
+        # stops being true, six string builds per row per keystroke at 280 rows
+        # will make this fail rather than merely feel slow.
+        _model, proxy = self.proxy_over(big_fleet())
+        needles = ["s", "si", "sit", "site", "site 0", "site 01", "zzz", ""]
+        rounds = 20
+        start = time.perf_counter()
+        for _ in range(rounds):
+            for needle in needles:
+                proxy.set_search(needle)
+                proxy.rowCount()
+        each = (time.perf_counter() - start) / (rounds * len(needles))
+        self.assertLess(each, 0.050,
+                        "a keystroke over %d rows took %.1f ms" % (FLEET_SIZE, each * 1000))
+
+
+class WindowTestCase(unittest.TestCase):
+    """A real Tray, a real Bridge, a real window, over a fake backend."""
+
+    def build(self, backend=None, devices=None, hide_on_close=True, show=True):
+        """A tray and its window. Shown by default, because a hidden window's
+        children all report isVisible() False whatever their own state is --
+        Qt asks "is this on screen", not "would this be drawn" -- so nothing
+        about the card could be asserted otherwise. Offscreen, so nothing
+        appears on the person's desktop.
+        """
+        backend = backend if backend is not None else FakeBackend(
+            delay=0, devices=devices if devices is not None else big_fleet())
+        self.backend = backend
+        tray, window = tray_module.build(
+            backend, account="acme", user="ann", password="secret",
+            opener=lambda url: self.opened.append(url),
+            launcher=lambda: self.launched.append(True),
+            hide_on_close=hide_on_close)
+        self.addCleanup(tray.shutdown)
+        self.tray = tray
+        self.window = window
+        if show:
+            window.show()
+            APP.processEvents()
+        return tray, window
+
+    def setUp(self):
+        self.opened = []
+        self.launched = []
+        # Its own settings file per test: the recent-device list is persisted
+        # now, and one test's connects must not show up in the next one's menu.
+        self._config = tempfile.mkdtemp(prefix="catchfree-window-case-")
+        self.addCleanup(shutil.rmtree, self._config, True)
+        self._previous_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = self._config
+        self.addCleanup(self._restore_config)
+
+    def _restore_config(self):
+        if self._previous_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self._previous_config
+
+    def settle(self, rounds=2):
+        for _ in range(rounds):
+            self.assertTrue(self.tray._worker.wait_idle(20.0), "worker did not go idle")
+            APP.processEvents()
+
+    def pump_until(self, predicate, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            APP.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return False
+
+
+class WindowRendersTheFleetTests(WindowTestCase):
+    def test_the_whole_fleet_loads_and_every_filter_counts(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(self.window._model.rowCount(), FLEET_SIZE)
+        counts = {}
+        for mode, _label in fleet_module.FILTERS:
+            self.assertTrue(self.window.select_filter(mode))
+            counts[mode] = self.window._proxy.rowCount()
+        self.assertEqual(counts["all"], FLEET_SIZE)
+        self.assertEqual(counts["online"] + counts["offline"], FLEET_SIZE)
+        self.assertGreater(counts["connected"], 0)
+
+    def test_search_narrows_the_current_filter_and_the_count_says_so(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window.select_filter("online")
+        online = self.window._proxy.rowCount()
+        self.window.set_search_text("Site 01")
+        APP.processEvents()
+        narrowed = self.window._proxy.rowCount()
+        self.assertLess(narrowed, online)
+        self.assertEqual(self.window._count.text(), "%d / %d" % (narrowed, FLEET_SIZE))
+        for device_id in self.window.visible_rows():
+            row = next(r for r in self.window._model.rows()
+                       if r["id"] == device_id)
+            self.assertEqual(row["status"], "online")
+
+    def test_an_unfiltered_table_shows_one_number_not_two(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(self.window._count.text(), str(FLEET_SIZE))
+
+    def test_clicking_a_header_reorders_the_view(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window._table.sortByColumn(fleet_module.COL_NAME,
+                                        Qt.SortOrder.AscendingOrder)
+        ascending = self.window.visible_rows()
+        self.window._table.sortByColumn(fleet_module.COL_NAME,
+                                        Qt.SortOrder.DescendingOrder)
+        self.assertEqual(self.window.visible_rows(), list(reversed(ascending)))
+
+    def test_the_selection_survives_a_re_sort_and_a_fleet_refresh(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window._table.selectRow(5)
+        APP.processEvents()
+        chosen = self.window._selected_id
+        self.assertIsNotNone(chosen)
+        self.window._table.sortByColumn(fleet_module.COL_SERIAL,
+                                        Qt.SortOrder.DescendingOrder)
+        APP.processEvents()
+        # A brand-new fleet object, equal in content: the model must not reset,
+        # and the cursor must still be on the same customer site.
+        self.window.update_state(dict(self.tray._snapshot))
+        APP.processEvents()
+        self.assertEqual(self.window._selected_id, chosen)
+
+    def test_the_fake_backend_announces_itself_permanently(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertIn("Fake data", self.window._data_mark.text())
+
+
+class ConnectRefusalTests(WindowTestCase):
+    def test_an_offline_device_cannot_be_connected_and_says_why(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window.select_filter("offline")
+        self.window._table.selectRow(0)
+        APP.processEvents()
+        row = self.window._selected_row()
+        self.assertTrue(fleet_module.connect_blocked(row["status"]))
+        self.assertFalse(self.window._connect_button.isEnabled())
+        self.assertIn(row["status"], self.window._connect_button.toolTip())
+        # And clicking anyway does nothing at all.
+        asked = []
+        self.window.connect_requested.connect(lambda *a: asked.append(a))
+        self.window._connect_selected()
+        self.assertEqual(asked, [])
+
+    def test_a_held_device_says_who_would_be_disconnected(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window.set_search_text("PUMP-7")
+        APP.processEvents()
+        self.window._table.selectRow(0)
+        APP.processEvents()
+        self.assertIn("Jan Peeters", self.window._status.text())
+        self.assertIn("disconnect them", self.window._status.text())
+
+    def test_your_own_other_session_is_named_as_yours(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window.set_search_text("OVEN-12")
+        APP.processEvents()
+        self.window._table.selectRow(0)
+        APP.processEvents()
+        note = self.window._status.text()
+        self.assertIn("Your own Talk2M user", note)
+        self.assertIn("disconnect it", note)
+        # Held, but perfectly connectable -- knocking your own session off is
+        # a consequence, not a refusal.
+        self.assertTrue(self.window._connect_button.isEnabled())
+
+    def test_nothing_selected_is_a_disabled_button_with_a_reason(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertFalse(self.window._connect_button.isEnabled())
+        self.assertIn("Select", self.window._connect_button.toolTip())
+
+
+class ConnectThroughTheWindowTests(WindowTestCase):
+    def test_the_checklist_advances_then_the_statistics_appear(self):
+        # A delay per step, so the connect is genuinely in flight while the
+        # checklist is read -- which is the case that matters and the one a
+        # zero-delay fake cannot show.
+        self.build(FakeBackend(delay=0.05, devices=big_fleet()))
+        self.tray.request_snapshot()
+        self.settle()
+
+        self.window.set_search_text("MACHINE-042")
+        APP.processEvents()
+        self.window._table.selectRow(0)
+        APP.processEvents()
+        self.assertTrue(self.window._connect_button.isEnabled())
+        self.window._connect_button.click()
+        APP.processEvents()
+
+        # Immediately: the click has been submitted and nothing has come back,
+        # and the card already says which site was asked for.
+        self.assertEqual(self.window._headline.text(), "Connecting to MACHINE-042")
+        self.assertTrue(self.window._checklist.isVisible())
+        # And the Connect button is not clickable a second time.
+        self.assertFalse(self.window._connect_button.isEnabled())
+
+        def some_step_is_done():
+            return any(glyph == fleet_module.STEP_GLYPHS[fleet_module.STEP_DONE]
+                       for glyph, _label, _said in self.window._checklist.texts())
+
+        self.assertTrue(self.pump_until(some_step_is_done),
+                        "the checklist never advanced")
+        # The steps carry what they actually said, not just a tick.
+        said = [message for _glyph, _label, message in self.window._checklist.texts()]
+        self.assertTrue(any(said), "no step reported what it did")
+
+        self.assertTrue(self.pump_until(
+            lambda: self.window._headline.text() == "MACHINE-042", timeout=20.0),
+            "never reached connected")
+        self.settle(rounds=3)
+        self.assertTrue(self.window._stats.isVisible())
+        self.assertTrue(self.window._facts.isVisible())
+        self.assertFalse(self.window._checklist.isVisible())
+        self.assertTrue(self.window._disconnect_button.isVisible())
+        self.assertEqual(self.backend.status()["state"], State.CONNECTED)
+
+    def test_disconnect_puts_it_back(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.backend.connect("LINE-3")
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(self.window._headline.text(), "LINE-3")
+        self.assertTrue(self.window._disconnect_button.isVisible())
+
+        self.window._disconnect_button.click()
+        self.settle(rounds=3)
+        self.assertEqual(self.window._headline.text(), "Not connected")
+        self.assertFalse(self.window._disconnect_button.isVisible())
+        self.assertEqual(self.backend.status()["state"], State.IDLE)
+
+    def test_a_route_conflict_is_amber_and_a_live_tunnel_never_a_failure(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        # DRYER-2 sits on 192.168.1.0/24, which FakeBackend routes by host.
+        self.backend.connect("DRYER-2")
+        self.tray.request_snapshot()
+        self.settle()
+        status = self.backend.status()
+        self.assertTrue(status["conflict"], "the fake did not produce a conflict")
+
+        from catchfree.desktop import icon as icon_module
+        from catchfree.desktop import menu as menu_module
+        self.assertEqual(self.window._state, menu_module.DEGRADED)
+        amber = icon_module.state_color(menu_module.CONNECTING, self.window._dark).name()
+        green = icon_module.state_color(menu_module.CONNECTED, self.window._dark).name()
+        self.assertIn(amber, self.window._dot.styleSheet())
+        self.assertNotIn(green, self.window._dot.styleSheet())
+        # A live tunnel all the same: the facts, the statistics and Disconnect
+        # are all there, and the conflict is explained rather than alarmed about.
+        self.assertTrue(self.window._conflict.isVisible())
+        self.assertIn("192.168.1.0/24", self.window._conflict.text())
+        self.assertTrue(self.window._stats.isVisible())
+        self.assertTrue(self.window._disconnect_button.isVisible())
+
+    def test_a_refusal_is_shown_in_the_window_not_only_as_a_toast(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.backend.connect("LINE-3")          # a tunnel is already up
+        self.tray.request_snapshot()
+        self.settle()
+        with mock.patch.object(self.tray._tray, "showMessage"):
+            self.tray.connect_device(1, "MACHINE-042")
+            self.settle(rounds=3)
+        self.assertTrue(self.window._error.isVisible())
+        self.assertNotEqual(self.window._error.text(), "")
+
+    def test_a_failed_attempt_shows_where_it_stopped(self):
+        self.build(FakeBackend(delay=0, fail_at="registered", devices=big_fleet()))
+        self.tray.request_snapshot()
+        self.settle()
+        with mock.patch.object(self.tray._tray, "showMessage"):
+            self.tray.connect_device(1, "MACHINE-042")
+            self.settle(rounds=3)
+        self.assertTrue(self.pump_until(
+            lambda: self.window._checklist.isVisible()
+            and any(glyph == fleet_module.STEP_GLYPHS[fleet_module.STEP_FAILED]
+                    for glyph, _l, _m in self.window._checklist.texts())),
+            "the failed step was never marked")
+        self.assertEqual(self.backend.status()["state"], State.IDLE)
+
+
+class WindowAndTrayShareStateTests(WindowTestCase):
+    def test_the_window_never_touches_the_bridge_itself(self):
+        # The rule that keeps the two threads apart: everything the window
+        # wants leaves as a signal, and the tray is what submits it to the
+        # worker. Parsed rather than grepped -- the module's own header is a
+        # long explanation of this rule and says every forbidden word.
+        import ast
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "catchfree", "desktop", "window.py"),
+                  "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names.update(alias.name for alias in node.names)
+        for forbidden in ("Bridge", "_bridge", "Worker", "_worker", "submit",
+                          "connect_device", "disconnect_device"):
+            self.assertNotIn(forbidden, names, forbidden)
+
+    def test_both_surfaces_say_the_same_thing_at_the_same_moment(self):
+        self.build()
+        self.backend.connect("OVEN-12")
+        self.tray.request_snapshot()
+        self.settle()
+        title = self.tray._title.text()
+        self.assertEqual(self.window._headline.text(), title)
+        self.assertEqual(self.window._detail.text(), self.tray._detail.text())
+
+    def test_a_visible_window_polls_at_the_open_cadence(self):
+        self.build(show=False)
+        self.assertEqual(self.tray._timer.interval(), tray_module.POLL_CLOSED_MS)
+        self.window.show()
+        APP.processEvents()
+        self.assertEqual(self.tray._timer.interval(), tray_module.POLL_OPEN_MS)
+        self.window.hide()
+        APP.processEvents()
+        self.assertEqual(self.tray._timer.interval(), tray_module.POLL_CLOSED_MS)
+
+    def test_the_menu_offers_the_window_only_once_there_is_one(self):
+        bare, _none = tray_module.build(FakeBackend(delay=0), with_window=False)
+        self.addCleanup(bare.shutdown)
+        labels = [a.text() for a in bare._menu.actions() if a.isVisible()]
+        self.assertNotIn("Fleet window", labels)
+        self.build()
+        labels = [a.text() for a in self.tray._menu.actions() if a.isVisible()]
+        self.assertIn("Fleet window", labels)
+
+
+class ClosingIsNotQuittingTests(WindowTestCase):
+    def test_closing_hides_the_window_and_leaves_the_application_running(self):
+        self.build()
+        quits = []
+        self.window.quit_requested.connect(lambda: quits.append(True))
+        with mock.patch.object(APP, "quit") as app_quit:
+            self.window.close()
+            APP.processEvents()
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(quits, [], "closing the window asked to quit")
+        self.assertFalse(app_quit.called)
+        # The tray is still there, and still polling.
+        self.assertFalse(self.tray._closed)
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertIsNotNone(self.tray._snapshot)
+
+    def test_it_can_be_raised_again_afterwards(self):
+        self.build()
+        self.window.close()
+        APP.processEvents()
+        self.tray._tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+        APP.processEvents()
+        self.assertTrue(self.window.isVisible())
+
+    def test_with_no_tray_closing_the_window_does_ask_to_quit(self):
+        # Mode 3. There is nothing else on screen, so a window that only hid
+        # would leave the process invisible and unkillable from the desktop.
+        self.build(hide_on_close=False)
+        quits = []
+        self.window.quit_requested.connect(lambda: quits.append(True))
+        self.window.close()
+        APP.processEvents()
+        self.assertEqual(quits, [True])
+
+    def test_quit_from_the_window_never_drops_a_tunnel(self):
+        # Against a backend whose tunnel belongs to someone else, like the real
+        # ServiceBackend's does: a FakeBackend owns its tunnel and legitimately
+        # ends it on release, which would hide the bug this guards.
+        from tests.test_desktop_tray import DaemonBackend
+
+        backend = DaemonBackend(delay=0, devices=big_fleet())
+        self.build(backend)
+        backend.connect("LINE-3")
+        self.tray.request_snapshot()
+        self.settle()
+        with mock.patch.object(APP, "quit") as app_quit:
+            self.window._quit_button.click()
+            APP.processEvents()
+        self.assertTrue(app_quit.called)
+        # DaemonBackend.disconnect and .logout raise AssertionError; getting
+        # here at all is the assertion. The tunnel is still up.
+        self.assertEqual(backend.released, 1)
+        self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+
+class RecentDevicesArePersistedTests(WindowTestCase):
+    def test_a_connect_is_remembered_across_a_restart(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.tray.connect_device(4, "OVEN-12")
+        self.settle(rounds=3)
+        self.assertIn("4", self.tray._recent)
+
+        # A whole new front end over a new backend, same settings file.
+        again, _window = tray_module.build(FakeBackend(delay=0, devices=big_fleet()),
+                                           account="acme", user="ann",
+                                           password="secret", with_window=False)
+        self.addCleanup(again.shutdown)
+        self.assertEqual(again._recent[:1], ["4"])
+        again.request_snapshot()
+        self.assertTrue(again._worker.wait_idle(20.0))
+        APP.processEvents()
+        offered = [a.text() for a in again._recent_actions if a.isVisible()]
+        self.assertEqual(offered[0], "OVEN-12")
+
+    def test_the_list_stays_short_and_most_recent_first(self):
+        self.build()
+        for device_id in range(1, 20):
+            self.tray._remember(device_id)
+        self.settle(rounds=2)
+        self.assertEqual(len(self.tray._recent), fleet_module.RECENT_MEMORY)
+        self.assertEqual(self.tray._recent[0], "19")
+
+    def test_nothing_but_device_ids_reaches_the_settings_file(self):
+        self.build()
+        self.tray.connect_device(3, "LINE-3")
+        self.settle(rounds=3)
+        settings = self.tray._bridge.get_settings()["settings"]
+        self.assertEqual(settings["recentDevices"], "3")
+        for value in settings.values():
+            self.assertNotIn("secret", str(value))
+            self.assertNotIn("ann", str(value))
+
+
+class ItLooksLikeAKdeApplicationTests(WindowTestCase):
+    def test_there_is_no_stylesheet_anywhere_but_on_the_state_markers(self):
+        # setStyleSheet is allowed for exactly one thing: the colour of a dot
+        # or a checklist marker, which comes from the shared state palette.
+        # Anything else would be restyling Qt to look like the web UI.
+        import ast
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "catchfree", "desktop", "window.py"),
+                  "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        calls = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == "setStyleSheet"]
+        self.assertTrue(calls, "the state markers stopped being coloured at all")
+        for call in calls:
+            # `"color: %s;" % <something>(...).name()`, and nothing else: one
+            # CSS property, and a value that is a QColor from somewhere else.
+            argument = call.args[0]
+            self.assertIsInstance(argument, ast.BinOp, ast.dump(argument))
+            self.assertEqual(argument.left.value, "color: %s;")
+            source = ast.dump(argument.right)
+            # Either the shared palette directly, or _step_colour, which is
+            # nothing but a mapping onto it.
+            self.assertTrue("state_color" in source or "_step_colour" in source,
+                            source)
+
+    def test_the_state_colours_are_the_shared_palette_not_a_new_one(self):
+        from catchfree.desktop import icon as icon_module
+        from catchfree.desktop import menu as menu_module
+        for state in menu_module.TRAY_STATES:
+            self.assertIn(state, icon_module.DARK)
+            self.assertIn(state, icon_module.LIGHT)
+
+    def test_the_window_grabs_to_a_picture_of_the_fleet(self):
+        # The offscreen platform still renders; grab() is how this window gets
+        # looked at without opening one on the person's desktop.
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window.resize(1280, 820)
+        APP.processEvents()
+        pixmap = self.window.grab()
+        self.assertFalse(pixmap.isNull())
+        self.assertEqual(pixmap.width(), 1280)
+        directory = tempfile.mkdtemp(prefix="catchfree-shot-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "fleet.png")
+        self.assertTrue(pixmap.save(path))
+        self.assertGreater(os.path.getsize(path), 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

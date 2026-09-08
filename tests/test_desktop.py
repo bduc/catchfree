@@ -28,9 +28,9 @@ def snapshot(state=State.IDLE, status=None, stats=None, fleet=()):
 
 
 class TrayStateTests(unittest.TestCase):
-    def test_the_four_states_and_nothing_else(self):
+    def test_the_five_states_and_nothing_else(self):
         self.assertEqual(menu.TRAY_STATES,
-                         ("connected", "connecting", "idle", "failed"))
+                         ("connected", "connecting", "degraded", "idle", "failed"))
 
     def test_idle_with_nothing_behind_it_is_idle(self):
         self.assertEqual(menu.tray_state(None), menu.IDLE)
@@ -38,6 +38,24 @@ class TrayStateTests(unittest.TestCase):
 
     def test_a_live_tunnel_is_connected(self):
         self.assertEqual(menu.tray_state(snapshot(State.CONNECTED)), menu.CONNECTED)
+
+    def test_a_route_conflict_is_degraded_not_connected(self):
+        # A live tunnel with one subnet on host routes instead. Amber, not
+        # green: reporting it as plain "connected" is a claim that everything
+        # routed as asked, and the one person who needs to know otherwise is
+        # exactly the one staring at the panel wondering why only one address
+        # answers. The web UI has drawn this amber since it was written.
+        state = snapshot(State.CONNECTED, status={"device": {"name": "DRYER-2"},
+                                                  "conflict": "192.168.1.0/24"})
+        self.assertEqual(menu.tray_state(state), menu.DEGRADED)
+        self.assertIn(menu.DEGRADED, menu.LIVE_STATES)
+        self.assertIn(menu.CONNECTED, menu.LIVE_STATES)
+
+    def test_disconnecting_a_conflicted_tunnel_is_still_just_connecting(self):
+        # The conflict belongs to a LIVE tunnel. Once it is coming down, where
+        # the state machine is is the truer description.
+        state = snapshot(State.DISCONNECTING, status={"conflict": "192.168.1.0/24"})
+        self.assertEqual(menu.tray_state(state), menu.CONNECTING)
 
     def test_disconnecting_looks_like_connecting_not_like_a_fifth_state(self):
         self.assertEqual(menu.tray_state(snapshot(State.DISCONNECTING)), menu.CONNECTING)
@@ -77,9 +95,12 @@ class HeadlineTests(unittest.TestCase):
                          status={"device": {"name": "DRYER-2"}, "since": 1000.0,
                                  "conflict": "192.168.1.0/24"},
                          stats={})
-        title, detail = menu.headline(state, menu.CONNECTED, now=1000.0)
+        # DEGRADED, which is what tray_state answers for this snapshot: the
+        # headline still reads as a connection, and the icon beside it is amber.
+        title, detail = menu.headline(state, menu.DEGRADED, now=1000.0)
         self.assertEqual(title, "DRYER-2")
         self.assertIn("192.168.1.0/24 routed by host", detail)
+        self.assertIn("up ", detail)
 
     def test_connecting_names_the_device_the_click_asked_for(self):
         title, _detail = menu.headline(snapshot(), menu.CONNECTING,
@@ -272,7 +293,9 @@ class SoftFailureMode2Tests(unittest.TestCase):
 class SoftFailureMode3Tests(unittest.TestCase):
     """Qt starts, but there is no system tray.
 
-    Exercised for real against the offscreen platform in
+    NOT A FAILURE ANY MORE. It was one while the tray was the whole front end;
+    the fleet window opens without an icon, so this costs the panel entry and
+    nothing else. Exercised for real against the offscreen platform in
     tests/test_desktop_tray.py, which is the point of that plugin here: it
     genuinely reports no tray. This half only checks the wording and the exit
     code, which needs no Qt.
@@ -280,17 +303,42 @@ class SoftFailureMode3Tests(unittest.TestCase):
 
     def test_the_message_names_the_missing_piece_and_the_way_out(self):
         self.assertIn("no system tray", qt.TRAY_MESSAGE)
-        self.assertIn("catchfree web", qt.TRAY_MESSAGE)
+        # The way out is the window's own Quit, not the browser: the front end
+        # is running, it just has no icon.
+        self.assertIn("Ctrl+Q", qt.TRAY_MESSAGE)
 
-    def test_the_command_turns_it_into_one_line_and_a_non_zero_exit(self):
+    def test_nothing_raises_unavailable_for_a_missing_tray_any_more(self):
+        # The reason code is deliberately kept -- --check still reports the
+        # condition, and a future front end that genuinely needs a tray would
+        # want it back with its meaning intact -- but nothing may raise it.
+        source_root = os.path.join(REPO_ROOT, "catchfree")
+        offenders = []
+        for root, dirs, files in os.walk(source_root):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8") as handle:
+                    for number, line in enumerate(handle, 1):
+                        # An actual raise statement, not prose about one --
+                        # this file's own comments say REASON_TRAY is no
+                        # longer raised, and a substring match would flag them.
+                        if line.strip().startswith("raise") and "REASON_TRAY" in line:
+                            offenders.append("%s:%d" % (path, number))
+        self.assertEqual(offenders, [])
+
+    def test_the_command_does_not_refuse_before_it_has_even_started(self):
+        # cmd_gui must not turn a missing tray into an exit code of its own:
+        # whatever front_end.run() returns is the answer, and mode 3 returns
+        # the event loop's own 0.
         fake_front_end = mock.Mock()
-        fake_front_end.run.side_effect = qt.Unavailable(qt.REASON_TRAY, qt.TRAY_MESSAGE)
+        fake_front_end.run.return_value = 0
         with mock.patch.object(qt, "front_end", return_value=fake_front_end), \
-             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
-        self.assertEqual(code, 1)
-        self.assertIn("no system tray", err.getvalue())
-        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(code, 0)
+        self.assertTrue(fake_front_end.run.called)
 
 
 class CommandWiringTests(unittest.TestCase):
@@ -376,8 +424,11 @@ class NoThirdPartyImportTests(unittest.TestCase):
 
     def test_the_stdlib_only_desktop_modules_import_too(self):
         done = self._run(
-            "from catchfree.desktop import qt, menu\n"
+            "from catchfree.desktop import qt, menu, fleet\n"
+            "from catchfree import display\n"
             "assert 'PyQt6' not in sys.modules\n"
+            "assert fleet.cell_text({'name': 'X'}, fleet.COL_NAME) == 'X'\n"
+            "assert display.format_bytes(None) == '-'\n"
             "print(qt.binding_version())\n")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("None", done.stdout)
@@ -427,10 +478,12 @@ class NoThirdPartyImportTests(unittest.TestCase):
                             offenders.append("%s:%d" % (path, number))
         self.assertEqual(offenders, [])
 
-    def test_the_only_pyqt_imports_at_module_scope_are_tray_and_icon(self):
+    def test_the_only_pyqt_imports_at_module_scope_are_the_widget_modules(self):
         # qt.py is the door everything else goes through, so it must stay
         # importable with no Qt: its own PyQt6 imports live inside functions.
-        for name in ("__init__.py", "qt.py", "menu.py"):
+        # menu.py and fleet.py hold DECISIONS, and a decision that needs a
+        # toolkit to be tested is a decision nobody will test.
+        for name in ("__init__.py", "qt.py", "menu.py", "fleet.py"):
             path = os.path.join(REPO_ROOT, "catchfree", "desktop", name)
             with open(path, "r", encoding="utf-8") as handle:
                 for line in handle:

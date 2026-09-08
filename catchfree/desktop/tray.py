@@ -53,14 +53,17 @@ from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ..bridge import Bridge
 from ..web import urlfile
+from . import fleet as fleet_module
 from . import icon as icon_module
 from . import menu as menu_module
 from . import qt as qt_module
+from . import window as window_module
 
 # How often the tray asks the daemon what is going on. Two cadences: the menu
 # is shut almost all of the time, and a shut menu only needs the icon to be
-# right, which changes on the order of minutes. An open menu is being read
-# right now, and its uptime and throughput lines are worth a second.
+# right, which changes on the order of minutes. An open menu -- or an open
+# fleet window -- is being read right now, and its uptime, throughput and
+# statistics lines are worth a second.
 POLL_CLOSED_MS = 5000
 POLL_OPEN_MS = 1000
 
@@ -77,9 +80,11 @@ WORKER_JOIN_TIMEOUT = 2.0
 # fork.
 WEB_START_TIMEOUT = 120.0
 
-# How many devices the tray remembers connecting to, for its own lifetime.
-# See menu.recent_devices for why this is not persisted.
-RECENT_MEMORY = 10
+# How many devices this front end remembers connecting to. Persisted now, in
+# bridge.SETTINGS_DEFAULTS' "recentDevices" -- see fleet.recent_ids for the
+# encoding and that key's own comment for why it is a string. menu.py used to
+# carry a paragraph explaining that there was nowhere to put this; there is.
+RECENT_MEMORY = fleet_module.RECENT_MEMORY
 
 _STOP = object()
 
@@ -218,11 +223,19 @@ class Tray(QObject):
                   is what turns idle into "failed" (bridge.py has no such
                   state; app.js derives it the same way, from the same events)
       _pending    a connect has been submitted and nothing has come back yet
-      _recent     device ids this tray has connected to, most recent first
+      _recent     device ids this front end has connected to, most recent first
+
+    THE FLEET WINDOW SHARES ALL OF IT. `window.py` holds no Bridge, no worker
+    and no session; it renders what `apply_snapshot`/`apply_event` hand it and
+    emits an intent when someone clicks something. This object is the single
+    owner -- one Bridge, one daemon socket, one poller, one tag namespace on
+    `Worker.done`, and one place that derives "failed" from the event stream.
+    See window.py's own header for why that was chosen over letting the window
+    subscribe to the same worker itself.
     """
 
     def __init__(self, bridge, relay, worker, parent=None,
-                 opener=None, launcher=None, web_argv=()):
+                 opener=None, launcher=None, web_argv=(), recent=()):
         QObject.__init__(self, parent)
         self._bridge = bridge
         self._relay = relay
@@ -239,12 +252,22 @@ class Tray(QObject):
         # name for the headline, and its truth for tray_state. None means
         # nothing is pending.
         self._pending = None
-        self._recent = []
+        # Seeded from the settings file by build(), so the menu offers the
+        # sites this person actually uses on the very first launch of the day
+        # rather than after the first connect of it.
+        self._recent = fleet_module.recent_ids(",".join(str(r) for r in recent or ()))
         self._snapshot_in_flight = False
         self._state = menu_module.IDLE
         self._dark = None
         self._closed = False
         self._steps = bridge.steps()
+        # The fleet window, once build() has made one. None in a test that
+        # drives a bare Tray, and None is a supported state throughout: every
+        # use below is guarded, and a tray with no window falls back to opening
+        # the browser exactly as it did before the window existed.
+        self._window = None
+        self._window_visible = False
+        self._menu_open = False
 
         self._tray = QSystemTrayIcon(self)
         self._menu = QMenu()
@@ -259,8 +282,10 @@ class Tray(QObject):
         # and a browser would both open. MiddleClick is deliberately left
         # alone: on a panel it is "close" as often as it is anything else.
         #
-        # Once there is a native window this should raise the window instead,
-        # and `Open catchfree` keeps the browser. See the fleet-window task.
+        # It raises the FLEET WINDOW now, not the browser. `Open catchfree` in
+        # the menu still opens the browser -- two different things, and both
+        # worth having: the window is the application, and the browser UI is
+        # the one that works over SSH and on a phone.
         self._tray.activated.connect(
             lambda reason: _guard("activate", self._on_activated, reason))
 
@@ -293,11 +318,51 @@ class Tray(QObject):
 
     # -- lifecycle
 
-    def show(self):
-        """Put the icon on the panel and start polling."""
-        self._tray.show()
+    def attach_window(self, window):
+        """Adopt a FleetWindow as this tray's view. Wires it both ways.
+
+        Separate from __init__ so a Tray can still be built without one -- the
+        tests that predate the window drive a bare tray, and nothing about the
+        panel needs a window to exist.
+
+        Every signal below is an INTENT, not a call into the Bridge: the window
+        never touches it. The connections are ordinary direct ones because both
+        objects live in the GUI thread and always will; the two queued
+        connections in this file are the ones that genuinely cross a thread,
+        and naming these queued too would only blur which is which.
+        """
+        self._window = window
+        self._window_action.setVisible(True)
+        window.connect_requested.connect(
+            lambda device_id, name: _guard("window-connect", self.connect_device,
+                                           device_id, name))
+        window.disconnect_requested.connect(
+            lambda: _guard("window-disconnect", self.disconnect_device))
+        window.browser_requested.connect(lambda: _guard("window-open", self._open_web))
+        window.quit_requested.connect(lambda: _guard("window-quit", self.quit))
+        window.visibility_changed.connect(
+            lambda visible: _guard("window-visible", self._window_shown, visible))
+        window.update_state(self._snapshot, self._last_fail, self._pending)
+
+    def show(self, with_icon=True):
+        """Start polling, and put the icon on the panel if there is one.
+
+        `with_icon` False is MODE 3 -- Qt runs, this session has no system tray.
+        Everything else about this object still works and is still needed: it
+        is what holds the Bridge, polls the daemon and feeds the window. Only
+        the icon is skipped.
+        """
+        if with_icon:
+            self._tray.show()
         self._timer.start()
         self.request_snapshot()
+
+    def show_window(self):
+        """Raise the fleet window. -> False when there is none to raise."""
+        if self._window is None:
+            return False
+        self._window.raise_window()
+        return True
 
     def shutdown(self):
         """Stop everything this object started. NEVER touches the tunnel.
@@ -320,6 +385,11 @@ class Tray(QObject):
         self._closed = True
         _guard("shutdown.timer", self._timer.stop)
         _guard("shutdown.tray", self._tray.hide)
+        if self._window is not None:
+            # hide(), not close(): close() runs closeEvent, which in mode 3
+            # emits quit_requested and would re-enter this object's quit()
+            # while it is halfway through shutting down.
+            _guard("shutdown.window", self._window.hide)
         _guard("shutdown.worker", self._worker.stop)
         _guard("shutdown.bridge", self._bridge.close)
 
@@ -347,7 +417,7 @@ class Tray(QObject):
 
         self._disconnect_action = self._menu.addAction("Disconnect")
         self._disconnect_action.triggered.connect(
-            lambda: _guard("disconnect", self._disconnect))
+            lambda: _guard("disconnect", self.disconnect_device))
 
         self._recent_header = self._menu.addSection("Connect to")
         self._recent_actions = []
@@ -364,10 +434,18 @@ class Tray(QObject):
             self._recent_actions.append(action)
 
         self._menu.addSeparator()
+        # The window, and the browser, as two separate entries -- they are two
+        # different things. This one is hidden until a window exists, rather
+        # than shown-and-dead, so a tray built without one (a test) has no
+        # action that does nothing.
+        self._window_action = self._menu.addAction("Fleet window")
+        self._window_action.triggered.connect(
+            lambda: _guard("window", self.show_window))
         open_action = self._menu.addAction("Open catchfree")
         open_action.triggered.connect(lambda: _guard("open", self._open_web))
         quit_action = self._menu.addAction("Quit")
         quit_action.triggered.connect(lambda: _guard("quit", self.quit))
+        self._window_action.setVisible(False)
 
     # -- rendering, all of it on the GUI thread
 
@@ -411,6 +489,15 @@ class Tray(QObject):
             action.setData(None)
         self._recent_header.setVisible(bool(rows))
 
+        if self._window is not None:
+            # The window draws its headline, checklist, statistics and table
+            # from exactly the three pieces of state this menu just used. Handed
+            # over rather than re-derived, so the panel and the window cannot
+            # say different things in the same second -- which is the whole
+            # reason there is one owner (see attach_window, and window.py's
+            # own header).
+            self._window.update_state(self._snapshot, self._last_fail, self._pending)
+
     # -- polling
 
     def request_snapshot(self):
@@ -434,12 +521,34 @@ class Tray(QObject):
         self.request_snapshot()
 
     def _menu_opened(self):
-        self._timer.setInterval(POLL_OPEN_MS)
+        self._menu_open = True
+        self._retime()
         self._refresh_menu()
         self.request_snapshot()
 
     def _menu_closed(self):
-        self._timer.setInterval(POLL_CLOSED_MS)
+        self._menu_open = False
+        self._retime()
+
+    def _window_shown(self, visible):
+        """The fleet window appeared or went away.
+
+        A visible window is being read right now, and its uptime and live
+        statistics are worth a second -- the same reasoning as an open menu,
+        and the same cadence. A hidden one is worth nothing, so the poll drops
+        straight back to the idle rate rather than keeping a daemon RPC per
+        second running for a window nobody can see.
+        """
+        self._window_visible = bool(visible)
+        self._retime()
+        if visible:
+            self._refresh_menu()
+            self.request_snapshot()
+
+    def _retime(self):
+        """Pick the poll interval from whether anything is actually being read."""
+        fast = self._menu_open or self._window_visible
+        self._timer.setInterval(POLL_OPEN_MS if fast else POLL_CLOSED_MS)
 
     # -- actions
 
@@ -454,26 +563,47 @@ class Tray(QObject):
         self._remember(device_id)
         self._pending = name or str(device_id)
         self._last_fail = None
+        if self._window is not None:
+            self._window.set_error(None)
         self._refresh_menu()
         self._worker.submit("connect", lambda: self._bridge.connect(device_id))
 
-    def _disconnect(self):
+    def disconnect_device(self):
         self._worker.submit("disconnect", self._bridge.disconnect)
 
     def _remember(self, device_id):
+        """Move a device to the front of the recent list, and save it.
+
+        Saved through the worker like every other Bridge call, even though
+        set_settings touches only a local file and never the daemon: the rule
+        in this file is that the GUI thread submits and never calls, and one
+        exception to it is how the rule stops being true. A settings write
+        queued behind a running connect is harmless -- the ids are already in
+        memory, and the file only has to be right by the time this process
+        exits.
+        """
         key = str(device_id)
         self._recent = [key] + [d for d in self._recent if d != key]
         del self._recent[RECENT_MEMORY:]
+        setting = fleet_module.recent_setting(self._recent)
+        self._worker.submit(
+            "settings", lambda: self._bridge.set_settings({"recentDevices": setting}))
 
     def _on_activated(self, reason):
         """A click on the icon itself. Only the left one does anything.
 
         Qt reports the right click as Context and pops the context menu on
-        its own, so acting on anything but Trigger here would open a browser
+        its own, so acting on anything but Trigger here would raise a window
         at the same moment the menu appeared.
+
+        The left click raises the fleet window, which is what every other icon
+        on a Plasma panel does with its own application. The browser UI stays
+        on the menu's `Open catchfree`; a tray with no window at all (nothing
+        builds one today, but a bare Tray in a test does) falls back to it.
         """
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self._open_web()
+            if not self.show_window():
+                self._open_web()
 
     def _open_web(self):
         """Open the browser UI, starting a `web --daemon` server if there is none.
@@ -510,16 +640,33 @@ class Tray(QObject):
         Nothing here calls the daemon -- an event arrives once per openvpn log
         line, and a snapshot() per line would be an RPC storm against a daemon
         that is, at that exact moment, too busy to answer one.
+
+        THE FIRST "start" DOES NOT CLEAR `_pending`, and that is a fix rather
+        than an omission. It used to, on the reasoning that the attempt was now
+        visibly under way and the placeholder had done its job -- but the
+        snapshot behind `tray_state` is STALE for the whole of a connect (the
+        worker is one thread, and a snapshot() submitted while connect() is
+        running does not answer until connect() finishes), so it still says
+        "idle". Clearing the placeholder therefore sent the icon, the headline
+        and the window's whole card back to "Not connected" one event into
+        every connect, and left them there for the ten to twenty seconds that
+        followed. `_pending` now means what it says -- something was asked for
+        and no snapshot has confirmed the outcome yet -- and is cleared by the
+        next snapshot to come back, or by a "fail" event, whichever is first.
         """
         try:
             payload = payload or {}
+            if self._window is not None:
+                # Buffered, not rendered: _refresh_menu below hands the window
+                # everything at once, so one event costs one render rather
+                # than two.
+                self._window.push_event(payload)
             if payload.get("status") == "fail":
                 self._last_fail = payload
                 self._pending = None
             elif payload.get("status") == "start" and self._steps \
                     and payload.get("step") == self._steps[0]:
                 self._last_fail = None
-                self._pending = None
             self._refresh_menu()
         except Exception as exc:                  # noqa: BLE001 - deliberate
             _warn("event", exc)
@@ -531,10 +678,23 @@ class Tray(QObject):
                 self._snapshot_in_flight = False
                 if isinstance(result, dict):
                     self._snapshot = result
+                    # A snapshot is the authoritative answer, so whatever was
+                    # pending is now decided one way or the other. This is the
+                    # ONLY place a successful attempt's placeholder is dropped
+                    # -- see _on_event for why the first event must not do it.
+                    self._pending = None
             elif tag in ("connect", "disconnect"):
-                self._pending = None
                 if isinstance(result, dict) and not result.get("ok"):
-                    self._notify(result.get("error") or {})
+                    error = result.get("error") or {}
+                    self._notify(error)
+                    if self._window is not None:
+                        # The same refusal, in the window as well as in a
+                        # desktop notification: someone looking at the fleet
+                        # list should not have to catch a toast to find out why
+                        # nothing happened.
+                        self._window.set_error(error)
+                elif self._window is not None:
+                    self._window.set_error(None)
                 # The state the daemon is in now is worth one call, whichever
                 # way it went.
                 self.request_snapshot()
@@ -596,8 +756,9 @@ def _launch_web_daemon(argv_extra=()):
 
 
 def build(backend, account=None, user=None, password=None, sms_code=None,
-          send_sms=False, opener=None, launcher=None, web_argv=()):
-    """Wire a Tray to a backend. Everything but the event loop.
+          send_sms=False, opener=None, launcher=None, web_argv=(),
+          with_window=True, hide_on_close=True):
+    """Wire a Tray, and its window, to a backend. Everything but the event loop.
 
     Order matters and is the reason this is a function rather than four lines
     in run(): the relay has to exist before the Bridge, because Bridge starts
@@ -610,6 +771,16 @@ def build(backend, account=None, user=None, password=None, sms_code=None,
     already set up for the CLI must not need a second, interactive setup for
     the desktop front end. The password lives in this call's stack and the one
     Bridge.startup_login makes out of it, and nowhere else.
+
+    The recent-device list is read here too, synchronously and directly rather
+    than through the worker. That is the one Bridge call this file makes off
+    the worker, and it is safe for the reason the rule exists: get_settings()
+    reads a local JSON file and never touches the backend, so it cannot block
+    on a daemon RPC -- and there is no event loop yet to freeze if it somehow
+    did. Doing it here rather than lazily is what puts the right devices in
+    the menu before the icon is ever shown.
+
+    -> (tray, window), where window is None when `with_window` is False.
     """
     relay = EventRelay()
     worker = Worker()
@@ -618,31 +789,48 @@ def build(backend, account=None, user=None, password=None, sms_code=None,
     if account and user and password:
         bridge.startup_login(account, user, password,
                              sms_code=sms_code, send_sms=send_sms)
-    return Tray(bridge, relay, worker, opener=opener, launcher=launcher,
-                web_argv=web_argv)
+    settings = bridge.get_settings()
+    recent = fleet_module.recent_ids((settings.get("settings") or {}).get("recentDevices", ""))
+    tray = Tray(bridge, relay, worker, opener=opener, launcher=launcher,
+                web_argv=web_argv, recent=recent)
+    window = None
+    if with_window:
+        window = window_module.FleetWindow(steps=bridge.steps(),
+                                           hide_on_close=hide_on_close)
+        tray.attach_window(window)
+    return tray, window
 
 
 def run(backend, account=None, user=None, password=None, sms_code=None,
         send_sms=False, verbose=False, argv=None, web_argv=()):
-    """`catchfree gui`: the tray, until Quit. -> an exit code.
+    """`catchfree gui`: the tray and its window, until Quit. -> an exit code.
 
-    Raises qt.Unavailable for the two failure modes that can still be raised
-    at this point (the third, a Qt platform plugin that will not load, exits
-    the process from inside Qt's own fatal handler -- see qt.py). cli.py turns
-    it into one line on stderr and a non-zero exit.
+    Raises qt.Unavailable for the one failure mode that can still be raised at
+    this point -- PyQt6 missing, or no display -- both of which qt.application()
+    decides. (The third, a Qt platform plugin that will not load, exits the
+    process from inside Qt's own fatal handler; see qt.py.) cli.py turns it into
+    one line on stderr and a non-zero exit.
+
+    MODE 3 IS NO LONGER FATAL. `isSystemTrayAvailable()` false means a bare
+    window manager, or a Plasma session with the tray widget removed -- and now
+    that there is a window, that costs the icon and nothing else. The window
+    opens, one line says there is no tray, and Quit comes from the window (its
+    button, or Ctrl+Q), which is what stops the process being invisible and
+    unkillable from the desktop. Closing the window quits too in that mode, and
+    only in that mode: with a tray, closing hides, the way a panel application
+    behaves.
     """
     app = qt_module.application(argv=argv, verbose=verbose)
-    if not qt_module.tray_available():
-        # MODE 3. Fatal only because the tray is the whole front end today.
-        # WHEN THE FLEET WINDOW LANDS, THIS MUST OPEN THE WINDOW INSTEAD: skip
-        # the tray, print one line saying there is none, and let Quit come
-        # from the window. Exiting here rather than running on is deliberate;
-        # a process with no icon and no window is invisible and, on a session
-        # with no tray, unkillable from the desktop.
-        raise qt_module.Unavailable(qt_module.REASON_TRAY, qt_module.TRAY_MESSAGE)
-    tray = build(backend, account=account, user=user, password=password,
-                 sms_code=sms_code, send_sms=send_sms, web_argv=web_argv)
-    tray.show()
+    have_tray = qt_module.tray_available()
+    if not have_tray:
+        print("catchfree: this session has no system tray; opening the window "
+              "only.", file=sys.stderr)
+    tray, window = build(backend, account=account, user=user, password=password,
+                         sms_code=sms_code, send_sms=send_sms, web_argv=web_argv,
+                         hide_on_close=have_tray)
+    tray.show(with_icon=have_tray)
+    if not have_tray and window is not None:
+        window.show()
     heartbeat = _wire_ctrl_c(tray)
     try:
         return app.exec()

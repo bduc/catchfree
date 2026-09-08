@@ -11,12 +11,14 @@ Skipped whole when PyQt6 is absent, so the suite still runs on a bare box.
 """
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from io import StringIO
 from unittest import mock
 
@@ -33,6 +35,8 @@ QSystemTrayIcon = None
 icon_module = None
 qt_module = None
 tray_module = None
+CONFIG_HOME = None
+PREVIOUS_CONFIG_HOME = None
 
 
 def setUpModule():
@@ -68,6 +72,28 @@ def setUpModule():
             "a QApplication already exists on the %r platform; refusing to draw "
             "on a real desktop" % APP.platformName())
 
+    # tray.build() reads the recent-device list out of the settings file, and
+    # a connect writes it back. That file is ~/.config/catchfree/config.json,
+    # so the whole module is pointed at a temporary directory instead -- no
+    # test in this project reads or writes a real home directory.
+    global CONFIG_HOME, PREVIOUS_CONFIG_HOME
+    CONFIG_HOME = tempfile.mkdtemp(prefix="catchfree-desktop-tests-")
+    PREVIOUS_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = CONFIG_HOME
+
+
+def tearDownModule():
+    _restore_env("XDG_CONFIG_HOME", PREVIOUS_CONFIG_HOME)
+    if CONFIG_HOME:
+        shutil.rmtree(CONFIG_HOME, ignore_errors=True)
+
+
+def _restore_env(name, value):
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+
 
 class DaemonBackend(FakeBackend):
     """A fake whose tunnel belongs to someone else, like ServiceBackend's does.
@@ -100,18 +126,37 @@ class TrayTestCase(unittest.TestCase):
     """Shared plumbing: a real Tray over a real Bridge over a fake backend."""
 
     def build(self, backend=None, **kwargs):
+        """A Tray over a real Bridge. No window unless the test asks for one.
+
+        `with_window=False` by default so these tests stay about the tray:
+        the window has its own file (tests/test_desktop_window.py), and the
+        cases here that DO want one say so. self.window holds it either way.
+        """
         backend = backend if backend is not None else FakeBackend(delay=0)
         kwargs.setdefault("opener", lambda url: self.opened.append(url))
         kwargs.setdefault("launcher", lambda: self.launched.append(True))
-        tray = tray_module.build(backend, account="test-account", user="test-user",
-                                 password="test-password", **kwargs)
+        kwargs.setdefault("with_window", False)
+        tray, window = tray_module.build(backend, account="test-account",
+                                         user="test-user",
+                                         password="test-password", **kwargs)
         self.addCleanup(tray.shutdown)
         self.backend = backend
+        self.window = window
         return tray
 
     def setUp(self):
         self.opened = []
         self.launched = []
+        self.window = None
+        # Every build() below writes its recent-device list through
+        # Bridge.set_settings, which resolves ~/.config/catchfree/config.json.
+        # CLAUDE.md's ground rules say a test never touches a real home
+        # directory, so XDG_CONFIG_HOME is redirected for the whole case.
+        self._config = tempfile.mkdtemp(prefix="catchfree-tray-test-")
+        self.addCleanup(shutil.rmtree, self._config, True)
+        previous = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = self._config
+        self.addCleanup(_restore_env, "XDG_CONFIG_HOME", previous)
 
     def settle(self, tray, rounds=2):
         """Let the worker finish and the GUI thread apply the results."""
@@ -246,7 +291,7 @@ class MenuChangesOnAnEventTests(TrayTestCase):
         tray.request_snapshot()
         self.settle(tray)
         self.assertIn("Disconnect", self.labels(tray))
-        tray._disconnect()
+        tray.disconnect_device()
         self.settle(tray, rounds=3)
         self.assertEqual(tray._state, "idle")
         self.assertNotIn("Disconnect", self.labels(tray))
@@ -311,11 +356,11 @@ class RunUntilQuitTests(unittest.TestCase):
         real_build = tray_module.build
 
         def capture(*args, **kwargs):
-            tray = real_build(*args, **kwargs)
+            tray, window = real_build(*args, **kwargs)
             trays.append(tray)
             quit_action = next(a for a in tray._menu.actions() if a.text() == "Quit")
             QTimer.singleShot(delay, quit_action.trigger)
-            return tray
+            return tray, window
 
         return capture
 
@@ -350,13 +395,13 @@ class RunUntilQuitTests(unittest.TestCase):
         real_build = tray_module.build
 
         def capture(*args, **kwargs):
-            tray = real_build(*args, **kwargs)
+            tray, window = real_build(*args, **kwargs)
             trays.append(tray)
             # Straight at this process, the way a terminal's Ctrl-C arrives.
             # It only takes effect because run() also starts a timer that lets
             # the interpreter run while Qt's C++ loop is in charge.
             QTimer.singleShot(50, lambda: os.kill(os.getpid(), signal.SIGINT))
-            return tray
+            return tray, window
 
         with mock.patch.object(qt_module, "tray_available", return_value=True), \
              mock.patch.object(tray_module, "build", capture):
@@ -607,38 +652,68 @@ class IconTests(unittest.TestCase):
 
 
 class NoTrayInThisSessionTests(unittest.TestCase):
-    """Mode 3, against a platform that genuinely has no tray."""
+    """Mode 3, against a platform that genuinely has no tray.
+
+    This used to be a refusal, because the tray was the whole front end and a
+    process with neither an icon nor a window is invisible and unkillable from
+    the desktop. The fleet window removed that objection, so every assertion
+    here is the other way round now: it runs, it says so, and it is quittable.
+    """
+
+    def setUp(self):
+        self._config = tempfile.mkdtemp(prefix="catchfree-notray-test-")
+        self.addCleanup(shutil.rmtree, self._config, True)
+        previous = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = self._config
+        self.addCleanup(_restore_env, "XDG_CONFIG_HOME", previous)
 
     def test_the_offscreen_platform_really_does_report_no_tray(self):
         self.assertEqual(APP.platformName(), "offscreen")
         self.assertFalse(qt_module.tray_available())
 
-    def test_run_refuses_rather_than_sitting_there_invisible(self):
-        backend = FakeBackend(delay=0)
-        with self.assertRaises(qt_module.Unavailable) as caught:
-            tray_module.run(backend)
-        self.assertEqual(caught.exception.reason, qt_module.REASON_TRAY)
-        self.assertIn("catchfree web", str(caught.exception))
+    def test_run_opens_the_window_instead_of_refusing(self):
+        import signal
 
-    def test_the_command_says_so_once_and_exits_one(self):
-        from catchfree import cli
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        backend = DaemonBackend(delay=0)
+        backend.login("acme", "ann", "secret")
+        seen = {}
+        real_build = tray_module.build
 
-        out, err = StringIO(), StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
-        self.assertEqual(code, 1)
+        def capture(*args, **kwargs):
+            tray, window = real_build(*args, **kwargs)
+            seen["tray"] = tray
+            seen["window"] = window
+            # Quit the way mode 3 forces someone to: from the window itself.
+            # There is no icon and no menu to do it from, which is the whole
+            # condition attached to opening the window without a tray.
+            QTimer.singleShot(50, window.quit_requested.emit)
+            return tray, window
+
+        err = StringIO()
+        with mock.patch.object(tray_module, "build", capture), redirect_stderr(err):
+            code = tray_module.run(backend, account="acme", user="ann",
+                                   password="secret")
+        self.assertEqual(code, 0)
         self.assertIn("no system tray", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
+        # The window was shown, and the icon was not.
+        self.assertFalse(seen["tray"]._tray.isVisible())
+        # Closing it in this mode quits rather than hides -- there would
+        # otherwise be nothing on screen and no way back.
+        self.assertFalse(seen["window"]._hide_on_close)
 
-    def test_check_reports_binding_display_and_tray(self):
+    def test_check_reports_binding_display_and_tray_and_exits_zero(self):
         out = StringIO()
         code = qt_module.check(out=out)
         text = out.getvalue()
-        self.assertEqual(code, 1)
+        # Zero, not one: a missing tray costs the icon and nothing else now,
+        # and a script gating on --check must not refuse a front end that runs.
+        self.assertEqual(code, 0)
         self.assertIn("PyQt6", text)
         self.assertIn("display       offscreen", text)
         self.assertIn("system tray   not available", text)
-        self.assertIn("catchfree web", text)
+        self.assertIn("Ctrl+Q", text)
 
 
 class QtCannotStartTests(unittest.TestCase):
@@ -704,27 +779,52 @@ class LeftClickOpensTests(TrayTestCase):
 
     Left click is what anyone tries first, and every other icon on a Plasma
     panel opens its thing when you do. Qt reports the right click as Context
-    and raises the menu itself, so acting on anything but Trigger would open
-    a browser at the same instant the menu appeared.
+    and raises the menu itself, so acting on anything but Trigger would raise
+    a window at the same instant the menu appeared.
+
+    WHAT IT OPENS CHANGED when the fleet window landed: the window, not the
+    browser. `Open catchfree` on the menu still opens the browser, which is
+    what tray.py's own comment said should happen the moment there was a
+    window to raise.
     """
 
-    def test_left_click_opens(self):
-        # Emitted on the signal, not by calling the handler: the bug was that
-        # nothing was connected to it, which a direct call cannot see.
+    def test_left_click_raises_the_window_and_opens_no_browser(self):
+        # Emitted on the signal, not by calling the handler: the bug this
+        # guards against was that nothing was connected to it, which a direct
+        # call cannot see.
+        tray = self.build(with_window=True)
+        self.settle(tray)
+        self.assertFalse(self.window.isVisible())
+        tray._tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+        self.settle(tray)
+        self.assertTrue(self.window.isVisible(), "a left click raised nothing")
+        self.assertEqual(self.opened, [], "a left click opened a browser")
+
+    def test_a_tray_with_no_window_still_falls_back_to_the_browser(self):
         tray = self.build()
         self.settle(tray)
         tray._tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
         self.settle(tray)
-        self.assertEqual(len(self.opened), 1, "a left click opened nothing")
+        self.assertEqual(len(self.opened), 1)
+
+    def test_the_menu_still_opens_the_browser(self):
+        tray = self.build(with_window=True)
+        self.settle(tray)
+        action = next(a for a in tray._menu.actions() if a.text() == "Open catchfree")
+        action.trigger()
+        self.settle(tray)
+        self.assertEqual(len(self.opened), 1)
+        self.assertFalse(self.window.isVisible())
 
     def test_right_click_opens_nothing(self):
-        # Qt pops the context menu on its own; opening a browser too would be
+        # Qt pops the context menu on its own; raising a window too would be
         # two things happening for one click.
-        tray = self.build()
+        tray = self.build(with_window=True)
         self.settle(tray)
         tray._on_activated(QSystemTrayIcon.ActivationReason.Context)
         self.settle(tray)
         self.assertEqual(self.opened, [])
+        self.assertFalse(self.window.isVisible())
 
     def test_middle_click_opens_nothing(self):
         # Middle click on a panel is "close" as often as it is anything else;

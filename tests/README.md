@@ -14,10 +14,18 @@ is that check.
 
 ## The desktop front end
 
+Four files, split the way the package is: two that need no Qt, two that drive a real
+`QApplication`.
+
 `test_desktop.py` needs no Qt at all: the menu's wording and state rules (`catchfree/desktop/menu.py`),
 the three soft-failure messages, and a subprocess that pushes a `PyQt6`-blocking finder onto
 `sys.meta_path` and then runs the CLI — which is how "works on a bare server" is proved without
 uninstalling anything.
+
+`test_desktop_fleet.py` needs no Qt either: the fleet window's own decisions
+(`catchfree/desktop/fleet.py`) — the eight columns, the search haystack, the four chips, the sort
+keys, the holder wording, the security marker, the checklist, the recent-id codec — plus the shared
+formatters in `catchfree/display.py` and a scan proving no front end imports from `cli.py`.
 
 `test_desktop_tray.py` drives a real `QApplication`. It forces `QT_QPA_PLATFORM=offscreen` in
 `setUpModule` and then asserts the platform actually is offscreen, skipping rather than risking a
@@ -26,6 +34,24 @@ not only safe, it is load-bearing: it genuinely reports `isSystemTrayAvailable()
 "Qt runs but there is no tray" path is exercised for real on a machine that has a tray. The two
 tests worth reading first are the one asserting the queued signal's slot runs on the GUI thread and
 *not* on the emitting one, and the one asserting Quit never reaches `disconnect()`.
+
+`test_desktop_window.py` drives the window under the same rules: 280 rows loaded, every filter
+counted, a connect made through the window's own button with the checklist watched as it advances,
+and Quit proved not to drop a tunnel against a backend whose `owns_tunnel` is False — a plain
+`FakeBackend` owns its tunnel and legitimately ends it on release, which would hide the bug.
+
+Two Qt traps this file exists to remember. **A hidden window's children all report `isVisible()`
+False** whatever their own state is — Qt answers "is this on screen", not "would this be drawn" — so
+anything asserting on the connection card has to `show()` the window first. And **the fleet a
+`FakeBackend` answers with is timestamped at construction**, so two backends built a moment apart
+are not equal; a test checking that `set_rows` does not reset must copy one list, not build two.
+
+`tools/fleetdemo.py` is the same window against a generated 280-site fleet, for measuring and
+screenshotting by hand. It is not part of the suite:
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 tools/fleetdemo.py --measure --shot /tmp/fleet.png
+```
 
 ## The front end
 

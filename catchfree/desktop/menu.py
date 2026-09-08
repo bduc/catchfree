@@ -16,26 +16,42 @@ the same place rather than reinventing them a third time.
 
 import time
 
-# Borrowed from the CLI rather than reimplemented, which looks backwards for a
-# front end and is the lesser of two evils: `cmd_status --stats` and this menu
-# print the same numbers, and a second copy of "1.5 KiB, and a null is a dash"
-# is exactly the drift the spec warns about. It costs nothing -- cli.py is
-# standard library only and has no import-time side effects -- and the arrow
-# only points this way; cli.py must never import anything from this package.
-# If a third caller ever wants them, stats.py is where they should move to.
-from ..cli import format_bytes, format_rate
+# From catchfree.display, which is where these live now. They used to be
+# imported from cli.py -- a front end reaching into the command line, which is
+# the dependency arrow pointing backwards -- and the comment that stood here
+# said stats.py was where they should go once a third caller wanted them. The
+# fleet window is that third caller, and by then it wanted six of them, not
+# two, most of which have nothing to do with interface counters. See
+# display.py's own docstring for the split it draws.
+from ..display import format_bytes, format_rate
 from ..session import State
 
-# The four the icon can draw, and the only values tray_state() returns.
+# The five the icon can draw, and the only values tray_state() returns.
 # Deliberately not session.State: "failed" is not a state the state machine
 # has -- it is idle plus the memory of how it got there -- and "disconnecting"
-# is not worth a fifth icon when it looks exactly like connecting to a person
+# is not worth a sixth icon when it looks exactly like connecting to a person
 # glancing at a panel.
+#
+# DEGRADED is a LIVE tunnel whose LAN collided with a network this machine is
+# already on, so one subnet went to host routes instead (status.conflict, see
+# vpn.plan_routes). It is amber, not green, and that was wrong here until the
+# fleet window landed: the tray reported a conflicted tunnel as plain
+# "connected", which is a claim that everything routed as asked -- and the one
+# person who needs to know otherwise is exactly the person staring at the panel
+# wondering why only one address answers. The web UI has drawn this amber since
+# it was written (style.css's `body[data-card="conflict"] { --state: var(--warn) }`);
+# this is the tray catching up to it, not a new decision.
 CONNECTED = "connected"
 CONNECTING = "connecting"
+DEGRADED = "degraded"
 IDLE = "idle"
 FAILED = "failed"
-TRAY_STATES = (CONNECTED, CONNECTING, IDLE, FAILED)
+TRAY_STATES = (CONNECTED, CONNECTING, DEGRADED, IDLE, FAILED)
+
+# The states that mean "there is a tunnel up right now". Both of them: a
+# conflict is a working tunnel with one subnet routed differently, not a
+# failure, so anything asking "am I connected" must say yes for both.
+LIVE_STATES = (CONNECTED, DEGRADED)
 
 # How many devices the "recent" section offers. Short on purpose: this is a
 # panel menu, not the fleet list -- 280 sites belong in the window (or in
@@ -59,15 +75,21 @@ def tray_state(snapshot, last_fail=None, pending=False):
     one moment someone is actually watching it.
 
     The precedence mirrors app.js's cardKind(): the state machine's own word
-    wins while it is still moving, and "failed" is only reachable from idle --
+    wins while it is still moving, "failed" is only reachable from idle --
     while a failed attempt is still unwinding, "disconnecting" is the truer
-    description of where things are.
+    description of where things are -- and a connected session with a route
+    conflict is DEGRADED rather than CONNECTED, which is the same distinction
+    app.js draws between its "connected" and "conflict" cards.
     """
     state = (snapshot or {}).get("state") or State.IDLE
     if state in (State.CONNECTING, State.DISCONNECTING):
         return CONNECTING
     if state == State.CONNECTED:
-        return CONNECTED
+        # The tunnel is up either way. `conflict` names the network that
+        # overlapped; it is only ever set alongside routeMode "hosts", and only
+        # by the backend that made the decision -- never inferred here.
+        conflict = ((snapshot or {}).get("status") or {}).get("conflict")
+        return DEGRADED if conflict else CONNECTED
     if pending:
         return CONNECTING
     return FAILED if last_fail else IDLE
@@ -160,7 +182,7 @@ def headline(snapshot, state, last_fail=None, now=None, pending_name=None):
     """
     status = (snapshot or {}).get("status") or {}
     name = device_name(snapshot)
-    if state == CONNECTED:
+    if state in LIVE_STATES:
         title = name or "Connected"
         detail = "up %s   %s" % (uptime_text(status.get("since"), now),
                                  throughput_text((snapshot or {}).get("stats")))
@@ -168,7 +190,8 @@ def headline(snapshot, state, last_fail=None, now=None, pending_name=None):
             # A live tunnel with one subnet routed by host instead, because it
             # collided with a network this machine is already on. Worth saying
             # -- someone wondering why only one address answers deserves the
-            # reason -- but it is not a failure, and the icon stays green.
+            # reason -- and the icon says so too: tray_state() returns DEGRADED
+            # for exactly this, so the amber and this sentence always agree.
             detail = "%s   (%s routed by host)" % (detail, status["conflict"])
         return title, detail
     if state == CONNECTING:
