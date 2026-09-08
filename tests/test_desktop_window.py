@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 
 from catchfree.backend import FAKE_DEVICES, FakeBackend
-from catchfree.session import State
+from catchfree.session import Event, State
 
 APP = None
 Qt = None
@@ -491,6 +491,45 @@ class WindowRendersTheFleetTests(WindowTestCase):
         APP.processEvents()
         self.assertEqual(self.window._selected_id, chosen)
 
+    def test_the_selection_survives_a_fleet_that_genuinely_changed(self):
+        # The other half, and the one that actually resets the model: a row
+        # somewhere else in the list changed, so every row number is suspect
+        # and only the id can put the cursor back.
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window._table.sortByColumn(fleet_module.COL_LAST_SEEN,
+                                        Qt.SortOrder.DescendingOrder)
+        self.window._table.selectRow(9)
+        APP.processEvents()
+        chosen = self.window._selected_id
+        self.assertIsNotNone(chosen)
+
+        snapshot = dict(self.tray._snapshot)
+        rows = [dict(row) for row in snapshot["fleet"]]
+        rows[200]["description"] = "renamed by somebody else"
+        snapshot["fleet"] = rows
+        resets = []
+        self.window._model.modelReset.connect(lambda: resets.append(True))
+        self.window.update_state(snapshot)
+        APP.processEvents()
+        self.assertEqual(len(resets), 1, "the model should have reset")
+        self.assertEqual(self.window._selected_id, chosen)
+
+    def test_a_device_that_left_the_fleet_leaves_nothing_selected(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window._table.selectRow(0)
+        APP.processEvents()
+        gone = self.window._selected_id
+        snapshot = dict(self.tray._snapshot)
+        snapshot["fleet"] = [row for row in snapshot["fleet"] if row["id"] != gone]
+        self.window.update_state(snapshot)
+        APP.processEvents()
+        self.assertNotEqual(self.window._selected_id, gone)
+        self.assertFalse(self.window._connect_button.isEnabled())
+
     def test_the_fake_backend_announces_itself_permanently(self):
         self.build()
         self.tray.request_snapshot()
@@ -551,6 +590,25 @@ class ConnectRefusalTests(WindowTestCase):
 
 
 class ConnectThroughTheWindowTests(WindowTestCase):
+    def test_a_hidden_window_still_tracks_the_connect_it_missed(self):
+        # Qt answers "is this on screen", so every child of a hidden window
+        # reports isVisible() False. render() must decide from its own state,
+        # not read that back -- or a window sitting in the tray during a
+        # connect paints one frame of a stale checklist when it is raised.
+        self.build(show=False)
+        self.tray.request_snapshot()
+        self.settle()
+        self.tray.connect_device(1, "MACHINE-042")
+        self.settle(rounds=3)
+        # Exactly what the daemon pushes, through the real Bridge pump and the
+        # real queued signal.
+        self.tray._bridge._push(Event("endpoint", "start", "choosing an endpoint", ""))
+        self.assertTrue(self.pump_until(
+            lambda: any(said for _g, _l, said in self.window._checklist.texts())))
+        self.window.show()
+        APP.processEvents()
+        self.assertTrue(any(said for _g, _l, said in self.window._checklist.texts()))
+
     def test_the_checklist_advances_then_the_statistics_appear(self):
         # A delay per step, so the connect is genuinely in flight while the
         # checklist is read -- which is the case that matters and the one a

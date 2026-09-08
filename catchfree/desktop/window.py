@@ -14,7 +14,7 @@ means available: **it never touches the Bridge at all.**
 Everything the window can ask for -- connect, disconnect, open the browser,
 quit -- leaves as a Qt signal, and `tray.py` is what turns those into
 `Worker.submit(...)`. Everything the window shows arrives through
-`apply_snapshot`/`apply_event`, called by the tray on the GUI thread from the
+`update_state`/`push_event`, called by the tray on the GUI thread from the
 slots that are already the far end of `Worker.done` and `EventRelay.event`.
 
 That is the answer to "how do the window and the tray share state", and it was
@@ -56,10 +56,10 @@ what every native application does; restyling a QPushButton is not.
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QGuiApplication, QKeySequence
-from PyQt6.QtWidgets import (QAbstractItemView, QButtonGroup, QFormLayout, QFrame,
-                             QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                             QPushButton, QSizePolicy, QTableView, QVBoxLayout,
-                             QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
+                             QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+                             QLabel, QLineEdit, QPushButton, QSizePolicy,
+                             QTableView, QVBoxLayout, QWidget)
 
 from . import fleet as fleet_module
 from . import icon as icon_module
@@ -538,8 +538,14 @@ class FleetWindow(QWidget):
 
         progress = fleet_module.step_progress(self._events, self._steps)
         connecting = state == menu_module.CONNECTING
-        self._checklist.setVisible(connecting or state == menu_module.FAILED)
-        if self._checklist.isVisible():
+        # The local flag, never isVisible(): Qt answers "is this on screen",
+        # so every child of a hidden window reports False regardless of what
+        # setVisible() was just told. Reading it back here would skip the whole
+        # update for a window sitting in the tray -- which then paints one
+        # frame of a stale checklist the moment it is raised.
+        checklist = connecting or state == menu_module.FAILED
+        self._checklist.setVisible(checklist)
+        if checklist:
             self._checklist.apply(progress, self._dark)
             count = fleet_module.step_count(progress, self._steps)
             if count and connecting:
@@ -577,14 +583,17 @@ class FleetWindow(QWidget):
         connected_id = fleet_module.connected_device_id(snapshot)
         self._proxy.set_connected_id(connected_id)
         self._model.set_connected_id(connected_id)
+        # Read BEFORE the model is touched. A reset clears the view's current
+        # index, and whether the resulting selectionChanged reaches
+        # _on_selection before or after this line is Qt's business, not
+        # something to depend on -- so the id is in hand either way.
+        wanted = self._selected_id
         if self._model.set_rows(snapshot.get("fleet") or []):
-            self._restore_selection()
+            self._restore_selection(wanted)
         self._update_count()
         self._on_selection()
 
     def _refresh_dark(self):
-        from PyQt6.QtWidgets import QApplication
-
         app = QApplication.instance()
         self._dark = icon_module.is_dark(app) if app is not None else False
 
@@ -612,7 +621,7 @@ class FleetWindow(QWidget):
             return None
         return self._proxy.row_at(index)
 
-    def _restore_selection(self):
+    def _restore_selection(self, device_id=None):
         """Put the cursor back on the device it was on, by id.
 
         By id and never by row number: a fleet refresh, a re-sort and a
@@ -621,9 +630,10 @@ class FleetWindow(QWidget):
         dropped when the device is no longer in the list at all, which is the
         honest outcome -- there is nothing to select.
         """
-        if self._selected_id is None:
+        wanted = self._selected_id if device_id is None else device_id
+        if wanted is None:
             return
-        proxy_row = self._proxy.proxy_row_of(self._selected_id)
+        proxy_row = self._proxy.proxy_row_of(wanted)
         if proxy_row >= 0:
             self._table.selectRow(proxy_row)
 
