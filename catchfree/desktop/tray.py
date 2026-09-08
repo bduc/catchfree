@@ -250,6 +250,19 @@ class Tray(QObject):
         self._menu = QMenu()
         self._build_menu()
         self._tray.setContextMenu(self._menu)
+        # Left click does what the panel's own icons do: opens the thing.
+        # Without this the icon answers only a right click, which reads as a
+        # dead icon -- a left click is what anyone tries first.
+        #
+        # Trigger is the left click; Qt delivers Context for the right one and
+        # raises the menu itself, so this must NOT fire for that or the menu
+        # and a browser would both open. MiddleClick is deliberately left
+        # alone: on a panel it is "close" as often as it is anything else.
+        #
+        # Once there is a native window this should raise the window instead,
+        # and `Open catchfree` keeps the browser. See the fleet-window task.
+        self._tray.activated.connect(
+            lambda reason: _guard("activate", self._on_activated, reason))
 
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_CLOSED_MS)
@@ -451,6 +464,16 @@ class Tray(QObject):
         key = str(device_id)
         self._recent = [key] + [d for d in self._recent if d != key]
         del self._recent[RECENT_MEMORY:]
+
+    def _on_activated(self, reason):
+        """A click on the icon itself. Only the left one does anything.
+
+        Qt reports the right click as Context and pops the context menu on
+        its own, so acting on anything but Trigger here would open a browser
+        at the same moment the menu appeared.
+        """
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._open_web()
 
     def _open_web(self):
         """Open the browser UI, starting a `web --daemon` server if there is none.

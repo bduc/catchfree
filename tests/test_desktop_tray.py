@@ -29,6 +29,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = None
 QTimer = None
 Qt = None
+QSystemTrayIcon = None
 icon_module = None
 qt_module = None
 tray_module = None
@@ -40,12 +41,14 @@ def setUpModule():
     One per process: Qt allows exactly one QApplication, and unittest runs
     every module in the same interpreter.
     """
-    global APP, QTimer, Qt, icon_module, qt_module, tray_module
+    global APP, QTimer, Qt, QSystemTrayIcon
+    global icon_module, qt_module, tray_module
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     try:
         from PyQt6.QtCore import QTimer as QtTimer
         from PyQt6.QtCore import Qt as QtNamespace
+        from PyQt6.QtWidgets import QSystemTrayIcon as QtTrayIcon
     except ImportError:
         raise unittest.SkipTest("PyQt6 is not installed")
 
@@ -55,6 +58,7 @@ def setUpModule():
 
     QTimer = QtTimer
     Qt = QtNamespace
+    QSystemTrayIcon = QtTrayIcon
     icon_module = icon_mod
     qt_module = qt_mod
     tray_module = tray_mod
@@ -693,3 +697,47 @@ class QtCannotStartTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeftClickOpensTests(TrayTestCase):
+    """A panel icon that answers only a right click reads as a broken one.
+
+    Left click is what anyone tries first, and every other icon on a Plasma
+    panel opens its thing when you do. Qt reports the right click as Context
+    and raises the menu itself, so acting on anything but Trigger would open
+    a browser at the same instant the menu appeared.
+    """
+
+    def test_left_click_opens(self):
+        # Emitted on the signal, not by calling the handler: the bug was that
+        # nothing was connected to it, which a direct call cannot see.
+        tray = self.build()
+        self.settle(tray)
+        tray._tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+        self.settle(tray)
+        self.assertEqual(len(self.opened), 1, "a left click opened nothing")
+
+    def test_right_click_opens_nothing(self):
+        # Qt pops the context menu on its own; opening a browser too would be
+        # two things happening for one click.
+        tray = self.build()
+        self.settle(tray)
+        tray._on_activated(QSystemTrayIcon.ActivationReason.Context)
+        self.settle(tray)
+        self.assertEqual(self.opened, [])
+
+    def test_middle_click_opens_nothing(self):
+        # Middle click on a panel is "close" as often as it is anything else;
+        # it is left alone deliberately rather than by omission.
+        tray = self.build()
+        self.settle(tray)
+        tray._on_activated(QSystemTrayIcon.ActivationReason.MiddleClick)
+        self.settle(tray)
+        self.assertEqual(self.opened, [])
+
+    def test_the_signal_is_actually_connected(self):
+        # The bug this fixes was not a wrong handler, it was no handler: the
+        # activated signal had nothing attached, so the icon sat there.
+        tray = self.build()
+        self.assertTrue(tray._tray.receivers(tray._tray.activated) > 0,
+                        "nothing is connected to activated")
