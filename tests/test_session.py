@@ -6,7 +6,7 @@ import time
 import unittest
 from contextlib import redirect_stderr
 
-from catchfree.errors import Talk2MError
+from catchfree.errors import Talk2MError, describe_fault
 from catchfree.session import ConnectSession, State
 
 DEVICE = {"id": 1, "name": "MACHINE-042", "sn": "1904-0031",
@@ -157,11 +157,17 @@ class ConnectTests(SessionTestCase):
         self.assertIn(("registered", "fail"), [(e.step, e.status) for e in events])
 
     def test_a_failing_connect_device_still_closes_the_tunnel(self):
-        api = FakeApi(connect_error=Talk2MError("The Ewon is offline."))
+        # With a fault attached, because that is what a refusal from Talk2M
+        # carries and it is what tells us the device is not connected. A
+        # faultless failure is a different case and is covered by
+        # ConnectDeviceIsRecordedBeforeItHappensTests.
+        api = FakeApi(connect_error=Talk2MError(
+            "The Ewon is offline.",
+            fault=describe_fault(None, "EwonOffline: device is offline")))
         session, _events, tunnels, _routes = self.make_session(api)
         with self.assertRaises(Talk2MError):
             session.connect(1)
-        # connectDevice never succeeded, so there is nothing to disconnect --
+        # Talk2M answered and refused, so there is nothing to disconnect --
         # but the tunnel we opened is ours to clean up.
         self.assertNotIn(("disconnect_device", 1), api.calls)
         self.assertTrue(tunnels[0].stopped)
@@ -437,3 +443,89 @@ class DefaultWorkdirTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConnectDeviceIsRecordedBeforeItHappensTests(SessionTestCase):
+    """A device Talk2M has connected must always be disconnectable by us.
+
+    connect_device is a network round trip, and the moment it reaches the
+    server the Ewon is connected -- whatever becomes of this process
+    afterwards. The device id used to be recorded on the way OUT of that call,
+    so anything interrupting it left the device connected at Talk2M with
+    nothing here tracking it: teardown skipped disconnect_device, and the next
+    person to try that site was told somebody else had it. Nothing in
+    catchfree could clear it.
+
+    The rule that replaced it has two halves, and both are pinned below,
+    because "disconnect whatever happens" would be the wrong fix: a fault
+    means Talk2M answered and refused, so the device is not connected; no
+    fault means nobody answered, and a refusal is indistinguishable from a
+    reply that got lost.
+
+    Deferred from the phase 1 review and fixed here. Only covers a process
+    that survives to run teardown -- a SIGKILL still strands the device.
+    """
+
+    class Interrupted(FakeApi):
+        """Talk2M connects the device, then the answer never gets back to us.
+
+        A Ctrl-C landing in the call, a timeout on a request the server
+        honoured, the daemon being killed: from this side they are the same
+        event, and the far end is connected in every one of them.
+        """
+
+        def __init__(self, blow_up):
+            FakeApi.__init__(self)
+            self._blow_up = blow_up
+
+        def connect_device(self, device_id):
+            self.calls.append(("connect_device", device_id))
+            raise self._blow_up
+
+    def disconnected(self, api):
+        return [call for call in api.calls if call[0] == "disconnect_device"]
+
+    def test_an_interrupt_inside_connect_device_still_disconnects(self):
+        api = self.Interrupted(KeyboardInterrupt())
+        session, _events, _t, _r = self.make_session(api)
+        with self.assertRaises(KeyboardInterrupt):
+            session.connect(DEVICE["name"])
+        session.disconnect()
+        self.assertEqual(self.disconnected(api), [("disconnect_device", DEVICE["id"])],
+                         "the Ewon was left connected at Talk2M")
+
+    def test_a_failure_with_no_fault_disconnects_because_nobody_answered(self):
+        # No fault means the error did not come from Talk2M: a reset socket, a
+        # timeout, a proxy in the middle. "Refused" and "succeeded, reply lost"
+        # are the same event from here, and only one of the two is safe to
+        # assume. The cost of assuming it is one request Talk2M refuses
+        # harmlessly, which teardown already swallows.
+        api = self.Interrupted(Talk2MError("connection reset"))
+        session, _events, _t, _r = self.make_session(api)
+        with self.assertRaises(Talk2MError):
+            session.connect(DEVICE["name"])
+        session.disconnect()
+        self.assertEqual(self.disconnected(api), [("disconnect_device", DEVICE["id"])])
+
+    def test_a_refusal_carrying_a_fault_does_not_disconnect(self):
+        # The other half of the rule, and the reason this is not just
+        # "disconnect whatever happens". A fault means Talk2M itself answered
+        # and said no, so the device is definitely not connected and the id is
+        # taken back again. Anything else would send a pointless request on
+        # every failed connect -- including the common ones, offline and in
+        # use.
+        refusal = Talk2MError("The Ewon is offline.",
+                              fault=describe_fault(None, "EwonOffline: device is offline"))
+        api = self.Interrupted(refusal)
+        session, _events, _t, _r = self.make_session(api)
+        with self.assertRaises(Talk2MError):
+            session.connect(DEVICE["name"])
+        session.disconnect()
+        self.assertEqual(self.disconnected(api), [])
+
+    def test_the_ordinary_path_still_disconnects_exactly_once(self):
+        api = FakeApi()
+        session, _events, _t, _r = self.make_session(api)
+        session.connect(DEVICE["name"])
+        session.disconnect()
+        self.assertEqual(self.disconnected(api), [("disconnect_device", DEVICE["id"])])

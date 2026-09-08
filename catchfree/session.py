@@ -205,8 +205,44 @@ class ConnectSession:
         self._emit("registered", "ok", "Talk2M sees the tunnel")
 
         self._emit("device", "start", "Connecting %s" % device["name"])
-        info = self.api.connect_device(device["id"])
+        # Recorded BEFORE the call, not after. connect_device is a network
+        # round trip to Talk2M, and the moment it reaches the server the Ewon
+        # is connected -- whatever happens to us afterwards. Setting this on
+        # the way out meant that a Ctrl-C, an exception, or a timeout on a
+        # call the server actually honoured left the device connected at
+        # Talk2M with nothing here tracking it: teardown skipped
+        # disconnect_device, and the next person to try that site was told
+        # somebody else had it. Nothing in catchfree could clear it; it took
+        # eCatcher, or the far end dropping.
+        #
+        # This covers the cases where the process lives long enough to run
+        # teardown, which is all of them above. A SIGKILL or a machine losing
+        # power still strands the device -- the id is in memory, and nothing
+        # here outlives that. Fixing THAT means asking Talk2M who it thinks is
+        # connected at startup, which is a different change.
+        #
+        # The cost of recording it early is a disconnect_device for a device
+        # that was never connected. Where that is knowable it is undone below;
+        # where it is not, the pointless call stands. Talk2M refuses it
+        # harmlessly and teardown already swallows the refusal -- see
+        # _teardown. An unnecessary call is a much smaller thing than an
+        # abandoned tunnel on someone's machine.
         self._connected_device_id = device["id"]
+        try:
+            info = self.api.connect_device(device["id"])
+        except Talk2MError as exc:
+            # A fault means Talk2M itself answered, and the answer was no --
+            # offline, in use, not permitted. The device is definitely not
+            # connected, so take the id back and let teardown skip a call that
+            # would only be refused again.
+            #
+            # No fault means nobody answered: a reset socket, a timeout, a
+            # proxy in the middle. From here "refused" and "succeeded, reply
+            # lost" are the same event, and only one of the two is safe to
+            # assume. Keep the id.
+            if exc.fault is not None:
+                self._connected_device_id = None
+            raise
         self._gateway = info["vpnIp"]
         self._emit("device", "ok", "%s is at %s" % (device["name"], self._gateway))
         self._publish()
