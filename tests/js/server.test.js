@@ -9,7 +9,7 @@
  * was verified against a hand-written stand-in. So this file exists to keep
  * that from being the only arrangement:
  *
- *   - `catchfree gui --backend fake --no-browser` is started as a subprocess,
+ *   - `catchfree web --backend fake --no-browser` is started as a subprocess,
  *   - index.html and app.js are FETCHED FROM IT, not read off disk,
  *   - the page runs on node's own fetch against its loopback port,
  *   - and the events come out of Python's own /events stream.
@@ -40,7 +40,7 @@ function startServer() {
   var child = child_process.spawn(
     "python3",
     ["-m", "catchfree", "--credentials", "/nonexistent", "--backend", "fake",
-     "gui", "--no-browser"],
+     "web", "--no-browser"],
     { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
 
   var out = "";
@@ -52,7 +52,7 @@ function startServer() {
   return new Promise(function (resolve, reject) {
     var timer = setTimeout(function () {
       child.kill("SIGKILL");
-      reject(new Error("the gui did not print a URL in time. stdout=" + out
+      reject(new Error("the web server did not print a URL in time. stdout=" + out
         + " stderr=" + err));
     }, START_TIMEOUT);
     child.stdout.on("data", function (chunk) {
@@ -76,7 +76,7 @@ function startServer() {
     child.on("error", reject);
     child.on("exit", function (code) {
       clearTimeout(timer);
-      reject(new Error("the gui exited with " + code + ": " + err));
+      reject(new Error("the web server exited with " + code + ": " + err));
     });
   });
 }
@@ -179,7 +179,7 @@ test("events reach the page over the server's own /events stream", async functio
 
 test("the running server refuses what it is supposed to refuse", async function (t) {
   // The Python suite pins each of these against the module directly
-  // (tests/test_gui_server.py); this is the same set asked of the process a
+  // (tests/test_web_server.py); this is the same set asked of the process a
   // user actually starts, over a socket, with nothing stubbed.
   var server = await startServer();
   t.after(function () { return server.stop(); });

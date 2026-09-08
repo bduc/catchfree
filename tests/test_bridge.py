@@ -1,4 +1,4 @@
-"""catchfree/gui/bridge.py: the one seam the web layer is allowed to call.
+"""catchfree/bridge.py: the one seam the web layer is allowed to call.
 
 Runs against FakeBackend only -- no network, no root, no real account, no
 browser. Every value that would leave this process is round-tripped through
@@ -25,9 +25,9 @@ from unittest import mock
 from catchfree import daemon, stats
 from catchfree.backend import DirectBackend, FakeBackend
 from catchfree.errors import Fault, Talk2MError
-from catchfree.gui import bridge as bridge_module
-from catchfree.gui.server import WEB
-from catchfree.gui.bridge import Bridge
+from catchfree import bridge as bridge_module
+from catchfree.web.server import ASSETS
+from catchfree.bridge import Bridge
 from catchfree.service import ServiceBackend
 from catchfree.session import STEPS, Event, State
 
@@ -756,10 +756,10 @@ class StartupLoginTests(unittest.TestCase):
     """default_account/default_user and startup_login(): the auto-login this
     task adds, so a GUI backed by ~/.catchfree.json (or CATCHFREE_ACCOUNT/
     _USER/_PASSWORD) opens straight onto the fleet instead of an interactive
-    login screen -- see cli.py's cmd_gui and gui/server.py's run(), which is
+    login screen -- see cli.py's cmd_web and web/server.py's run(), which is
     the only real caller of startup_login(). The end-to-end version of this
     -- a real server, a real HTTP sweep, grepping every response for a
-    planted password -- lives in tests/test_gui_server.py's AutoLoginTests;
+    planted password -- lives in tests/test_web_server.py's AutoLoginTests;
     this file is the Bridge's own contract in isolation.
     """
 
@@ -1084,7 +1084,7 @@ class BackendKindTest(unittest.TestCase):
         noticed before a window silently stops warning (or starts warning
         about a real fleet).
         """
-        with io.open(os.path.join(WEB, "app.js"), encoding="utf-8") as handle:
+        with io.open(os.path.join(ASSETS, "app.js"), encoding="utf-8") as handle:
             source = handle.read()
         match = re.search(r"var REAL_BACKEND_KINDS = \[([^\]]*)\];", source)
         self.assertIsNotNone(match, "app.js no longer names the real backends")

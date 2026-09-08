@@ -4,7 +4,7 @@
  *
  * This file replaces the one that used to be about which bridge object won a
  * race, because there is no race and no object any more: app.js talks HTTP to
- * catchfree/gui/server.py in every environment. What is worth asserting now is
+ * catchfree/web/server.py in every environment. What is worth asserting now is
  * the half of the security model that lives in the browser --
  *
  *   - the capability token comes out of the URL exactly once,
@@ -13,7 +13,7 @@
  *   - a password only ever travels in a POST body,
  *
  * -- plus the event stream that replaced the injected push channel. The
- * server's half of the same model is pinned in tests/test_gui_server.py, and
+ * server's half of the same model is pinned in tests/test_web_server.py, and
  * server.test.js runs this file's app.js against that server for real.
  */
 
@@ -87,7 +87,7 @@ test("a page opened without a token gets nothing and says so", async function ()
   var app = await harness.load({ search: "", token: "" });
   assert.strictEqual(app.el("fleet-rows").children.length, 0);
   assert.ok(app.win.__errors.length > 0, "a silent blank page would be worse");
-  assert.match(String(app.win.__errors[0][0]), /catchfree gui/);
+  assert.match(String(app.win.__errors[0][0]), /catchfree web/);
 });
 
 // -- the calls -------------------------------------------------------------
@@ -236,7 +236,7 @@ test("a stream that keeps failing is eventually left alone", async function () {
 // -- fake data says so -----------------------------------------------------
 
 /* The safety net for a whole class of confusion, kept from the file this one
- * replaces. `catchfree gui --backend fake` is a supported mode and the app can
+ * replaces. `catchfree web --backend fake` is a supported mode and the app can
  * legitimately run on invented data; what it may never do is let that pass for
  * a real fleet. The answer comes from Python -- bridge.snapshot()'s
  * backendKind, which is type(backend).__name__ -- and never from a guess made

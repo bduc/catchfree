@@ -147,7 +147,7 @@ Forgetting this step used to fail silently or confusingly — `catchfree status 
 daemon was behind. The client now detects this itself — every command against a `ServiceBackend` checks
 the daemon's own `hello()` for a method or a fleet-row field this client knows about that the daemon
 does not, and a bare version mismatch between them — and prints a `warning:` naming what is missing and
-the fix above, without refusing the command. The GUI shows the same thing as a band under its topbar.
+the fix above, without refusing the command. The web UI shows the same thing as a band under its topbar.
 
 ## Connection statistics
 
@@ -159,7 +159,7 @@ call establishes the baseline, it doesn't yet have a rate to report. `--stats` o
 tunnel is up; on an idle connection `status --stats` prints the same single `idle` line as plain
 `status`.
 
-## GUI
+## Web UI
 
 An optional front end for the same protocol client, served over a loopback HTTP socket and opened in
 your own browser. It talks to `catchfreed` over the same Unix socket the CLI uses and never runs
@@ -167,8 +167,8 @@ privileged itself — no service, no tunnel. There is nothing to install: it is 
 browser you already have.
 
 ```bash
-catchfree gui                 # binds 127.0.0.1 on a free port, opens your browser at it
-catchfree gui --no-browser    # print the URL and wait, for a headless box or an SSH-forwarded port
+catchfree web                 # binds 127.0.0.1 on a free port, opens your browser at it
+catchfree web --no-browser    # print the URL and wait, for a headless box or an SSH-forwarded port
 ```
 
 The URL it prints carries a one-time key for that run (`?t=…`). The page reads it, removes it from
@@ -180,10 +180,10 @@ that the `Host` header names the address and port it is serving (that is what st
 from reaching it by pointing a DNS name at 127.0.0.1), so a forward that renumbers the port is
 refused with a 421.
 
-Since the GUI is `ServiceBackend`-only, it needs `catchfreed` running and the invoking user in the
-`catchfree` group — see "Running as a service" above; a GUI launched with no service reachable shows
-a blocking screen naming the cause and the fix rather than a generic connection error.
-`catchfree gui --backend fake` opens the same app against canned data, with a permanent "fake data"
+Since the web UI is `ServiceBackend`-only, it needs `catchfreed` running and the invoking user in the
+`catchfree` group — see "Running as a service" above; the web UI launched with no service reachable
+shows a blocking screen naming the cause and the fix rather than a generic connection error.
+`catchfree web --backend fake` opens the same app against canned data, with a permanent "fake data"
 marker in the topbar.
 
 ## How it works

@@ -1,15 +1,16 @@
-"""The GUI's front door: a loopback HTTP server the user's own browser drives.
+"""The web UI's front door: a loopback HTTP server the user's own browser drives.
 
-Replaces the pywebview shell. `Bridge` is unchanged and still holds every
-decision the GUI makes; this module only gives it a wire.
+Replaces the pywebview shell. `Bridge` (catchfree/bridge.py, one level up and
+shared with any other front end) is unchanged and still holds every decision
+the GUI makes; this module only gives it a wire.
 
     GET  /                   -> index.html
-    GET  /style.css, /app.js -> the three files in gui/web, and nothing else
+    GET  /style.css, /app.js -> the three files in web/assets, and nothing else
     POST /api/<method>       -> one allow-listed Bridge method, JSON in, JSON out
     GET  /events             -> text/event-stream, the Bridge's event queue
 
 Stdlib only, like everything else in catchfree: `http.server` ships with
-Python, so the GUI stops being the one part of this project that needs a
+Python, so the web UI stops being the one part of this project that needs a
 third-party package, a venv and a system WebKit runtime to start.
 
 What this costs, and it is the only serious cost: the bridge acquires a
@@ -18,7 +19,7 @@ reachable by every process on the machine and, without care, by any web page
 the user visits -- and this process holds a Talk2M password and can command a
 daemon that opens VPN tunnels to industrial machinery. The defences are
 listed once here and each has a test that fails if it is removed
-(tests/test_gui_server.py):
+(tests/test_web_server.py):
 
   1. Bound to 127.0.0.1 explicitly, on an ephemeral port. Never 0.0.0.0,
      never a hostname that might resolve outward.
@@ -39,11 +40,11 @@ listed once here and each has a test that fails if it is removed
   6. No CORS headers are emitted at all, on any response, including refusals.
      Same-origin only, by omission.
   7. Tokens are compared with hmac.compare_digest.
-  8. Only the three files in gui/web are served, and only through an exact
+  8. Only the three files in web/assets are served, and only through an exact
      table lookup on the unquoted request path (STATIC) -- no client-supplied
      path ever reaches the filesystem layer -- with the result realpath'd and
-     confirmed inside gui/web anyway (_resolve_static), which is what catches
-     a symlink planted inside that directory.
+     confirmed inside web/assets anyway (_resolve_static), which is what
+     catches a symlink planted inside that directory.
   9. CSP, X-Content-Type-Options and Referrer-Policy on every response.
  10. The server exits when the last client goes away, and on Ctrl-C. A
      forgotten tab must not leave a credential-holding server running for
@@ -72,13 +73,13 @@ import time
 import urllib.parse
 import webbrowser
 
-from .bridge import Bridge
+from ..bridge import Bridge
 
 # Resolved once, at import, and realpath'd here rather than at every request:
 # this is the root every served file is checked against, so it must be the
 # resolved form or the comparison in _resolve_static compares a symlinked
 # root against a resolved target and rejects everything.
-WEB = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web"))
+ASSETS = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
 
 HOST = "127.0.0.1"
 
@@ -151,9 +152,9 @@ def _resolve_static(root, name):
     The second layer, not the first: STATIC's exact-match lookup already
     means no client-supplied path reaches here, only one of three literal file
     names this module wrote itself. What this catches is the case that
-    survives that -- a symlink planted inside gui/web pointing at
-    /etc/shadow, or a gui/web that is itself a symlink somewhere unexpected.
-    realpath resolves both before the comparison.
+    survives that -- a symlink planted inside web/assets pointing at
+    /etc/shadow, or a web/assets that is itself a symlink somewhere
+    unexpected. realpath resolves both before the comparison.
 
     Compared with a trailing separator (`root + os.sep`), never a bare
     startswith: `/home/x/web-secrets` starts with `/home/x/web` as a string
@@ -204,7 +205,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         catchfree is that a credential never reaches a log line. A password
         arrives in a POST body and so would not appear in a request line
         today, but a future endpoint that took a query parameter would put it
-        there silently, and `catchfree gui` running in a terminal (or under
+        there silently, and `catchfree web` running in a terminal (or under
         systemd) would then have it in the journal.
 
         Overriding this one method covers log_request and log_error too --
@@ -249,8 +250,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
 
-    def _gui(self):
-        return self.server.gui
+    def _web(self):
+        return self.server.web
 
     def _check_host(self):
         """The Host header must name the loopback socket we are actually on.
@@ -262,7 +263,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         Exact match, not a suffix or a prefix: `127.0.0.1:41234.evil.example`
         is not us either.
         """
-        return self.headers.get("Host") == self._gui().authority
+        return self.headers.get("Host") == self._web().authority
 
     def _check_origin(self):
         """An Origin, if the browser sent one, must be ours.
@@ -273,7 +274,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         another page is trying.
         """
         origin = self.headers.get("Origin")
-        return origin is None or origin == self._gui().origin
+        return origin is None or origin == self._web().origin
 
     def _check_token(self):
         """The capability token, from the request header and nowhere else.
@@ -282,7 +283,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         timing one character at a time.
         """
         sent = self.headers.get(TOKEN_HEADER) or ""
-        return hmac.compare_digest(sent, self._gui().token)
+        return hmac.compare_digest(sent, self._web().token)
 
     def _guard(self, need_token):
         """Every check that applies to this request, in order. True to proceed."""
@@ -352,7 +353,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _serve_static(self, entry):
         name, content_type = entry
-        target = _resolve_static(WEB, name)
+        target = _resolve_static(ASSETS, name)
         if target is None:
             self._refuse(404, "not found")
             return
@@ -403,10 +404,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return params
 
     def _serve_api(self, name):
-        entry = self._gui().api.get(name)
+        entry = self._web().api.get(name)
         if entry is None:
             # An unknown -- or deliberately crafted -- method name never
-            # reaches getattr on the Bridge. See GuiServer._build_api.
+            # reaches getattr on the Bridge. See WebServer._build_api.
             self._refuse(404, "not found")
             return
         method, allowed = entry
@@ -441,7 +442,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
         The push channel that replaces pywebview's evaluate_js. Bridge's own
         bounded queue and pump thread are reused rather than replaced -- this
-        handler only ever reads from a queue GuiServer._publish fills, so a
+        handler only ever reads from a queue WebServer._publish fills, so a
         client that stops reading can stall this thread and nothing else, and
         in particular not the thread draining openvpn's stdout.
 
@@ -449,8 +450,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         ends when the connection does, which is exactly how a browser's
         EventSource (and app.js's own reader) expects to consume it.
         """
-        gui = self._gui()
-        stream = gui.add_stream()
+        web = self._web()
+        stream = web.add_stream()
         self.close_connection = True
         try:
             self.send_response(200)
@@ -471,8 +472,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # often it actually writes a keep-alive (rarely, because that is
             # traffic). Bounded by the heartbeat so a test can shorten both
             # with one knob.
-            poll = min(STREAM_POLL, gui.heartbeat)
-            next_ping = time.monotonic() + gui.heartbeat
+            poll = min(STREAM_POLL, web.heartbeat)
+            next_ping = time.monotonic() + web.heartbeat
             while True:
                 try:
                     item = stream.get(timeout=poll)
@@ -481,7 +482,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         return
                     if time.monotonic() >= next_ping:
                         self._write_chunk(": ping\n\n")
-                        next_ping = time.monotonic() + gui.heartbeat
+                        next_ping = time.monotonic() + web.heartbeat
                     continue
                 if item is _STOP:
                     return
@@ -491,7 +492,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # how a closed tab is reported.
             return
         finally:
-            gui.drop_stream(stream)
+            web.drop_stream(stream)
 
     def _client_gone(self):
         """Whether the browser has closed this connection. Never raises.
@@ -523,7 +524,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class _Server(http.server.ThreadingHTTPServer):
-    """ThreadingHTTPServer with a back-reference to the GuiServer.
+    """ThreadingHTTPServer with a back-reference to the WebServer.
 
     A thread per connection is required, not a nicety: an event stream holds
     its connection open for the life of the tab, and a single-threaded server
@@ -536,12 +537,12 @@ class _Server(http.server.ThreadingHTTPServer):
     # port another process is still holding.
     allow_reuse_address = False
 
-    def __init__(self, address, handler, gui):
-        self.gui = gui
+    def __init__(self, address, handler, web):
+        self.web = web
         super().__init__(address, handler)
 
 
-class GuiServer:
+class WebServer:
     """The loopback server, its token, and the Bridge behind it.
 
     Owns the Bridge (and so the backend): close() releases both. Construction
@@ -558,7 +559,7 @@ class GuiServer:
         self.token = token or secrets.token_urlsafe(32)
         self.heartbeat = heartbeat
         self._idle_timeout = idle_timeout
-        # `catchfree gui --daemon`'s only behavioural difference from the
+        # `catchfree web --daemon`'s only behavioural difference from the
         # default: see drop_stream, the one place this is read. Everything
         # else about persistence -- detaching, the URL file, SIGTERM -- is
         # cli.py's concern; this class only needs to know not to time itself
@@ -666,7 +667,7 @@ class GuiServer:
             return
         self._serving = threading.Thread(
             target=self._http.serve_forever, args=(SERVE_POLL,),
-            name="catchfree-gui-http", daemon=True)
+            name="catchfree-web-http", daemon=True)
         self._serving.start()
 
     def wait(self):
@@ -801,9 +802,9 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
     not an error, and a browser that refuses to open is a message, not a
     traceback.
 
-    persistent/ready exist for `catchfree gui --daemon` only and change
+    persistent/ready exist for `catchfree web --daemon` only and change
     nothing about the default call (persistent=False, ready=None): the
-    server is built with GuiServer's own `persistent` (see its docstring --
+    server is built with WebServer's own `persistent` (see its docstring --
     this is the one behavioural difference, the idle-exit rule), and `ready`,
     when given, is called with the started server right after start() and
     before anything is printed or a browser is considered -- which is
@@ -813,7 +814,7 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
     handler; it does not need to know it is being run that way.
 
     account/user/password mirror what every other subcommand already does
-    with cli.py's load_credentials()/resolve_credentials() -- cmd_gui passes
+    with cli.py's load_credentials()/resolve_credentials() -- cmd_web passes
     through whatever they resolved to, unchanged. account/user alone (either
     can be present without the other two) become the Bridge's
     defaultAccount/defaultUser, for the login screen to pre-fill; only when
@@ -831,11 +832,11 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
     would carry anyway. It is not a Talk2M credential -- it authorises
     talking to this one process, for as long as it runs.
     """
-    server = GuiServer(backend, host=host, port=port, account=account, user=user,
+    server = WebServer(backend, host=host, port=port, account=account, user=user,
                        persistent=persistent)
     try:
         if account and user and password:
-            # Before start(): the listening socket already exists (GuiServer
+            # Before start(): the listening socket already exists (WebServer
             # binds it in __init__), but nothing is being served yet, so no
             # request -- including this process's own browser, once opened --
             # can observe the window between "logged in" and "not yet".
@@ -846,7 +847,7 @@ def run(backend, open_browser=True, host=HOST, port=0, echo=_echo,
             ready(server)
         # Printed BEFORE the browser is asked to open, so the URL is on
         # screen even if that call hangs or fails.
-        echo("catchfree gui: %s" % server.url)
+        echo("catchfree web: %s" % server.url)
         echo("  the link carries a one-time key for this run; it is not saved anywhere.")
         echo("  the server stops when the last tab closes, or on Ctrl-C.")
         if open_browser:

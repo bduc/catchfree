@@ -1,11 +1,11 @@
-"""Where a running `catchfree gui --daemon` publishes itself.
+"""Where a running `catchfree web --daemon` publishes itself.
 
 A detached server has no terminal to print its URL to, and `--open`/`--stop`
 are separate invocations of this program with no memory of the first one's
 argv or environment. This file is the only channel between them: it is
 written once, when the server starts serving, and removed once it stops.
 
-    Path:  $XDG_RUNTIME_DIR/catchfree/gui.json, or a per-uid fallback under
+    Path:  $XDG_RUNTIME_DIR/catchfree/web.json, or a per-uid fallback under
            the system temp directory when XDG_RUNTIME_DIR is unset.
     Perms: the directory 0700, the file 0600, both by explicit chmod --
            os.makedirs's and os.open's own `mode` arguments are masked by
@@ -37,7 +37,7 @@ import os
 import tempfile
 import urllib.parse
 
-FILENAME = "gui.json"
+FILENAME = "web.json"
 
 
 def runtime_dir():
@@ -145,7 +145,7 @@ def find_running():
 def url(record):
     """The one-time URL a published record's origin and token add up to.
 
-    Same shape as GuiServer.url, reconstructed from the two halves this file
+    Same shape as WebServer.url, reconstructed from the two halves this file
     keeps apart -- see the module docstring for why they are stored apart.
     """
     return "%s/?t=%s" % (record["origin"], urllib.parse.quote(record["token"], safe=""))

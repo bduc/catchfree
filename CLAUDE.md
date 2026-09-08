@@ -62,16 +62,16 @@ Verified the hard way; do not re-derive:
 5. **The VPN is `dev tap`**, layer 2, hardcoded in eCatcher. Not tun.
 6. **Keep `comp-lzo`.** The server pushes `comp-lzo no`, meaning framing present, compression off.
    Dropping the directive causes a silent framing mismatch, not a clean error.
-7. **Chromium caches the GUI's web assets across review passes.** Reopening the GUI in an
+7. **Chromium caches the web UI's assets across review passes.** Reopening the web UI in an
    already-running or default-profile Chromium can silently serve a stale copy of
-   `catchfree/gui/web/` instead of what's on disk now — you review old files and draw the wrong
+   `catchfree/web/assets/` instead of what's on disk now — you review old files and draw the wrong
    conclusion. The server sends `Cache-Control: no-store`, which is the fix for a reload; it is not
    the fix for a profile that already has the old file. Force a fresh `--user-data-dir` for every
    review pass; this cost real time during phase 3.
-8. **The GUI's loopback server is a security surface, not plumbing.** `catchfree/gui/server.py`
+8. **The web UI's loopback server is a security surface, not plumbing.** `catchfree/web/server.py`
    holds a Talk2M password and can command the daemon, and it is reachable by any page the user's
    browser visits. Its defences are listed at the top of that file and each has a test in
-   `tests/test_gui_server.py`: the token goes in a request **header** (never a cookie, never a query
+   `tests/test_web_server.py`: the token goes in a request **header** (never a cookie, never a query
    string on `/api` — that is the entire CSRF defence), `Host` must be the loopback address and port
    being served, a foreign `Origin` is refused, no CORS header is ever emitted, and `/api` dispatches
    through an explicit table of bound `Bridge` methods rather than `getattr`. Do not add a second,
@@ -79,12 +79,12 @@ Verified the hard way; do not re-derive:
 9. **Updating the checkout does not update the daemon.** `catchfreed` runs from the installed copy at
    `/usr/lib/catchfree/`; editing `catchfree/` here changes nothing it does until that copy is
    reinstalled and the service restarted (`mise run deploy`, or by hand — see README's "Upgrading").
-   Forgetting this has already produced two confident wrong conclusions in one day: "the GUI's stats
+   Forgetting this has already produced two confident wrong conclusions in one day: "the web UI's stats
    panel is broken" (the daemon predated the `stats` method) and "Talk2M doesn't send `lastSeen`" (the
    daemon predated the field). Both were a stale daemon, not a code bug. The client now detects this
    itself — `ServiceBackend.hello()` against `service.METHODS`/`fleet_rows()`'s own keys, see
    `service.check_skew`/`describe_skew` — and prints a `warning:` naming what is missing and the fix
-   rather than the raw symptom; the GUI shows the same fact as a band under its topbar. Trust that
+   rather than the raw symptom; the web UI shows the same fact as a band under its topbar. Trust that
    warning before re-deriving the theory this trap records.
 
 ## Layout
@@ -104,14 +104,15 @@ Verified the hard way; do not re-derive:
 | `catchfree/cli.py` | argparse, commands, credentials, `main()` |
 | `catchfree/__main__.py` | `python3 -m catchfree` entry point |
 | `catchfree.py` | executable entry point; the CLI lives in `catchfree/cli.py` |
-| `catchfree/gui/bridge.py` | all GUI logic, stdlib-only, no transport in it; also settings persistence (`~/.config/catchfree/config.json`) |
-| `catchfree/gui/server.py` | the loopback HTTP server that exposes `Bridge` to the browser, and the security model around it |
-| `catchfree/gui/web/` | `index.html`, `style.css`, `app.js` — no build step, no npm |
+| `catchfree/bridge.py` | all front-end logic, stdlib-only, no transport in it, shared by every front end; also settings persistence (`~/.config/catchfree/config.json`) |
+| `catchfree/web/server.py` | the loopback HTTP server that exposes `Bridge` to the browser, and the security model around it |
+| `catchfree/web/urlfile.py` | where a running `catchfree web --daemon` publishes itself |
+| `catchfree/web/assets/` | `index.html`, `style.css`, `app.js` — no build step, no npm |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
 | `README.md` | user-facing docs |
-| `docs/superpowers/specs/` | design docs, including the GUI + privileged service design |
+| `docs/superpowers/specs/` | design docs, including the web UI + privileged service design |
 | `docs/superpowers/plans/` | implementation plans, including phase 1 package refactor |
 | `src/xmlrpc-client/` | decompiled Talk2M SDK — the interfaces under `xmlrpc/*/` *are* the API docs |
 | `src/ecatcher/` | decompiled eCatcher app; `Model.login`, `ConnectionController`, `OpenVpnManager`, `gui/workers/StartConnectionWorker` hold the real flow |
@@ -125,9 +126,9 @@ from a Windows eCatcher install.
 - One package, not one file. `catchfree/` holds the client; `catchfree.py` is the executable
   entry point. The privileged process stays standard-library only and ships as readable
   source — no third-party code runs as root. **Nothing in `catchfree/` imports a third-party
-  package**, the GUI included: it is `http.server` and the user's own browser, so the CLI, the
-  daemon and the GUI all ship as a single stdlib zipapp.
-- **The GUI installs nothing.** `catchfree gui` binds a loopback port, prints a URL carrying a
+  package**, the web UI included: it is `http.server` and the user's own browser, so the CLI, the
+  daemon and the web UI all ship as a single stdlib zipapp.
+- **The web UI installs nothing.** `catchfree web` binds a loopback port, prints a URL carrying a
   one-time token, and opens the user's browser at it. No venv, no system package, no `--check`.
   `--no-browser` prints the URL and waits, which is also how you drive it over an SSH-forwarded port
   and the only way to run it from a script without putting a window on someone's screen.
@@ -148,8 +149,8 @@ python3 -m py_compile catchfree.py
 ```
 
 The suite covers the pure logic — ovpn config, endpoint choice, openvpn log parsing, route conflict
-planning, fault translation, the connect state machine, dump redaction — plus the GUI server's whole
-security model, endpoint by endpoint (`tests/test_gui_server.py`). It never calls Talk2M. Live calls
+planning, fault translation, the connect state machine, dump redaction — plus the web server's whole
+security model, endpoint by endpoint (`tests/test_web_server.py`). It never calls Talk2M. Live calls
 are still the only proof the protocol matches, so run `list` after touching transport or login.
 
 `tests/js/` is the web layer's own suite: `tests/js/dom.js` is a hand-cut DOM (no npm, no jsdom, no
@@ -161,11 +162,11 @@ the suite any more, which is the whole point of the move off pywebview.
 `tests/test_js_frontend.py` runs the lot from the Python suite too, and skips cleanly when `node` is
 absent.
 
-Reviewing the GUI in a browser is just the program (`--no-browser` so nothing opens on the reviewer's
+Reviewing the web UI in a browser is just the program (`--no-browser` so nothing opens on the reviewer's
 screen, a fresh profile so nothing is served from cache — trap 7):
 
 ```bash
-python3 -m catchfree --backend fake gui --no-browser        # prints http://127.0.0.1:PORT/?t=...
+python3 -m catchfree --backend fake web --no-browser        # prints http://127.0.0.1:PORT/?t=...
 chromium --headless=new --user-data-dir=$(mktemp -d) --dump-dom "$URL"
 ```
 

@@ -1,10 +1,10 @@
 "use strict";
 
-/* Loads catchfree/gui/web/app.js into a fake page and hands the test a handle
+/* Loads catchfree/web/assets/app.js into a fake page and hands the test a handle
  * on it.
  *
  * The script is a plain <script> file, not a module -- deliberately: it is
- * served as-is by catchfree/gui/server.py, with no build step. So it is run in
+ * served as-is by catchfree/web/server.py, with no build step. So it is run in
  * a node:vm context whose global IS the window object, exactly as a browser
  * would. That has one useful consequence for testing: every top-level `var`
  * and `function` in app.js becomes a property of that context, so a test can
@@ -30,9 +30,9 @@ var vm = require("vm");
 
 var dom = require("./dom.js");
 
-var WEB_DIR = path.join(__dirname, "..", "..", "catchfree", "gui", "web");
+var WEB_DIR = path.join(__dirname, "..", "..", "catchfree", "web", "assets");
 
-// Must match catchfree/gui/server.py's TOKEN_HEADER.
+// Must match catchfree/web/server.py's TOKEN_HEADER.
 var TOKEN_HEADER = "X-Catchfree-Token";
 var TOKEN = "test-token";
 
@@ -103,7 +103,7 @@ function jsonResponse(status, value) {
   };
 }
 
-/* fetch(), as catchfree/gui/server.py answers it.
+/* fetch(), as catchfree/web/server.py answers it.
  *
  * Every request is recorded, so a test can assert on what was actually sent
  * -- above all that the token went in a header and the password went in the
@@ -266,7 +266,7 @@ function makeWindow(doc, clock, options) {
  * takes to answer, what it answers with, and how many times it was asked.
  * This is what the transport above dispatches /api to -- it stands in for a
  * Python Bridge over a socket, not for the Bridge's logic, which is tested in
- * Python (tests/test_gui_bridge.py).
+ * Python (tests/test_bridge.py).
  *
  * The important knob is `hold`. Over the real daemon, snapshot() is two
  * blocking RPCs on ServiceBackend's single socket, and the daemon serves one

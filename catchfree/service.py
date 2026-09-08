@@ -190,7 +190,7 @@ def describe_skew(skew):
     """The one sentence a person should see for `skew`, or None when it is current.
 
     Shared by the CLI (printed to stderr, see cli.py's warn_stale_service)
-    and the GUI (folded into Bridge.snapshot(), see gui/bridge.py) so both
+    and the GUI (folded into Bridge.snapshot(), see bridge.py) so both
     say the same thing about the same daemon -- neither front end invents
     its own wording for what is, underneath, the same fact.
     """

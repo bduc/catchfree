@@ -3,7 +3,7 @@
 # The one that matters is `deploy`. The daemon does NOT run from this checkout:
 # it runs from a copy at /usr/lib/catchfree, so editing a file here changes
 # nothing until that copy is refreshed and catchfreed is restarted. Forgetting
-# that has twice produced a confident wrong conclusion -- once "the GUI's stats
+# that has twice produced a confident wrong conclusion -- once "the web UI's stats
 # panel is broken" (the daemon predated the stats method) and once "Talk2M does
 # not send lastStatusDate" (the daemon predated the lastSeen field). Both were
 # a stale daemon. This task exists so that stops being a thing to remember.
@@ -106,6 +106,6 @@ run = "python3 -m py_compile catchfree.py"
 description = "The cheapest live end-to-end check -- run after any transport or login change"
 run = "./catchfree.py list"
 
-[tasks.gui]
-description = "Serve the GUI and open a browser (Ctrl-C to stop)"
-run = "./catchfree.py gui"
+[tasks.web]
+description = "Serve the web UI and open a browser (Ctrl-C to stop)"
+run = "./catchfree.py web"

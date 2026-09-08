@@ -1,11 +1,11 @@
 "use strict";
 
-/* The smallest DOM that catchfree/gui/web/*.js actually needs.
+/* The smallest DOM that catchfree/web/assets/*.js actually needs.
  *
  * The web layer is stdlib-only by the same rule the Python is: no npm, no
  * jsdom, no build step. So this file is the document object model, hand-cut to
  * the exact surface app.js touches and nothing more -- a node or a property
- * nothing in catchfree/gui/web uses is not here, deliberately. It is a TEST
+ * nothing in catchfree/web/assets uses is not here, deliberately. It is a TEST
  * DOUBLE for a browser, and only for a browser: where it and a real Chromium
  * ever disagree, Chromium is right and this is the bug. Nothing in this
  * directory stands in for bridge.py any more -- that is what deleting the

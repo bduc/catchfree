@@ -123,23 +123,23 @@ def build_parser():
                               "returning once the tunnel is up. No effect when the backend "
                               "owns the tunnel (--backend direct): that case blocks regardless.")
     connect.set_defaults(func=cmd_connect)
-    gui = sub.add_parser("gui", help="serve the GUI on 127.0.0.1 and open a browser")
-    gui.add_argument("--no-browser", action="store_true",
+    web = sub.add_parser("web", help="serve the web UI on 127.0.0.1 and open a browser")
+    web.add_argument("--no-browser", action="store_true",
                      help="print the URL and wait, instead of opening a browser "
                           "(for a headless box, or an SSH-forwarded port)")
-    gui_mode = gui.add_mutually_exclusive_group()
-    gui_mode.add_argument("--daemon", action="store_true",
-                          help="detach and keep serving until `catchfree gui --stop`, "
+    web_mode = web.add_mutually_exclusive_group()
+    web_mode.add_argument("--daemon", action="store_true",
+                          help="detach and keep serving until `catchfree web --stop`, "
                                "instead of exiting when the last tab closes")
-    gui_mode.add_argument("--open", action="store_true",
+    web_mode.add_argument("--open", action="store_true",
                           help="open a browser at the already-running --daemon server; "
                                "never starts one")
-    gui_mode.add_argument("--stop", action="store_true",
+    web_mode.add_argument("--stop", action="store_true",
                           help="stop a server started with --daemon")
-    # No func=cmd_gui here, unlike every subparser above: gui is handled by its
+    # No func=cmd_web here, unlike every subparser above: web is handled by its
     # own branch at the top of main(), before main()'s own shared credential
-    # loading and auto-login (see main()'s early `if args.cmd == "gui"`), so
-    # nothing ever calls `args.func(backend, args)` for it. cmd_gui() still
+    # loading and auto-login (see main()'s early `if args.cmd == "web"`), so
+    # nothing ever calls `args.func(backend, args)` for it. cmd_web() still
     # resolves credentials and attempts a login -- see its own docstring --
     # just through its own path rather than main()'s, because it needs a
     # different backend (never DirectBackend) and a different response to a
@@ -847,9 +847,9 @@ def cmd_connect(backend, args):
             backend.disconnect()
 
 
-def _resolve_gui_backend(args):
+def _resolve_web_backend(args):
     """Credentials, then a backend -- shared by the foreground and --daemon
-    paths of `catchfree gui`. Returns (backend, account, user, password,
+    paths of `catchfree web`. Returns (backend, account, user, password,
     error): on success `error` is None; on refusal `backend` is None and
     `error` is the message (unprefixed, exactly what used to follow
     "error: " here) describing why.
@@ -860,7 +860,7 @@ def _resolve_gui_backend(args):
     at /dev/null, and printing it here as well as there would show it
     twice on the one path (the foreground default) that can print directly.
 
-    That backend is never DirectBackend. The GUI must not run as root
+    That backend is never DirectBackend. The web UI must not run as root
     (CLAUDE.md; the GUI design doc) -- it serves HTTP on a loopback socket,
     which makes that rule stricter rather than looser -- so unlike
     make_backend()'s "auto", which is allowed to fall back to an in-process,
@@ -868,31 +868,31 @@ def _resolve_gui_backend(args):
     ServiceBackend or, for development against canned data, FakeBackend.
     `--backend direct` is refused outright instead of silently downgraded to
     something else, so a mistake here fails loudly rather than quietly
-    starting a root GUI.
+    starting a root web server.
 
     Safe to call before a fork: everything below is synchronous and starts
     no thread of its own (FakeBackend.login() touches only in-process canned
     data, and ServiceBackend does not open its socket until first used --
     see service.py's _ensure()), which is what makes forking right after
-    this call, in cmd_gui_daemon, safe. `fork()` only reliably preserves the
+    this call, in cmd_web_daemon, safe. `fork()` only reliably preserves the
     calling thread; anything already running on another thread at the
     moment of the call would vanish in the child, along with any lock it
     happened to be holding.
     """
     # Exactly what main() does for every other subcommand (same function,
-    # same file-permission warning) -- gui gets no special treatment here,
+    # same file-permission warning) -- web gets no special treatment here,
     # only a different place to call it from.
     stored = load_credentials(args.credentials)
     account, user, password = resolve_credentials(args, stored)
 
     if args.backend == "fake":
         # Logged in before the page opens, with FakeBackend's own canned
-        # identity -- so a bare `catchfree gui --backend fake` still opens
+        # identity -- so a bare `catchfree web --backend fake` still opens
         # straight into the demo fleet on a box with no credentials file at
         # all. FakeBackend accepts any credentials at all and never calls
         # Talk2M, so if a full account/user/password DID resolve above (a
         # developer demoing this mode on a box that also has a real
-        # ~/.catchfree.json), letting gui_server.run() attempt its usual
+        # ~/.catchfree.json), letting web_server.run() attempt its usual
         # auto-login with them is harmless -- it only relabels the same
         # canned fleet with a real account/user instead of
         # "demo-account"/"demo-user". The topbar's "fake data" marker is
@@ -903,7 +903,7 @@ def _resolve_gui_backend(args):
         return backend, account, user, password, None
     if args.backend == "direct":
         return None, None, None, None, (
-            "the gui subcommand never runs as a privileged in-process session.\n"
+            "the web subcommand never runs as a privileged in-process session.\n"
             "       start the service and use --backend service (the default), or use\n"
             "       the other subcommands to drive the API directly.")
     # "auto" or "service" -- both mean "the service, never direct" here.
@@ -920,25 +920,25 @@ def _resolve_gui_backend(args):
     return ServiceBackend(args.socket), account, user, password, None
 
 
-def cmd_gui(args):
-    """Handle `catchfree gui`, standalone -- its own credential resolution, its
+def cmd_web(args):
+    """Handle `catchfree web`, standalone -- its own credential resolution, its
     own backend, its own login (attempted once, before the page opens).
 
     Shaped differently from every other cmd_* here on purpose: those all take
     `(backend, args)` and run after main() has already resolved credentials
-    and logged in, because that is what a one-shot CLI command needs. The GUI
-    used to need the opposite -- an interactive login screen, always shown,
-    once the page opened -- so main() special-cases `args.cmd == "gui"`
+    and logged in, because that is what a one-shot CLI command needs. The web
+    UI used to need the opposite -- an interactive login screen, always shown,
+    once the page opened -- so main() special-cases `args.cmd == "web"`
     before any of that, and this function does not receive a backend at all;
     it builds its own, or refuses to. What changed (see docs/superpowers/
     specs/2026-09-07-gui-over-loopback-http.md's "Credentials at startup",
     and the 2026-09-04 design it was always supposed to satisfy) is that a
     box already set up for the CLI -- ~/.catchfree.json, or CATCHFREE_ACCOUNT/
-    _USER/_PASSWORD -- must not need a second, interactive setup for the GUI:
-    credentials are resolved here exactly like every other subcommand
-    resolves them, and handed to gui_server.run() to attempt a login with
+    _USER/_PASSWORD -- must not need a second, interactive setup for the web
+    UI: credentials are resolved here exactly like every other subcommand
+    resolves them, and handed to web_server.run() to attempt a login with
     before the browser ever sees a login screen. Missing or refused
-    credentials still land on that screen -- see gui_server.run()'s and
+    credentials still land on that screen -- see web_server.run()'s and
     Bridge.startup_login()'s own docstrings for how it explains itself.
 
     --daemon/--open/--stop (argparse's own mutually exclusive group; see
@@ -952,25 +952,25 @@ def cmd_gui(args):
     ends in a short message on stderr and a non-zero exit, never a traceback.
     """
     if args.stop:
-        return cmd_gui_stop(args)
+        return cmd_web_stop(args)
     if args.open:
-        return cmd_gui_open(args)
+        return cmd_web_open(args)
     if args.daemon:
-        return cmd_gui_daemon(args)
+        return cmd_web_daemon(args)
 
-    from .gui import server as gui_server
+    from .web import server as web_server
 
-    backend, account, user, password, error = _resolve_gui_backend(args)
+    backend, account, user, password, error = _resolve_web_backend(args)
     if backend is None:
         print("error: %s" % error, file=sys.stderr)
         return 1
     try:
-        return gui_server.run(backend, open_browser=not args.no_browser,
+        return web_server.run(backend, open_browser=not args.no_browser,
                               account=account, user=user, password=password,
                               sms_code=args.sms_code, send_sms=args.send_sms)
     finally:
         # A clean shutdown already released this backend, inside run()
-        # itself: GuiServer.close() -> Bridge.close() -> backend.release()
+        # itself: WebServer.close() -> Bridge.close() -> backend.release()
         # (see bridge.py). This is for the paths that do not get that far --
         # a socket that cannot be bound, say. Both backends tolerate a second
         # release() (ServiceBackend.close() and FakeBackend.logout() are each
@@ -979,8 +979,8 @@ def cmd_gui(args):
         backend.release()
 
 
-def cmd_gui_daemon(args):
-    """`catchfree gui --daemon`: fork, detach, keep serving past this call.
+def cmd_web_daemon(args):
+    """`catchfree web --daemon`: fork, detach, keep serving past this call.
 
     Refuses up front -- before any fork, on the terminal that ran the
     command -- if a server already claims to be running (urlfile.find_running(),
@@ -1004,8 +1004,8 @@ def cmd_gui_daemon(args):
     anything on the way there raised -- and closes its end. This function
     blocks on the other end until that line arrives or the pipe closes with
     nothing on it (the child died first). That is exactly the amount of
-    blocking `catchfree gui` with no flags already does before it prints
-    anything -- see gui_server.run()'s own docstring on startup_login running
+    blocking `catchfree web` with no flags already does before it prints
+    anything -- see web_server.run()'s own docstring on startup_login running
     before start() -- --daemon does not change how long the first login
     takes, only what happens to stdin/stdout/stderr once it is done.
     """
@@ -1014,16 +1014,16 @@ def cmd_gui_daemon(args):
               file=sys.stderr)
         return 1
 
-    from .gui import urlfile
+    from .web import urlfile
 
     running = urlfile.find_running()
     if running is not None:
-        print("error: catchfree gui is already running at %s (pid %d).\n"
-              "       stop it first: catchfree gui --stop"
+        print("error: catchfree web is already running at %s (pid %d).\n"
+              "       stop it first: catchfree web --stop"
               % (running["origin"], running["pid"]), file=sys.stderr)
         return 1
 
-    backend, account, user, password, error = _resolve_gui_backend(args)
+    backend, account, user, password, error = _resolve_web_backend(args)
     if backend is None:
         print("error: %s" % error, file=sys.stderr)
         return 1
@@ -1040,13 +1040,13 @@ def cmd_gui_daemon(args):
     with os.fdopen(read_fd, "r", encoding="utf-8") as reader:
         line = reader.readline()
     if not line.strip():
-        print("error: catchfree gui exited before it finished starting; "
+        print("error: catchfree web exited before it finished starting; "
               "nothing is running.", file=sys.stderr)
         return 1
     try:
         status = json.loads(line)
     except ValueError:
-        print("error: catchfree gui sent an unreadable status while starting.",
+        print("error: catchfree web sent an unreadable status while starting.",
               file=sys.stderr)
         return 1
     if not status.get("ok"):
@@ -1054,27 +1054,27 @@ def cmd_gui_daemon(args):
         return 1
     published = urlfile.find_running()
     if published is None:
-        print("error: catchfree gui started but did not publish where it is.",
+        print("error: catchfree web started but did not publish where it is.",
               file=sys.stderr)
         return 1
-    print("catchfree gui: %s" % urlfile.url(published))
-    print("  running as pid %d; stop it with: catchfree gui --stop" % published["pid"])
+    print("catchfree web: %s" % urlfile.url(published))
+    print("  running as pid %d; stop it with: catchfree web --stop" % published["pid"])
     return 0
 
 
 def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms):
-    """The detached process itself: the child side of cmd_gui_daemon's fork.
+    """The detached process itself: the child side of cmd_web_daemon's fork.
 
     Runs as the sole thread of a brand new process -- signal.signal() below
     is only legal on a process's main thread, and immediately after a fork
-    this thread is that. cmd_gui_daemon calls this and then unconditionally
+    this thread is that. cmd_web_daemon calls this and then unconditionally
     os._exit()s, so nothing here ever returns to a caller that could use a
     return value: every outcome is reported through `write_fd`, once, as one
-    JSON line -- never through stdout/stderr, which by the time gui_server.run
+    JSON line -- never through stdout/stderr, which by the time web_server.run
     is called point at /dev/null, not the terminal that ran --daemon.
     """
-    from .gui import server as gui_server
-    from .gui import urlfile
+    from .web import server as web_server
+    from .web import urlfile
 
     try:
         os.setsid()
@@ -1114,7 +1114,7 @@ def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms
         _report({"ok": True})
 
     try:
-        gui_server.run(backend, open_browser=False, echo=lambda _line: None,
+        web_server.run(backend, open_browser=False, echo=lambda _line: None,
                        account=account, user=user, password=password,
                        sms_code=sms_code, send_sms=send_sms,
                        persistent=True, ready=ready)
@@ -1132,18 +1132,18 @@ def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms
         _report({"ok": False, "message": "exited before starting"})
 
 
-def cmd_gui_open(args):
-    """`catchfree gui --open`: reopen a browser at an already-running
+def cmd_web_open(args):
+    """`catchfree web --open`: reopen a browser at an already-running
     --daemon server. Never starts one: starting a server involves
     credentials and a Talk2M login, which must not happen as a side effect
     of "open a window" -- see build_parser's help text for this flag.
     """
-    from .gui import urlfile
+    from .web import urlfile
 
     running = urlfile.find_running()
     if running is None:
-        print("no catchfree gui is running.\n"
-              "       start one: catchfree gui --daemon", file=sys.stderr)
+        print("no catchfree web is running.\n"
+              "       start one: catchfree web --daemon", file=sys.stderr)
         return 1
     target = urlfile.url(running)
     if not args.no_browser:
@@ -1151,12 +1151,12 @@ def cmd_gui_open(args):
             webbrowser.open(target)
         except Exception:
             pass
-    print("catchfree gui: %s" % target)
+    print("catchfree web: %s" % target)
     return 0
 
 
-def cmd_gui_stop(args):
-    """`catchfree gui --stop`: SIGTERM the --daemon process, then confirm.
+def cmd_web_stop(args):
+    """`catchfree web --stop`: SIGTERM the --daemon process, then confirm.
 
     Politely, not --stop-and-forget: this waits (briefly) for the pid to
     actually go away before saying so, and removes the URL file itself as a
@@ -1165,18 +1165,18 @@ def cmd_gui_stop(args):
     process that died some other way first, must not leave a stale file
     behind either.
     """
-    from .gui import urlfile
+    from .web import urlfile
 
     running = urlfile.find_running()
     if running is None:
-        print("no catchfree gui is running.", file=sys.stderr)
+        print("no catchfree web is running.", file=sys.stderr)
         return 0
     pid = running["pid"]
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         urlfile.remove()
-        print("no catchfree gui is running.", file=sys.stderr)
+        print("no catchfree web is running.", file=sys.stderr)
         return 0
     deadline = time.time() + 5.0
     while time.time() < deadline:
@@ -1186,10 +1186,10 @@ def cmd_gui_stop(args):
             break
         time.sleep(0.05)
     else:
-        print("warning: catchfree gui (pid %d) did not stop within 5s" % pid,
+        print("warning: catchfree web (pid %d) did not stop within 5s" % pid,
               file=sys.stderr)
     urlfile.remove()
-    print("catchfree gui stopped.")
+    print("catchfree web stopped.")
     return 0
 
 
@@ -1197,8 +1197,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.cmd == "gui":
-        return cmd_gui(args)
+    if args.cmd == "web":
+        return cmd_web(args)
 
     stored = load_credentials(args.credentials)
     account, user, password = resolve_credentials(args, stored)

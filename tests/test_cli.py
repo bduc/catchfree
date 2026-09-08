@@ -16,7 +16,7 @@ from unittest import mock
 from catchfree import cli, daemon
 from catchfree.backend import FakeBackend
 from catchfree.errors import Talk2MError, describe_fault
-from catchfree.gui import server as gui_server
+from catchfree.web import server as web_server
 from catchfree.service import ServiceBackend
 
 
@@ -114,7 +114,7 @@ class FormatLanTests(unittest.TestCase):
         got = cli.format_lan({"lanIp": "192.168.77.1", "subnetMask": "255.255.255.0"})
         self.assertLessEqual(len(got), 18)
 
-    def test_it_matches_what_the_gui_shows_for_the_same_row(self):
+    def test_it_matches_what_the_web_shows_for_the_same_row(self):
         # app.js's subnetOf(): network address, prefix length. One column
         # labelled "lan" in two front ends must not mean two things.
         self.assertEqual(
@@ -1050,40 +1050,40 @@ class ReleaseVersusLogoutTests(unittest.TestCase):
         self.assertIn("logout", released)
 
 
-class GuiSubcommandTests(unittest.TestCase):
-    """`catchfree gui`: backend selection and no browser. Credential
+class WebSubcommandTests(unittest.TestCase):
+    """`catchfree web`: backend selection and no browser. Credential
     resolution and the auto-login it feeds have their own class below
-    (GuiCredentialTests); every scenario here still runs with none, via
+    (WebCredentialTests); every scenario here still runs with none, via
     `_argv`'s `--credentials /nonexistent/catchfree.json` and no
     --account/--user/--password, so a leftover CATCHFREE_* in whoever runs
     this suite cannot change what these particular tests are checking.
 
-    gui_server.run() is mocked in every scenario here -- it serves HTTP until
+    web_server.run() is mocked in every scenario here -- it serves HTTP until
     the last tab closes, which a test suite has no business waiting for, and
     it opens a browser, which a test suite has no business doing at all. What
-    is under test is cmd_gui's own logic on the way in and on the way out;
-    the server itself has its own file (tests/test_gui_server.py), where it
+    is under test is cmd_web's own logic on the way in and on the way out;
+    the server itself has its own file (tests/test_web_server.py), where it
     is started for real.
     """
 
     def _argv(self, global_args=(), sub_args=()):
         # No --account/--user/--password anywhere, and --credentials points
-        # at a file that cannot exist: proves the gui subcommand needs none
+        # at a file that cannot exist: proves the web subcommand needs none
         # of that, unlike every other subcommand. global_args (e.g.
-        # --backend) belong before the "gui" token, sub_args (e.g.
+        # --backend) belong before the "web" token, sub_args (e.g.
         # --no-browser) after it -- argparse subparsers do not accept the
         # reverse.
-        return ["--credentials", "/nonexistent/catchfree.json", *global_args, "gui", *sub_args]
+        return ["--credentials", "/nonexistent/catchfree.json", *global_args, "web", *sub_args]
 
-    def test_gui_is_registered_with_its_flag(self):
-        args = cli.build_parser().parse_args(["gui", "--no-browser"])
-        self.assertEqual(args.cmd, "gui")
+    def test_web_is_registered_with_its_flag(self):
+        args = cli.build_parser().parse_args(["web", "--no-browser"])
+        self.assertEqual(args.cmd, "web")
         self.assertTrue(args.no_browser)
-        self.assertFalse(cli.build_parser().parse_args(["gui"]).no_browser)
+        self.assertFalse(cli.build_parser().parse_args(["web"]).no_browser)
 
     def test_backend_direct_is_refused_outright(self):
         err = io.StringIO()
-        with mock.patch.object(gui_server, "run") as run, \
+        with mock.patch.object(web_server, "run") as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(err):
             code = cli.main(self._argv(global_args=["--backend", "direct"]))
         self.assertEqual(code, 1)
@@ -1096,7 +1096,7 @@ class GuiSubcommandTests(unittest.TestCase):
         # compare against a value nothing but this test controls.
         with mock.patch.object(cli, "service_probe", return_value="up"), \
              mock.patch.object(cli, "ServiceBackend") as service, \
-             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = cli.main(self._argv(global_args=["--socket", "/test/catchfree.sock"]))
         self.assertEqual(code, 0)
@@ -1107,7 +1107,7 @@ class GuiSubcommandTests(unittest.TestCase):
     def test_service_denied_names_the_group_fix(self):
         err = io.StringIO()
         with mock.patch.object(cli, "service_probe", return_value="denied"), \
-             mock.patch.object(gui_server, "run") as run, \
+             mock.patch.object(web_server, "run") as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(err):
             code = cli.main(self._argv())
         self.assertEqual(code, 1)
@@ -1117,7 +1117,7 @@ class GuiSubcommandTests(unittest.TestCase):
     def test_service_down_names_the_start_fix(self):
         err = io.StringIO()
         with mock.patch.object(cli, "service_probe", return_value="down"), \
-             mock.patch.object(gui_server, "run") as run, \
+             mock.patch.object(web_server, "run") as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(err):
             code = cli.main(self._argv())
         self.assertEqual(code, 1)
@@ -1128,24 +1128,24 @@ class GuiSubcommandTests(unittest.TestCase):
     def test_backend_fake_never_consults_the_socket(self):
         with mock.patch.object(cli, "service_probe",
                                side_effect=AssertionError("fake must not probe the socket")), \
-             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = cli.main(self._argv(global_args=["--backend", "fake"]))
         self.assertEqual(code, 0)
         self.assertIsInstance(run.call_args.args[0], FakeBackend)
 
     def test_backend_fake_is_pre_logged_in_so_the_bridge_reports_loggedIn(self):
-        # cmd_gui logs the fake backend in itself before the page opens
+        # cmd_web logs the fake backend in itself before the page opens
         # (FakeBackend accepts any credentials, so its login screen has no
         # right answer). A Bridge built over the SAME backend -- exactly what
         # the server does with the object handed to it -- must discover that
         # without having been told.
         #
         # The snapshot has to be taken from INSIDE the mocked run(), while it
-        # is still standing in for the server's lifetime: cmd_gui's own
+        # is still standing in for the server's lifetime: cmd_web's own
         # `finally: backend.release()` logs the fake backend back out the
         # moment run() returns, same as it would on a real shutdown.
-        from catchfree.gui.bridge import Bridge
+        from catchfree.bridge import Bridge
 
         captured = {}
 
@@ -1153,7 +1153,7 @@ class GuiSubcommandTests(unittest.TestCase):
             captured["snapshot"] = Bridge(backend).snapshot()
             return 0
 
-        with mock.patch.object(gui_server, "run", side_effect=fake_run), \
+        with mock.patch.object(web_server, "run", side_effect=fake_run), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = cli.main(self._argv(global_args=["--backend", "fake"]))
         self.assertEqual(code, 0)
@@ -1161,13 +1161,13 @@ class GuiSubcommandTests(unittest.TestCase):
         self.assertGreater(captured["snapshot"]["deviceCount"], 0)
 
     def test_no_browser_is_passed_through(self):
-        with mock.patch.object(gui_server, "run", return_value=0) as run, \
+        with mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             cli.main(self._argv(global_args=["--backend", "fake"],
                                 sub_args=["--no-browser"]))
         self.assertIs(run.call_args.kwargs["open_browser"], False)
 
-        with mock.patch.object(gui_server, "run", return_value=0) as run, \
+        with mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             cli.main(self._argv(global_args=["--backend", "fake"]))
         self.assertIs(run.call_args.kwargs["open_browser"], True)
@@ -1177,7 +1177,7 @@ class GuiSubcommandTests(unittest.TestCase):
         released = []
         tracking.release = lambda: released.append(True)
         with mock.patch.object(cli, "FakeBackend", return_value=tracking), \
-             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             cli.main(self._argv(global_args=["--backend", "fake"]))
         run.assert_called_once()
@@ -1188,29 +1188,29 @@ class GuiSubcommandTests(unittest.TestCase):
         released = []
         tracking.release = lambda: released.append(True)
         with mock.patch.object(cli, "FakeBackend", return_value=tracking), \
-             mock.patch.object(gui_server, "run", side_effect=OSError("cannot bind")), \
+             mock.patch.object(web_server, "run", side_effect=OSError("cannot bind")), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with self.assertRaises(OSError):
                 cli.main(self._argv(global_args=["--backend", "fake"]))
         self.assertEqual(released, [True])
 
 
-class GuiCredentialTests(unittest.TestCase):
-    """cmd_gui's credential resolution: the same load_credentials()/
+class WebCredentialTests(unittest.TestCase):
+    """cmd_web's credential resolution: the same load_credentials()/
     resolve_credentials() every other subcommand goes through (CLAUDE.md's
     "why do I need to log in to the GUI if I have a ~/.catchfree.json"),
-    wired to gui_server.run()'s account/user/password parameters instead of
+    wired to web_server.run()'s account/user/password parameters instead of
     to an immediate backend.login() the way main() does for every other
     subcommand.
 
-    gui_server.run() is mocked throughout, exactly like GuiSubcommandTests
-    above: what is under test is what cmd_gui resolves and passes on, never
+    web_server.run() is mocked throughout, exactly like WebSubcommandTests
+    above: what is under test is what cmd_web resolves and passes on, never
     the auto-login itself. That runs for real, against a real server, in
-    tests/test_gui_server.py's AutoLoginTests -- including the one that
+    tests/test_web_server.py's AutoLoginTests -- including the one that
     greps every HTTP response for a planted password, which is the test
     that actually matters for CLAUDE.md's "never put credentials in the
     transcript" rule; this file only has to prove the right three strings
-    reach gui_server.run()'s keyword arguments.
+    reach web_server.run()'s keyword arguments.
     """
 
     def _credentials_file(self, account, user, password, mode=0o600):
@@ -1221,45 +1221,45 @@ class GuiCredentialTests(unittest.TestCase):
         self.addCleanup(os.unlink, fh.name)
         return fh.name
 
-    def _run_gui(self, argv, backend_up=True):
-        """cli.main() with gui_server.run() intercepted and the service
+    def _run_web(self, argv, backend_up=True):
+        """cli.main() with web_server.run() intercepted and the service
         probe stubbed "up" -- ServiceBackend itself is mocked too, so this
         never touches a socket, root, or a daemon.
         """
         with mock.patch.object(cli, "service_probe",
                                return_value="up" if backend_up else "down"), \
              mock.patch.object(cli, "ServiceBackend"), \
-             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(argv)
         return code, run, err.getvalue()
 
-    def test_a_stored_credentials_file_reaches_gui_server_run(self):
+    def test_a_stored_credentials_file_reaches_web_server_run(self):
         path = self._credentials_file("Acme", "bob", "distinctive-pw-1")
         with mock.patch.dict(os.environ, {}, clear=True):
-            code, run, _err = self._run_gui(
-                ["--credentials", path, "gui", "--no-browser"])
+            code, run, _err = self._run_web(
+                ["--credentials", path, "web", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["account"], "Acme")
         self.assertEqual(run.call_args.kwargs["user"], "bob")
         self.assertEqual(run.call_args.kwargs["password"], "distinctive-pw-1")
 
-    def test_explicit_flags_beat_the_stored_file_for_the_gui_too(self):
+    def test_explicit_flags_beat_the_stored_file_for_the_web_too(self):
         path = self._credentials_file("Stored", "stored-user", "stored-pw")
         with mock.patch.dict(os.environ, {}, clear=True):
-            code, run, _err = self._run_gui(
-                ["--credentials", path, "--account", "Explicit", "gui", "--no-browser"])
+            code, run, _err = self._run_web(
+                ["--credentials", path, "--account", "Explicit", "web", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["account"], "Explicit")
         self.assertEqual(run.call_args.kwargs["user"], "stored-user")
         self.assertEqual(run.call_args.kwargs["password"], "stored-pw")
 
-    def test_env_vars_resolve_for_the_gui_too(self):
+    def test_env_vars_resolve_for_the_web_too(self):
         with mock.patch.dict(os.environ, {
                 "CATCHFREE_ACCOUNT": "EnvAcme", "CATCHFREE_USER": "envbob",
                 "CATCHFREE_PASSWORD": "env-pw"}, clear=True):
-            code, run, _err = self._run_gui(
-                ["--credentials", "/nonexistent/catchfree.json", "gui", "--no-browser"])
+            code, run, _err = self._run_web(
+                ["--credentials", "/nonexistent/catchfree.json", "web", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["account"], "EnvAcme")
         self.assertEqual(run.call_args.kwargs["user"], "envbob")
@@ -1267,25 +1267,25 @@ class GuiCredentialTests(unittest.TestCase):
 
     def test_no_credentials_anywhere_passes_none_through(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            code, run, _err = self._run_gui(
-                ["--credentials", "/nonexistent/catchfree.json", "gui", "--no-browser"])
+            code, run, _err = self._run_web(
+                ["--credentials", "/nonexistent/catchfree.json", "web", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertIsNone(run.call_args.kwargs["account"])
         self.assertIsNone(run.call_args.kwargs["user"])
         self.assertIsNone(run.call_args.kwargs["password"])
 
-    def test_the_file_permission_warning_still_fires_for_the_gui(self):
+    def test_the_file_permission_warning_still_fires_for_the_web(self):
         path = self._credentials_file("Acme", "bob", "pw", mode=0o644)
         with mock.patch.dict(os.environ, {}, clear=True):
-            _code, _run, err = self._run_gui(["--credentials", path, "gui", "--no-browser"])
+            _code, _run, err = self._run_web(["--credentials", path, "web", "--no-browser"])
         self.assertIn("readable by other users", err)
 
-    def test_sms_flags_reach_gui_server_run(self):
+    def test_sms_flags_reach_web_server_run(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            code, run, _err = self._run_gui([
+            code, run, _err = self._run_web([
                 "--credentials", "/nonexistent/catchfree.json",
                 "--account", "A", "--user", "u", "--password", "p",
-                "--sms-code", "123456", "--send-sms", "gui", "--no-browser"])
+                "--sms-code", "123456", "--send-sms", "web", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["sms_code"], "123456")
         self.assertTrue(run.call_args.kwargs["send_sms"])
@@ -1293,39 +1293,39 @@ class GuiCredentialTests(unittest.TestCase):
     def test_fake_backend_still_pre_logs_in_regardless_of_stored_credentials(self):
         # --backend fake keeps demoing on its own canned identity even when a
         # credentials file exists (e.g. a developer's own ~/.catchfree.json
-        # on the box running the demo) -- see cmd_gui's own comment on why
-        # passing those resolved credentials through to gui_server.run()
+        # on the box running the demo) -- see cmd_web's own comment on why
+        # passing those resolved credentials through to web_server.run()
         # anyway is still safe: FakeBackend never calls Talk2M, so the only
         # effect is which name ends up on the same canned fleet, and it is
         # what lets AutoLoginTests exercise this exact path without a daemon.
         path = self._credentials_file("Acme", "bob", "distinctive-pw-2")
         with mock.patch.dict(os.environ, {}, clear=True), \
-             mock.patch.object(gui_server, "run", return_value=0) as run, \
+             mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            code = cli.main(["--credentials", path, "--backend", "fake", "gui", "--no-browser"])
+            code = cli.main(["--credentials", path, "--backend", "fake", "web", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertIsInstance(run.call_args.args[0], FakeBackend)
         self.assertEqual(run.call_args.kwargs["account"], "Acme")
         self.assertEqual(run.call_args.kwargs["password"], "distinctive-pw-2")
 
 
-class GuiDaemonModeTests(unittest.TestCase):
+class WebDaemonModeTests(unittest.TestCase):
     """`--daemon`/`--open`/`--stop`'s wiring in cli.py.
 
     Real fork()/setsid()/SIGTERM against a real subprocess is covered end to
-    end in tests/test_gui_daemon.py; this file mocks catchfree.gui.urlfile
+    end in tests/test_web_daemon.py; this file mocks catchfree.web.urlfile
     (and os.fork/os.kill/webbrowser.open where a scenario needs them) so it
-    can check cmd_gui's own logic -- the refusals, the messages, what talks
-    to what -- the same way GuiSubcommandTests above does for the default
+    can check cmd_web's own logic -- the refusals, the messages, what talks
+    to what -- the same way WebSubcommandTests above does for the default
     path, without ever actually forking, signalling a process or touching a
     filesystem.
     """
 
     def _argv(self, sub_args):
-        return ["--credentials", "/nonexistent/catchfree.json", "gui", *sub_args]
+        return ["--credentials", "/nonexistent/catchfree.json", "web", *sub_args]
 
     def test_the_three_flags_are_registered_and_default_to_false(self):
-        args = cli.build_parser().parse_args(["gui"])
+        args = cli.build_parser().parse_args(["web"])
         self.assertFalse(args.daemon)
         self.assertFalse(args.open)
         self.assertFalse(args.stop)
@@ -1336,17 +1336,17 @@ class GuiDaemonModeTests(unittest.TestCase):
                      ["--open", "--stop"], ["--daemon", "--open", "--stop"]):
             with self.assertRaises(SystemExit):
                 with redirect_stderr(io.StringIO()):
-                    parser.parse_args(["gui", *combo])
+                    parser.parse_args(["web", *combo])
 
     def test_daemon_and_no_browser_may_be_combined(self):
-        args = cli.build_parser().parse_args(["gui", "--daemon", "--no-browser"])
+        args = cli.build_parser().parse_args(["web", "--daemon", "--no-browser"])
         self.assertTrue(args.daemon)
         self.assertTrue(args.no_browser)
 
     # -- --daemon: refused before anything is forked ------------------------
 
     def test_daemon_refuses_when_a_server_is_already_published(self):
-        with mock.patch("catchfree.gui.urlfile.find_running",
+        with mock.patch("catchfree.web.urlfile.find_running",
                         return_value={"origin": "http://127.0.0.1:4242",
                                       "token": "t", "pid": 4242}), \
              mock.patch.object(cli.os, "fork",
@@ -1359,20 +1359,20 @@ class GuiDaemonModeTests(unittest.TestCase):
         self.assertIn("--stop", err.getvalue())
 
     def test_daemon_refuses_the_same_way_the_foreground_path_does(self):
-        # _resolve_gui_backend's refusals (--backend direct here) are shared
+        # _resolve_web_backend's refusals (--backend direct here) are shared
         # code; this just proves --daemon actually reaches it, and before
         # any fork.
-        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(cli.os, "fork",
                                side_effect=AssertionError("must not fork")), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(["--credentials", "/nonexistent/catchfree.json",
-                             "--backend", "direct", "gui", "--daemon"])
+                             "--backend", "direct", "web", "--daemon"])
         self.assertEqual(code, 1)
         self.assertIn("privileged", err.getvalue())
 
     def test_daemon_refuses_outright_with_no_fork_on_the_platform(self):
-        # cmd_gui_daemon's own platform gate (`hasattr(os, "fork")`), forced
+        # cmd_web_daemon's own platform gate (`hasattr(os, "fork")`), forced
         # False without touching the real os.fork -- this process's test
         # runner, and every other test in it, still needs a working one.
         real_hasattr = cli.hasattr if hasattr(cli, "hasattr") else hasattr
@@ -1382,7 +1382,7 @@ class GuiDaemonModeTests(unittest.TestCase):
                 return False
             return real_hasattr(obj, name)
 
-        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(cli, "hasattr", no_fork, create=True), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(self._argv(["--daemon", "--no-browser"]))
@@ -1392,17 +1392,17 @@ class GuiDaemonModeTests(unittest.TestCase):
     # -- --open ---------------------------------------------------------
 
     def test_open_says_so_and_starts_nothing_when_no_server_is_published(self):
-        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(cli, "webbrowser") as browser, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(self._argv(["--open"]))
         self.assertEqual(code, 1)
-        self.assertIn("no catchfree gui is running", err.getvalue())
+        self.assertIn("no catchfree web is running", err.getvalue())
         self.assertIn("--daemon", err.getvalue())
         browser.open.assert_not_called()
 
     def test_open_opens_the_browser_at_the_published_url(self):
-        with mock.patch("catchfree.gui.urlfile.find_running",
+        with mock.patch("catchfree.web.urlfile.find_running",
                         return_value={"origin": "http://127.0.0.1:9", "token": "tok9",
                                       "pid": 1}), \
              mock.patch.object(cli, "webbrowser") as browser, \
@@ -1413,7 +1413,7 @@ class GuiDaemonModeTests(unittest.TestCase):
         self.assertIn("http://127.0.0.1:9", out.getvalue())
 
     def test_open_no_browser_prints_the_url_without_opening_one(self):
-        with mock.patch("catchfree.gui.urlfile.find_running",
+        with mock.patch("catchfree.web.urlfile.find_running",
                         return_value={"origin": "http://127.0.0.1:9", "token": "tok9",
                                       "pid": 1}), \
              mock.patch.object(cli, "webbrowser") as browser, \
@@ -1426,13 +1426,13 @@ class GuiDaemonModeTests(unittest.TestCase):
     # -- --stop ---------------------------------------------------------
 
     def test_stop_says_nothing_running_when_nothing_is_published(self):
-        with mock.patch("catchfree.gui.urlfile.find_running", return_value=None), \
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(cli.os, "kill",
                                side_effect=AssertionError("nothing to signal")), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(self._argv(["--stop"]))
         self.assertEqual(code, 0)
-        self.assertIn("no catchfree gui is running", err.getvalue())
+        self.assertIn("no catchfree web is running", err.getvalue())
 
     def test_stop_signals_sigterm_and_confirms_once_the_pid_is_gone(self):
         kills = []
@@ -1442,10 +1442,10 @@ class GuiDaemonModeTests(unittest.TestCase):
             if sig == 0 and len(kills) > 1:
                 raise ProcessLookupError()
 
-        with mock.patch("catchfree.gui.urlfile.find_running",
+        with mock.patch("catchfree.web.urlfile.find_running",
                         return_value={"origin": "http://127.0.0.1:9", "token": "t",
                                       "pid": 4242}), \
-             mock.patch("catchfree.gui.urlfile.remove") as remove, \
+             mock.patch("catchfree.web.urlfile.remove") as remove, \
              mock.patch.object(cli.os, "kill", side_effect=fake_kill), \
              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
             code = cli.main(self._argv(["--stop"]))
@@ -1455,15 +1455,15 @@ class GuiDaemonModeTests(unittest.TestCase):
         remove.assert_called_once()
 
     def test_stop_cleans_up_a_file_whose_pid_is_already_gone(self):
-        with mock.patch("catchfree.gui.urlfile.find_running",
+        with mock.patch("catchfree.web.urlfile.find_running",
                         return_value={"origin": "http://127.0.0.1:9", "token": "t",
                                       "pid": 4242}), \
-             mock.patch("catchfree.gui.urlfile.remove") as remove, \
+             mock.patch("catchfree.web.urlfile.remove") as remove, \
              mock.patch.object(cli.os, "kill", side_effect=ProcessLookupError), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(self._argv(["--stop"]))
         self.assertEqual(code, 0)
-        self.assertIn("no catchfree gui is running", err.getvalue())
+        self.assertIn("no catchfree web is running", err.getvalue())
         remove.assert_called_once()
 
 
@@ -1478,7 +1478,7 @@ class ImportBoundaryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
 
-    def test_the_gui_imports_without_any_third_party_module_either(self):
+    def test_the_web_imports_without_any_third_party_module_either(self):
         # The GUI used to be the one part of this project allowed a
         # third-party import. It is not any more: the whole front end is
         # stdlib, which is what this proves on a machine that has no
@@ -1486,7 +1486,7 @@ class ImportBoundaryTests(unittest.TestCase):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
         result = subprocess.run(
             [sys.executable, "-c",
-             "import catchfree.gui.server, catchfree.gui.bridge"],
+             "import catchfree.web.server, catchfree.bridge"],
             cwd=repo_root, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")

@@ -35,11 +35,11 @@ import queue
 import sys
 import threading
 
-from .. import stats as stats_module
-from ..backend import DEVICE_LOG_LINES
-from ..errors import Talk2MError
-from ..service import ServiceBackend, check_skew, describe_skew
-from ..session import State, STEPS
+from . import stats as stats_module
+from .backend import DEVICE_LOG_LINES
+from .errors import Talk2MError
+from .service import ServiceBackend, check_skew, describe_skew
+from .session import State, STEPS
 
 # Bounds the mailbox _push feeds and _drain empties. Matches daemon.py's own
 # Subscriber.EVENT_QUEUE: generous enough that a burst of log lines never
@@ -353,7 +353,7 @@ class Bridge(object):
         # What ~/.catchfree.json or CATCHFREE_ACCOUNT/CATCHFREE_USER resolved
         # to, if anything -- set once at construction, from the same
         # cli.load_credentials()/resolve_credentials() every other subcommand
-        # already uses (see gui/server.py's run()). Never the password: these
+        # already uses (see web/server.py's run()). Never the password: these
         # two exist for exactly one purpose, pre-filling the login form's
         # account/user fields so a refused auto-login only leaves the
         # password to correct (see snapshot()'s own "defaultAccount"/
@@ -393,7 +393,7 @@ class Bridge(object):
         if on_event is not None:
             self._queue = queue.Queue(_EVENT_QUEUE_SIZE)
             self._pump = threading.Thread(target=self._drain,
-                                          name="catchfree-gui-bridge", daemon=True)
+                                          name="catchfree-bridge-pump", daemon=True)
             self._pump.start()
             self._backend.subscribe(self._push)
 
@@ -541,7 +541,7 @@ class Bridge(object):
             # startup_login()'s own outcome, so a login screen the auto-login
             # already tried and failed against can say so the moment it is
             # first shown, without an extra round trip: the failure already
-            # happened before the page ever loaded (see gui/server.py's
+            # happened before the page ever loaded (see web/server.py's
             # run()). Both None until startup_login() runs, and stay whatever
             # it last recorded even after a manual login attempt -- the login
             # surface stops being shown the moment loggedIn turns True, so a
@@ -779,7 +779,7 @@ class Bridge(object):
     def startup_login(self, account, user, password, sms_code=None, send_sms=False):
         """Attempt a login before anything has asked for one, from stored credentials.
 
-        Called at most once, by gui/server.py's run() right after this Bridge
+        Called at most once, by web/server.py's run() right after this Bridge
         is constructed and before the HTTP server starts accepting -- so the
         very first snapshot() a browser ever fetches already reflects the
         outcome, with no visible login screen at all when it succeeds (see

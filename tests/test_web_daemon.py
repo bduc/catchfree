@@ -1,8 +1,8 @@
-"""End-to-end coverage for `catchfree gui --daemon`/`--open`/`--stop`.
+"""End-to-end coverage for `catchfree web --daemon`/`--open`/`--stop`.
 
 Real subprocesses, a real fork() inside them, a real SIGTERM -- the
 mechanism itself, not just cli.py's argument wiring (which test_cli.py
-covers with gui_server.run() mocked out and no process ever forked).
+covers with web_server.run() mocked out and no process ever forked).
 
 Each test points XDG_RUNTIME_DIR at its own throwaway tempdir, so nothing
 here can collide with, or stop, a GUI a person actually has running on the
@@ -29,7 +29,7 @@ TIMEOUT = 20
 def _run(sub_args, env):
     return subprocess.run(
         [sys.executable, "-m", "catchfree", "--credentials", "/nonexistent",
-         "--backend", "fake", "gui"] + sub_args,
+         "--backend", "fake", "web"] + sub_args,
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=TIMEOUT)
 
 
@@ -43,7 +43,7 @@ class DaemonLifecycleTests(unittest.TestCase):
         # would still find no display to open on.
         self.env.pop("DISPLAY", None)
         self.env.pop("WAYLAND_DISPLAY", None)
-        self._url_file = os.path.join(self._tmp.name, "catchfree", "gui.json")
+        self._url_file = os.path.join(self._tmp.name, "catchfree", "web.json")
 
     def _stop(self):
         # Best-effort cleanup for a test that starts a daemon and then fails
@@ -94,7 +94,7 @@ class DaemonLifecycleTests(unittest.TestCase):
     def test_open_with_nothing_running_says_so_and_starts_nothing(self):
         result = _run(["--open", "--no-browser"], self.env)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("no catchfree gui is running", result.stderr)
+        self.assertIn("no catchfree web is running", result.stderr)
         self.assertIn("--daemon", result.stderr)
         self.assertFalse(os.path.exists(self._url_file))
 
@@ -114,7 +114,7 @@ class DaemonLifecycleTests(unittest.TestCase):
 
         second_stop = _run(["--stop", "--no-browser"], self.env)
         self.assertEqual(second_stop.returncode, 0)
-        self.assertIn("no catchfree gui is running", second_stop.stderr)
+        self.assertIn("no catchfree web is running", second_stop.stderr)
 
     def test_a_stale_url_file_does_not_block_a_fresh_daemon(self):
         # A pid that is guaranteed dead and already reaped: run the cheapest

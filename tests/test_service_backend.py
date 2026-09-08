@@ -428,7 +428,7 @@ class SkewTests(ServiceBackendTestCase):
     socket with a method removed from its own METHODS, or an older
     __version__, exactly as an installed-but-not-reinstalled daemon looks
     from a newer client's end of the wire. See cli.py's warn_stale_service
-    and gui/bridge.py's _skew() for the two front ends built on check_skew()/
+    and bridge.py's _skew() for the two front ends built on check_skew()/
     describe_skew().
     """
 

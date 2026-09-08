@@ -18,13 +18,13 @@ is that check.
 node --test tests/js/*.test.js
 ```
 
-`tests/js/` covers `catchfree/gui/web/`, under the same rules the Python lives under: no npm, no
+`tests/js/` covers `catchfree/web/assets/`, under the same rules the Python lives under: no npm, no
 `package.json`, no third-party dependency — node's built-in test runner over a hand-cut DOM
 (`dom.js`) and a loader (`harness.js`) that parses the real `index.html` and runs the real `app.js`
 in a `node:vm` context.
 
 `server.test.js` is the one to read first, and the reason the rest can be trusted. It starts the
-actual command — `catchfree gui --backend fake --no-browser` — fetches `index.html` and `app.js`
+actual command — `catchfree web --backend fake --no-browser` — fetches `index.html` and `app.js`
 **from it**, and drives the page over node's own `fetch` against its loopback port, so the fleet it
 renders and the events it receives come out of real Python. There is no stand-in for `bridge.py`
 anywhere in this directory: the one that used to exist (`mock-bridge.js`) hid three integration bugs
@@ -33,7 +33,7 @@ and was deleted along with the webview it existed for.
 `transport.test.js` covers the half of the security model that lives in the browser — the capability
 token is read from the URL once, stripped from the address bar, and sent in a header on every
 request; no cookie, no query string, and a password only ever in a POST body — plus the SSE reader
-and the permanent "fake data" marker. The server's half is `tests/test_gui_server.py`.
+and the permanent "fake data" marker. The server's half is `tests/test_web_server.py`.
 
 Two test doubles carry most of the weight in the other files:
 

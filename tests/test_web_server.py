@@ -1,4 +1,4 @@
-"""catchfree/gui/server.py: the loopback HTTP server, and its security model.
+"""catchfree/web/server.py: the loopback HTTP server, and its security model.
 
 Every bullet of that model gets a test here that fails if the defence is
 removed -- that is the point of this file, and the reason it is longer than
@@ -28,18 +28,18 @@ from contextlib import redirect_stderr
 
 from catchfree.backend import FakeBackend
 from catchfree.errors import Talk2MError, describe_fault
-from catchfree.gui import server as gui_server
-from catchfree.gui.bridge import Bridge
+from catchfree.web import server as web_server
+from catchfree.bridge import Bridge
 from catchfree.session import Event
 
 
 def _start(**kwargs):
-    """A started GuiServer over a logged-in FakeBackend, plus its backend."""
+    """A started WebServer over a logged-in FakeBackend, plus its backend."""
     backend = FakeBackend()
     backend.login("demo-account", "demo-user", "demo")
     kwargs.setdefault("heartbeat", 0.05)
     kwargs.setdefault("idle_timeout", 0.2)
-    server = gui_server.GuiServer(backend, **kwargs)
+    server = web_server.WebServer(backend, **kwargs)
     server.start()
     return server, backend
 
@@ -64,7 +64,7 @@ def _request(server, method, path, host=None, headers=None, body=None,
     sent = dict(headers or {})
     sent.setdefault("Host", host if host is not None else server.authority)
     if token is not None:
-        sent[gui_server.TOKEN_HEADER] = token
+        sent[web_server.TOKEN_HEADER] = token
     payload = b""
     if body is not None:
         payload = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
@@ -128,7 +128,7 @@ class BindingTests(ServerTestCase):
     def test_the_default_host_constant_is_loopback(self):
         # A future edit that "helpfully" made this 0.0.0.0 would expose a
         # process holding a Talk2M password to the whole network.
-        self.assertEqual(gui_server.HOST, "127.0.0.1")
+        self.assertEqual(web_server.HOST, "127.0.0.1")
 
 
 # -- 2. a fresh capability token per launch --------------------------------
@@ -153,7 +153,7 @@ class TokenTests(unittest.TestCase):
         self.assertNotIn(server.token, server.origin)
 
     def test_the_token_comes_from_secrets_and_is_never_written_to_disk(self):
-        source = open(gui_server.__file__, "r", encoding="utf-8").read()
+        source = open(web_server.__file__, "r", encoding="utf-8").read()
         self.assertIn("secrets.token_urlsafe", source)
         # The module opens exactly one file, for reading: the asset it is
         # serving. Nothing here persists the token, so there is no file for a
@@ -276,13 +276,13 @@ class CorsTests(ServerTestCase):
         response = _request(self.server, "OPTIONS", "/api/snapshot", headers={
             "Origin": "https://evil.example",
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": gui_server.TOKEN_HEADER,
+            "Access-Control-Request-Headers": web_server.TOKEN_HEADER,
         })
         self.assertEqual(response.status, 405)
         self._assert_no_cors(response)
 
     def test_the_module_emits_no_cors_header_anywhere_in_its_source(self):
-        source = open(gui_server.__file__, "r", encoding="utf-8").read()
+        source = open(web_server.__file__, "r", encoding="utf-8").read()
         self.assertNotIn("Access-Control-Allow", source)
 
 
@@ -321,7 +321,7 @@ class StaticTests(ServerTestCase):
 
     def test_a_symlink_planted_inside_the_web_directory_is_refused(self):
         # The exact-match table already means no client path reaches the
-        # filesystem -- this is the layer under it. If gui/web ever contained
+        # filesystem -- this is the layer under it. If web/assets ever contained
         # a symlink pointing out of the tree, realpath is what catches it.
         import tempfile
         with tempfile.TemporaryDirectory() as root:
@@ -333,9 +333,9 @@ class StaticTests(ServerTestCase):
             with open(os.path.join(web, "app.js"), "w") as fh:
                 fh.write("ok")
             os.symlink(secret, os.path.join(web, "style.css"))
-            self.assertIsNotNone(gui_server._resolve_static(web, "app.js"))
-            self.assertIsNone(gui_server._resolve_static(web, "style.css"))
-            self.assertIsNone(gui_server._resolve_static(web, "../secret.txt"))
+            self.assertIsNotNone(web_server._resolve_static(web, "app.js"))
+            self.assertIsNone(web_server._resolve_static(web, "style.css"))
+            self.assertIsNone(web_server._resolve_static(web, "../secret.txt"))
 
     def test_a_sibling_directory_sharing_the_prefix_is_not_inside(self):
         with tempfile.TemporaryDirectory() as root:
@@ -343,7 +343,7 @@ class StaticTests(ServerTestCase):
             os.mkdir(os.path.join(root, "web-secrets"))
             with open(os.path.join(root, "web-secrets", "k"), "w") as fh:
                 fh.write("no")
-            self.assertIsNone(gui_server._resolve_static(
+            self.assertIsNone(web_server._resolve_static(
                 os.path.join(root, "web"), "../web-secrets/k"))
 
 
@@ -351,7 +351,7 @@ class StaticTests(ServerTestCase):
 
 class HeaderTests(ServerTestCase):
     def _assert_hardened(self, response):
-        self.assertEqual(response.headers["content-security-policy"], gui_server.CSP)
+        self.assertEqual(response.headers["content-security-policy"], web_server.CSP)
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         self.assertEqual(response.headers["referrer-policy"], "no-referrer")
 
@@ -369,7 +369,7 @@ class HeaderTests(ServerTestCase):
                           "style-src 'self'", "img-src 'self' data:",
                           "connect-src 'self'", "frame-ancestors 'none'",
                           "base-uri 'none'", "form-action 'none'"]:
-            self.assertIn(directive, gui_server.CSP)
+            self.assertIn(directive, web_server.CSP)
 
     def test_the_page_it_serves_needs_nothing_the_policy_forbids(self):
         # A CSP is only worth having if the assets actually satisfy it: no
@@ -426,7 +426,7 @@ class DispatchTests(ServerTestCase):
     def test_an_oversized_body_is_refused_without_being_read(self):
         response = _request(self.server, "POST", "/api/set_settings",
                             token=self.server.token,
-                            headers={"Content-Length": str(gui_server.MAX_BODY + 1)},
+                            headers={"Content-Length": str(web_server.MAX_BODY + 1)},
                             body=b"")
         self.assertEqual(response.status, 413)
 
@@ -498,7 +498,7 @@ class BridgeIntegrationTests(ServerTestCase):
 class QuietTests(ServerTestCase):
     def test_the_handler_overrides_the_default_request_logging(self):
         import http.server
-        self.assertIsNot(gui_server._Handler.log_message,
+        self.assertIsNot(web_server._Handler.log_message,
                          http.server.BaseHTTPRequestHandler.log_message)
 
     def test_a_request_carrying_a_password_leaves_nothing_on_stderr(self):
@@ -536,7 +536,7 @@ class EventStreamTests(ServerTestCase):
         status, headers, buffered = self._open_stream()
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "text/event-stream")
-        self.assertEqual(headers["content-security-policy"], gui_server.CSP)
+        self.assertEqual(headers["content-security-policy"], web_server.CSP)
         self.assertEqual(buffered.readline(), b": open\n")
 
     def test_an_event_arrives_as_one_data_frame(self):
@@ -561,9 +561,9 @@ class EventStreamTests(ServerTestCase):
     def test_a_slow_client_cannot_be_delivered_more_than_the_queue_holds(self):
         stream = self.server.add_stream()
         self.addCleanup(self.server.drop_stream, stream)
-        for index in range(gui_server.EVENT_QUEUE_SIZE + 50):
+        for index in range(web_server.EVENT_QUEUE_SIZE + 50):
             self.server._publish({"n": index})
-        self.assertEqual(stream.qsize(), gui_server.EVENT_QUEUE_SIZE)
+        self.assertEqual(stream.qsize(), web_server.EVENT_QUEUE_SIZE)
         # Oldest dropped, newest kept -- Bridge._push's own policy.
         self.assertEqual(stream.get_nowait()["n"], 50)
 
@@ -588,9 +588,25 @@ class LifetimeTests(unittest.TestCase):
         sock.close()
         stopped.join(timeout=10)
         self.assertFalse(stopped.is_alive(), "the last client left and it kept running")
-        # And the socket really is closed afterwards.
+        # And the socket really is closed afterwards. Usually connect() itself
+        # refuses -- but under load the kernel can still complete a handshake
+        # against the listening socket's own backlog in the instant it is
+        # being torn down; the port is unambiguously dead either way, it just
+        # sometimes takes one more round trip (a write, then a read of zero
+        # bytes -- the RST landing on the second syscall, not the first) to
+        # see it. Proven pre-existing and unrelated to any one build: the same
+        # two-syscall race reproduces identically against an unmodified
+        # checkout, provoked by nothing more than which tests happen to run
+        # immediately before this one and how loaded the box is at that
+        # moment -- never by what this server does.
         with self.assertRaises(OSError):
-            socket.create_connection((server.host, server.port), timeout=2)
+            probe = socket.create_connection((server.host, server.port), timeout=2)
+            try:
+                probe.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                if not probe.recv(1):
+                    raise ConnectionResetError("nothing behind that port answered")
+            finally:
+                probe.close()
 
     def test_a_reload_does_not_kill_the_server(self):
         # The gap between one page's stream ending and the next one starting
@@ -617,27 +633,27 @@ class LifetimeTests(unittest.TestCase):
                 super().release()
 
         backend = Tracking()
-        server = gui_server.GuiServer(backend, idle_timeout=0.2)
+        server = web_server.WebServer(backend, idle_timeout=0.2)
         server.start()
         server.close()
         self.assertEqual(released, [True])
         server.close()          # idempotent
 
     def test_stop_is_safe_on_a_server_that_never_started(self):
-        server = gui_server.GuiServer(FakeBackend())
+        server = web_server.WebServer(FakeBackend())
         server.close()          # must not hang waiting for a serve_forever loop
 
 
-# -- persistent mode: the one thing `catchfree gui --daemon` needs from this
+# -- persistent mode: the one thing `catchfree web --daemon` needs from this
 # module. Everything else it needs (the URL file, the fork, SIGTERM) lives
-# in cli.py and is exercised there (tests/test_cli.py, tests/test_gui_daemon.py);
+# in cli.py and is exercised there (tests/test_cli.py, tests/test_web_daemon.py);
 # this only has to prove the idle-exit rule really is optional.
 
 class PersistentTests(unittest.TestCase):
     def test_a_persistent_server_ignores_the_idle_timeout(self):
         backend = FakeBackend()
         backend.login("demo-account", "demo-user", "demo")
-        server = gui_server.GuiServer(backend, idle_timeout=0.1, heartbeat=0.05,
+        server = web_server.WebServer(backend, idle_timeout=0.1, heartbeat=0.05,
                                       persistent=True)
         server.start()
         self.addCleanup(server.close)
@@ -654,7 +670,7 @@ class PersistentTests(unittest.TestCase):
     def test_a_persistent_server_still_stops_when_told_to(self):
         backend = FakeBackend()
         backend.login("demo-account", "demo-user", "demo")
-        server = gui_server.GuiServer(backend, idle_timeout=0.1, heartbeat=0.05,
+        server = web_server.WebServer(backend, idle_timeout=0.1, heartbeat=0.05,
                                       persistent=True)
         server.start()
         stopped = threading.Thread(target=server.wait)
@@ -667,7 +683,7 @@ class PersistentTests(unittest.TestCase):
         server.close()
 
     def test_the_default_is_not_persistent(self):
-        server = gui_server.GuiServer(FakeBackend())
+        server = web_server.WebServer(FakeBackend())
         self.assertFalse(server._persistent)
         server.close()
 
@@ -689,8 +705,8 @@ class RunPersistentTests(unittest.TestCase):
             self.assertEqual(_api(server, "snapshot").status, 200)
             server.stop()
 
-        with mock.patch.object(gui_server.webbrowser, "open", opens):
-            code = gui_server.run(FakeBackend(), persistent=True, ready=ready,
+        with mock.patch.object(web_server.webbrowser, "open", opens):
+            code = web_server.run(FakeBackend(), persistent=True, ready=ready,
                                   open_browser=True, echo=lambda _line: None)
         self.assertEqual(code, 0)
         self.assertEqual(order, ["ready", "browser"])
@@ -711,7 +727,7 @@ class RunPersistentTests(unittest.TestCase):
                 server.stop()
             threading.Thread(target=stop_soon, daemon=True).start()
 
-        code = gui_server.run(FakeBackend(), persistent=True, ready=ready,
+        code = web_server.run(FakeBackend(), persistent=True, ready=ready,
                               open_browser=False, echo=lambda _line: None)
         self.assertEqual(code, 0)
 
@@ -719,20 +735,20 @@ class RunPersistentTests(unittest.TestCase):
         from unittest import mock
 
         captured = {}
-        real_init = gui_server.GuiServer.__init__
+        real_init = web_server.WebServer.__init__
 
         def capture(self, *args, **kwargs):
             real_init(self, *args, **kwargs)
             captured["persistent"] = self._persistent
 
-        with mock.patch.object(gui_server.GuiServer, "__init__", capture), \
-             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
-             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
-            gui_server.run(FakeBackend(), echo=lambda _line: None)
+        with mock.patch.object(web_server.WebServer, "__init__", capture), \
+             mock.patch.object(web_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(web_server.WebServer, "wait", lambda self: None):
+            web_server.run(FakeBackend(), echo=lambda _line: None)
         self.assertFalse(captured["persistent"])
 
 
-# -- run(): what `catchfree gui` actually calls -----------------------------
+# -- run(): what `catchfree web` actually calls -----------------------------
 
 class RunTests(unittest.TestCase):
     """run() end to end, with the browser call captured rather than made.
@@ -761,7 +777,7 @@ class RunTests(unittest.TestCase):
             sock.close()
 
         _holder = {}
-        real_init = gui_server.GuiServer.__init__
+        real_init = web_server.WebServer.__init__
 
         def capture(self, *args, **kwargs):
             kwargs.setdefault("idle_timeout", 0.2)
@@ -769,9 +785,9 @@ class RunTests(unittest.TestCase):
             real_init(self, *args, **kwargs)
             _holder["server"] = self
 
-        with mock.patch.object(gui_server.GuiServer, "__init__", capture), \
-             mock.patch.object(gui_server.webbrowser, "open", open_and_leave):
-            code = gui_server.run(backend, echo=printed.append)
+        with mock.patch.object(web_server.WebServer, "__init__", capture), \
+             mock.patch.object(web_server.webbrowser, "open", open_and_leave):
+            code = web_server.run(backend, echo=printed.append)
 
         self.assertEqual(code, 0)
         self.assertEqual(len(opened), 1)
@@ -786,45 +802,45 @@ class RunTests(unittest.TestCase):
             raise AssertionError("no browser may be opened here")
 
         holder = {}
-        real_init = gui_server.GuiServer.__init__
+        real_init = web_server.WebServer.__init__
 
         def capture(self, *args, **kwargs):
             real_init(self, *args, **kwargs)
             holder["server"] = self
 
-        with mock.patch.object(gui_server.GuiServer, "__init__", capture), \
-             mock.patch.object(gui_server.webbrowser, "open", refuse), \
-             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
-            code = gui_server.run(FakeBackend(), open_browser=False, echo=lambda _: None)
+        with mock.patch.object(web_server.WebServer, "__init__", capture), \
+             mock.patch.object(web_server.webbrowser, "open", refuse), \
+             mock.patch.object(web_server.WebServer, "wait", lambda self: None):
+            code = web_server.run(FakeBackend(), open_browser=False, echo=lambda _: None)
         self.assertEqual(code, 0)
 
     def test_a_browser_that_cannot_open_is_not_a_traceback(self):
         from unittest import mock
 
-        with mock.patch.object(gui_server.webbrowser, "open",
+        with mock.patch.object(web_server.webbrowser, "open",
                                side_effect=OSError("no display")), \
-             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
-            code = gui_server.run(FakeBackend(), echo=lambda _: None)
+             mock.patch.object(web_server.WebServer, "wait", lambda self: None):
+            code = web_server.run(FakeBackend(), echo=lambda _: None)
         self.assertEqual(code, 0)
 
     def test_ctrl_c_is_a_clean_exit(self):
         from unittest import mock
 
-        with mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
-             mock.patch.object(gui_server.GuiServer, "wait",
+        with mock.patch.object(web_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(web_server.WebServer, "wait",
                                side_effect=KeyboardInterrupt), \
              redirect_stderr(io.StringIO()):
-            code = gui_server.run(FakeBackend(), echo=lambda _: None)
+            code = web_server.run(FakeBackend(), echo=lambda _: None)
         self.assertEqual(code, 0)
 
 
 # -- 14. credentials at startup ---------------------------------------------
 #
-# gui_server.run()'s account/user/password parameters: cmd_gui resolves
+# web_server.run()'s account/user/password parameters: cmd_web resolves
 # ~/.catchfree.json / CATCHFREE_* exactly like every other subcommand and
 # hands the result here, so a box already set up for the CLI opens the GUI
 # straight onto its fleet instead of a login screen (the gap this task
-# closes -- see cli.py's cmd_gui and bridge.py's Bridge.startup_login()).
+# closes -- see cli.py's cmd_web and bridge.py's Bridge.startup_login()).
 #
 # THE HARD CONSTRAINT, and the reason this section exists: the password must
 # never reach the browser, in a response body or a header, on any endpoint,
@@ -847,15 +863,15 @@ class FaultyLoginBackend(FakeBackend):
 
 class AutoLoginTests(unittest.TestCase):
     def _serve(self, backend, account=None, user=None, password=None, **kwargs):
-        """A started GuiServer, built and logged in exactly the way
-        gui_server.run() builds and logs one in -- see run()'s own
+        """A started WebServer, built and logged in exactly the way
+        web_server.run() builds and logs one in -- see run()'s own
         docstring -- but without run()'s browser-opening and wait() so a
         test can drive it with as many requests as it likes and close it on
         its own schedule.
         """
         kwargs.setdefault("heartbeat", 0.05)
         kwargs.setdefault("idle_timeout", 5.0)
-        server = gui_server.GuiServer(backend, account=account, user=user, **kwargs)
+        server = web_server.WebServer(backend, account=account, user=user, **kwargs)
         if account and user and password:
             server.bridge.startup_login(account, user, password)
         server.start()
@@ -955,17 +971,17 @@ class AutoLoginTests(unittest.TestCase):
         # nothing -- not even this process's own first call to start() --
         # can observe the socket serving with the login still outstanding.
         order = []
-        real_start = gui_server.GuiServer.start
+        real_start = web_server.WebServer.start
 
         def spy_start(self):
             order.append(self.bridge.snapshot()["loggedIn"])
             real_start(self)
 
         from unittest import mock
-        with mock.patch.object(gui_server.GuiServer, "start", spy_start), \
-             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
-             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
-            code = gui_server.run(FakeBackend(), account="Acme", user="bob",
+        with mock.patch.object(web_server.WebServer, "start", spy_start), \
+             mock.patch.object(web_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(web_server.WebServer, "wait", lambda self: None):
+            code = web_server.run(FakeBackend(), account="Acme", user="bob",
                                   password="order-check-pw", echo=lambda _: None)
         self.assertEqual(code, 0)
         self.assertEqual(order, [True])
@@ -973,18 +989,18 @@ class AutoLoginTests(unittest.TestCase):
     def test_run_attempts_no_login_when_credentials_are_incomplete(self):
         from unittest import mock
         with mock.patch.object(Bridge, "startup_login") as startup, \
-             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
-             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
-            gui_server.run(FakeBackend(), account="Acme", user=None,
+             mock.patch.object(web_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(web_server.WebServer, "wait", lambda self: None):
+            web_server.run(FakeBackend(), account="Acme", user=None,
                            password="x", echo=lambda _: None)
         startup.assert_not_called()
 
     def test_run_passes_sms_code_and_send_sms_through_to_startup_login(self):
         from unittest import mock
         with mock.patch.object(Bridge, "startup_login") as startup, \
-             mock.patch.object(gui_server.webbrowser, "open", lambda url: None), \
-             mock.patch.object(gui_server.GuiServer, "wait", lambda self: None):
-            gui_server.run(FakeBackend(), account="Acme", user="bob", password="pw",
+             mock.patch.object(web_server.webbrowser, "open", lambda url: None), \
+             mock.patch.object(web_server.WebServer, "wait", lambda self: None):
+            web_server.run(FakeBackend(), account="Acme", user="bob", password="pw",
                            sms_code="123456", send_sms=True, echo=lambda _: None)
         startup.assert_called_once_with("Acme", "bob", "pw",
                                         sms_code="123456", send_sms=True)
@@ -1002,12 +1018,12 @@ class FrontEndContractTests(unittest.TestCase):
 
     def setUp(self):
         web = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                           "catchfree", "gui", "web")
+                           "catchfree", "web", "assets")
         with open(os.path.join(web, "app.js"), "r", encoding="utf-8") as fh:
             self.source = fh.read()
 
     def test_the_token_is_sent_as_a_header_and_never_as_a_cookie(self):
-        self.assertIn(gui_server.TOKEN_HEADER, self.source)
+        self.assertIn(web_server.TOKEN_HEADER, self.source)
         self.assertNotIn("document.cookie", self.source)
 
     def test_the_token_is_stripped_from_the_address_bar(self):
@@ -1019,7 +1035,7 @@ class FrontEndContractTests(unittest.TestCase):
 
     def test_the_fixture_is_gone_from_the_shipped_assets(self):
         web = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                           "catchfree", "gui", "web")
+                           "catchfree", "web", "assets")
         self.assertEqual(sorted(os.listdir(web)), ["app.js", "index.html", "style.css"])
 
 

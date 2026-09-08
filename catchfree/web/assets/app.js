@@ -2,7 +2,7 @@
  *
  * This file holds no protocol knowledge whatsoever. It calls window.catchfree
  * -- which is bridge.py, over a loopback HTTP server on 127.0.0.1 (see the
- * "the bridge" section below and catchfree/gui/server.py) -- receives plain
+ * "the bridge" section below and catchfree/web/server.py) -- receives plain
  * JSON, and puts it in the DOM. It never parses a fault code, never decides
  * what a step means. If something here starts to look like a rule about
  * Talk2M, it belongs in Python.
@@ -183,7 +183,7 @@ function fillFault(box, error, fallback) {
  * preflight, which the server refuses. Nothing here may ever move that token
  * into a cookie or onto a URL: a browser attaches a cookie by itself, which
  * is precisely the ambient authority this design does not have. See
- * catchfree/gui/server.py for the other half. */
+ * catchfree/web/server.py for the other half. */
 
 var TOKEN_HEADER = "X-Catchfree-Token";
 // sessionStorage, not localStorage and not a cookie: scoped to this tab and
@@ -2886,10 +2886,10 @@ function wire() {
 }
 
 /* Pre-fills the login form from a snapshot taken before this page ever
- * rendered anything -- catchfree gui may have already tried (and, on
+ * rendered anything -- catchfree web may have already tried (and, on
  * refusal, already know why) a login with ~/.catchfree.json or the
  * CATCHFREE_* env vars, entirely in Python, before the browser opened at
- * all (see bridge.py's Bridge.startup_login() and gui/server.py's run()).
+ * all (see bridge.py's Bridge.startup_login() and web/server.py's run()).
  * s.defaultAccount/s.defaultUser are the only two fields that trip -- there
  * is no defaultPassword, on purpose (CLAUDE.md's rule that a credential
  * never reaches the browser), so a refused auto-login always leaves the
@@ -2937,9 +2937,9 @@ function start() {
     // will see, so say something rather than nothing. The overwhelmingly
     // likely cause is a page opened without the token in its URL -- a
     // bookmark of the stripped address, or a hand-typed one -- for which
-    // the fix is the URL `catchfree gui` prints.
+    // the fix is the URL `catchfree web` prints.
     console.error("catchfree: could not start (re-open the URL that "         // eslint-disable-line no-console
-      + "`catchfree gui` printed):", err);
+      + "`catchfree web` printed):", err);
   });
 }
 

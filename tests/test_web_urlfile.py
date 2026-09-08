@@ -1,4 +1,4 @@
-"""catchfree/gui/urlfile.py: where `catchfree gui --daemon` publishes itself.
+"""catchfree/web/urlfile.py: where `catchfree web --daemon` publishes itself.
 
 Every test here points XDG_RUNTIME_DIR at a throwaway tempdir first -- never
 at the real one, and never at the user's actual runtime directory -- so
@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from catchfree.gui import urlfile
+from catchfree.web import urlfile
 
 
 class UrlfileTestCase(unittest.TestCase):
@@ -32,9 +32,9 @@ class RuntimeDirTests(UrlfileTestCase):
     def test_lives_under_xdg_runtime_dir(self):
         self.assertEqual(urlfile.runtime_dir(), os.path.join(self._tmp.name, "catchfree"))
 
-    def test_path_is_gui_json_inside_it(self):
+    def test_path_is_web_json_inside_it(self):
         self.assertEqual(urlfile.path(),
-                         os.path.join(self._tmp.name, "catchfree", "gui.json"))
+                         os.path.join(self._tmp.name, "catchfree", "web.json"))
 
     def test_falls_back_to_a_uid_scoped_dir_when_unset(self):
         with mock.patch.dict(os.environ, {}, clear=False):
