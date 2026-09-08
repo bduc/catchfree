@@ -764,6 +764,14 @@ class Tray(QObject):
                     # ONLY place a successful attempt's placeholder is dropped
                     # -- see _on_event for why the first event must not do it.
                     self._pending = None
+                    if self._window is not None:
+                        # The traffic graph's one sample, and the only place
+                        # anything is ever recorded into it: a POLL, never an
+                        # event. See window.push_stats, which decides whether
+                        # this reading is worth keeping at all -- the tray does
+                        # not, because "is anyone looking at the card" is the
+                        # window's own fact.
+                        self._window.push_stats(result)
             elif tag in ("connect", "disconnect"):
                 ok = isinstance(result, dict) and bool(result.get("ok"))
                 if not ok:

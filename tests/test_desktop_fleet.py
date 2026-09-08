@@ -1,13 +1,14 @@
 """The fleet window's decisions, tested without a toolkit.
 
-`catchfree/desktop/fleet.py` and `catchfree/display.py` are standard-library
-only, and nothing in this file imports PyQt6 -- which is the point. The columns,
-the search, the four filter chips, the sort orders, the holder wording, the
-security marker, the checklist and the recent-device codec are all decisions,
-and a decision that needs a display, an account or a toolkit to be checked is a
-decision that stops being checked.
+`catchfree/desktop/fleet.py`, `catchfree/desktop/graph.py` and
+`catchfree/display.py` are standard-library only, and nothing in this file
+imports PyQt6 -- which is the point. The columns, the search, the four filter
+chips, the sort orders, the holder wording, the security marker, the checklist,
+the recent-device codec and every rule the traffic graph draws by are
+decisions, and a decision that needs a display, an account or a toolkit to be
+checked is a decision that stops being checked.
 
-The Qt half -- that a QTableView actually shows this -- is
+The Qt half -- that a QTableView and a QPainter actually show this -- is
 tests/test_desktop_window.py.
 """
 
@@ -15,7 +16,7 @@ import datetime
 import unittest
 
 from catchfree import display
-from catchfree.desktop import fleet
+from catchfree.desktop import fleet, graph
 from catchfree.session import STEPS, State
 
 NOW = datetime.datetime(2026, 9, 8, 12, 0, 0, tzinfo=datetime.timezone.utc)
@@ -495,6 +496,284 @@ class SharedFormatterTests(unittest.TestCase):
                          "3m")
         self.assertEqual(fleet.cell_text(row(), fleet.COL_LAST_SEEN),
                          display.format_last_seen(row()["lastSeen"]))
+
+
+# -- the traffic graph -----------------------------------------------------
+#
+# Everything below is graph.py: what is held, how it ages, what a missing
+# reading means, where the axis stops, what the label says and where each
+# point lands. None of it needs a QApplication, which is the whole reason the
+# module exists separately from the widget that paints it.
+
+
+def stats(rx=None, tx=None):
+    """One Bridge.stats() reading, in its exact shape. Every value may be null."""
+    return {"ifname": "tap0", "rxBytes": 4096, "txBytes": 1024,
+            "rxPackets": 8, "txPackets": 4, "rxDropped": 0, "txDropped": 0,
+            "rxRate": rx, "txRate": tx, "rtt": 38.5, "loss": 0.0}
+
+
+def history(readings, start=0.0, step=1.0):
+    """A buffer fed `readings` (rx values) one `step` apart, on a fake clock."""
+    buffer = graph.TrafficHistory()
+    for index, value in enumerate(readings):
+        buffer.record(stats(rx=value, tx=value), now=start + index * step)
+    return buffer
+
+
+class TrafficBufferTests(unittest.TestCase):
+    def test_it_holds_a_minute_at_the_poll_rate_and_no_more(self):
+        buffer = history([1000.0] * 200)
+        self.assertEqual(len(buffer), graph.expected_samples())
+        self.assertEqual(len(buffer), 61)
+
+    def test_the_oldest_reading_kept_is_exactly_a_window_old(self):
+        buffer = history([1000.0] * 200)
+        oldest = buffer.series(graph.RX)[0][0]
+        newest = buffer.series(graph.RX)[-1][0]
+        self.assertEqual(newest - oldest, graph.WINDOW_SECONDS)
+
+    def test_it_ages_by_the_clock_and_not_by_a_count(self):
+        # Ten readings ten seconds apart: a ring of the last N would keep all
+        # ten and draw a hundred seconds as if it were sixty.
+        buffer = history([1000.0] * 10, step=10.0)
+        self.assertEqual(len(buffer), 7)          # t=30..90, inclusive
+        self.assertEqual(buffer.series(graph.RX)[0][0], 30.0)
+
+    def test_both_directions_come_out_of_the_one_buffer(self):
+        buffer = graph.TrafficHistory()
+        buffer.record({"rxRate": 10.0, "txRate": 20.0}, now=0.0)
+        self.assertEqual(buffer.series(graph.RX), [(0.0, 10.0)])
+        self.assertEqual(buffer.series(graph.TX), [(0.0, 20.0)])
+
+    def test_emptying_it_is_free_when_it_is_already_empty(self):
+        buffer = history([1000.0, 2000.0])
+        self.assertTrue(buffer.clear())
+        self.assertEqual(len(buffer), 0)
+        # The second call is what an idle window makes once a second forever.
+        self.assertFalse(buffer.clear())
+
+    def test_a_reconnect_starts_from_nothing(self):
+        buffer = history([1000.0] * 30)
+        buffer.clear()
+        buffer.record(stats(rx=None, tx=None), now=100.0)
+        segments, peak = buffer.plot(graph.RX, now=100.0)
+        self.assertEqual(segments, [])
+        self.assertIsNone(peak)
+
+    def test_a_clock_that_went_backwards_starts_again_rather_than_pinning(self):
+        buffer = history([1000.0] * 10)
+        buffer.record(stats(rx=500.0, tx=500.0), now=0.0)
+        self.assertEqual(len(buffer), 1)
+        self.assertEqual(buffer.series(graph.RX), [(0.0, 500.0)])
+
+    def test_the_buffer_is_bounded_even_for_a_caller_that_never_stops(self):
+        buffer = graph.TrafficHistory()
+        for index in range(5000):
+            buffer.record(stats(rx=1.0, tx=1.0), now=0.0 + index * 0.001)
+        self.assertLessEqual(len(buffer), graph.MAX_SAMPLES)
+
+
+class GapTests(unittest.TestCase):
+    """A null is a gap in the line. Never a zero, in any of its shapes."""
+
+    def test_an_unmeasured_rate_breaks_the_line_and_is_never_plotted(self):
+        segments, _peak = graph.plot([(0.0, 1000.0), (1.0, None), (2.0, 1000.0)],
+                                     now=2.0)
+        self.assertEqual(len(segments), 2)
+        for segment in segments:
+            for _x, y in segment:
+                self.assertNotEqual(y, 0.0)
+
+    def test_the_first_sample_after_a_connect_draws_nothing_at_all(self):
+        # stats.py has totals but no rate until it has two counter reads.
+        buffer = graph.TrafficHistory()
+        buffer.record(stats(rx=None, tx=None), now=0.0)
+        segments, peak = buffer.plot(graph.RX, now=0.0)
+        self.assertEqual(segments, [])
+        self.assertIsNone(peak)
+        self.assertEqual(graph.peak_text(peak), display.DASH)
+
+    def test_a_first_null_then_readings_starts_the_line_at_the_reading(self):
+        buffer = history([None, 500.0, 700.0])
+        segments, _peak = buffer.plot(graph.RX, now=2.0)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(len(segments[0]), 2)
+
+    def test_a_pause_in_polling_is_a_gap_too_and_not_a_straight_line(self):
+        # The window was hidden, or the daemon was inside a connect. Two
+        # readings twenty seconds apart are not a twenty-second trend.
+        series = [(0.0, 1000.0), (1.0, 1100.0), (21.0, 900.0), (22.0, 950.0)]
+        segments, _peak = graph.plot(series, now=22.0)
+        self.assertEqual([len(segment) for segment in segments], [2, 2])
+
+    def test_a_poll_that_merely_slipped_is_still_one_line(self):
+        series = [(0.0, 1000.0), (1.0, 1100.0), (3.0, 900.0)]
+        segments, _peak = graph.plot(series, now=3.0)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(len(segments[0]), 3)
+
+    def test_a_lone_reading_between_two_gaps_survives_as_its_own_run(self):
+        series = [(0.0, None), (1.0, 2048.0), (2.0, None)]
+        segments, peak = graph.plot(series, now=2.0)
+        self.assertEqual([len(segment) for segment in segments], [1])
+        self.assertEqual(peak, 2048.0)
+
+    def test_a_null_is_not_the_same_thing_as_a_zero(self):
+        nulls, null_peak = graph.plot([(0.0, None), (1.0, None)], now=1.0)
+        zeros, zero_peak = graph.plot([(0.0, 0.0), (1.0, 0.0)], now=1.0)
+        self.assertEqual(nulls, [])
+        self.assertIsNone(null_peak)
+        self.assertEqual([len(segment) for segment in zeros], [2])
+        self.assertEqual(zero_peak, 0.0)
+        # And they read differently, which is the whole point.
+        self.assertEqual(graph.peak_text(null_peak), display.DASH)
+        self.assertEqual(graph.peak_text(zero_peak), "peak 0 B/s")
+
+
+class RateReadingTests(unittest.TestCase):
+    def test_a_missing_key_a_null_and_a_wrong_type_are_all_not_measured(self):
+        for reading in ({}, {"rxRate": None}, {"rxRate": "1200"},
+                        {"rxRate": True}, {"rxRate": float("nan")},
+                        {"rxRate": float("inf")}, None):
+            self.assertIsNone(graph.rate_of(reading, graph.RX), reading)
+
+    def test_zero_is_a_measurement_and_is_kept(self):
+        self.assertEqual(graph.rate_of({"rxRate": 0}, graph.RX), 0.0)
+
+    def test_a_counter_that_went_backwards_is_not_plotted(self):
+        # stats.py refuses to report one; this refuses to draw one anyway.
+        self.assertIsNone(graph.rate_of({"txRate": -5.0}, graph.TX))
+
+    def test_each_direction_reads_its_own_key(self):
+        reading = {"rxRate": 10.0, "txRate": 20.0, "rxBytes": 99999}
+        self.assertEqual(graph.rate_of(reading, graph.RX), 10.0)
+        self.assertEqual(graph.rate_of(reading, graph.TX), 20.0)
+
+
+class ScaleAndPeakTests(unittest.TestCase):
+    def test_the_axis_stops_at_the_peak_so_the_top_point_is_the_top(self):
+        segments, peak = graph.plot([(0.0, 500.0), (1.0, 2000.0), (2.0, 1000.0)],
+                                    now=2.0)
+        self.assertEqual(peak, 2000.0)
+        heights = [y for segment in segments for _x, y in segment]
+        self.assertEqual(max(heights), 1.0)
+        self.assertAlmostEqual(heights[0], 0.25)
+
+    def test_a_flat_two_kib_and_a_flat_two_mib_draw_the_same_shape(self):
+        small, small_peak = graph.plot([(0.0, 2048.0), (1.0, 2048.0)], now=1.0)
+        big, big_peak = graph.plot([(0.0, 2097152.0), (1.0, 2097152.0)], now=1.0)
+        self.assertEqual(small, big)
+        # ... and are told apart by the label, which is the honest way round.
+        self.assertNotEqual(graph.peak_text(small_peak),
+                            graph.peak_text(big_peak))
+        self.assertEqual(graph.peak_text(small_peak), "peak 2.0 KiB/s")
+        self.assertEqual(graph.peak_text(big_peak), "peak 2.0 MiB/s")
+
+    def test_the_peak_is_the_peak_of_what_is_on_screen_not_of_the_buffer(self):
+        # The burst happened seventy seconds ago: off the left edge, so it is
+        # neither drawn nor labelled.
+        series = [(0.0, 900000.0)] + [(60.0 + n, 1000.0) for n in range(5)]
+        _segments, peak = graph.plot(series, now=64.0)
+        self.assertEqual(peak, 1000.0)
+
+    def test_a_peak_that_ages_out_stops_being_the_label(self):
+        buffer = history([900000.0] + [1000.0] * 90)
+        _segments, peak = buffer.plot(graph.RX, now=90.0)
+        self.assertEqual(peak, 1000.0)
+
+    def test_every_reading_zero_is_a_flat_line_on_the_baseline(self):
+        segments, peak = graph.plot([(0.0, 0.0), (1.0, 0.0)], now=1.0)
+        self.assertEqual(peak, 0.0)
+        self.assertEqual([y for _x, y in segments[0]], [0.0, 0.0])
+
+    def test_nothing_measured_yet_is_a_blank_graph_and_a_dash(self):
+        segments, peak = graph.plot([], now=0.0)
+        self.assertEqual(segments, [])
+        self.assertIsNone(peak)
+        self.assertEqual(graph.peak_text(None), display.DASH)
+
+    def test_the_newest_reading_sits_on_the_right_hand_edge(self):
+        buffer = history([1000.0] * 10)
+        segments, _peak = buffer.plot(graph.RX, now=9.0)
+        self.assertEqual(segments[-1][-1][0], 1.0)
+
+    def test_a_buffer_nobody_has_fed_slides_left_rather_than_lying(self):
+        # Twenty seconds after the last reading -- a window that was hidden.
+        # The trace must not still be pinned to "now".
+        segments, _peak = graph.plot([(0.0, 1000.0), (1.0, 1000.0)], now=21.0)
+        self.assertAlmostEqual(segments[-1][-1][0], 1.0 - 20.0 / 60.0)
+
+    def test_everything_older_than_the_window_is_off_the_graph(self):
+        segments, _peak = graph.plot([(0.0, 1000.0), (61.0, 2000.0)], now=61.0)
+        self.assertEqual([len(segment) for segment in segments], [1])
+
+
+class GraphFormattingTests(unittest.TestCase):
+    """The peak reads exactly as the CLI would print the same number.
+
+    Imported from `catchfree.cli` itself rather than from display.py, so this
+    fails if the CLI ever stops sharing the formatter rather than only if the
+    formatter changes. Three front ends already agree on what 1258291 bytes a
+    second is called; the graph is not the exception.
+    """
+
+    NUMBERS = (0.0, 1.0, 999.0, 1024.0, 1536.0, 1048575.0, 1048576.0,
+               1258291.0, 2600.0, 935480.0, 1099511627776.0)
+
+    def test_the_peak_label_is_the_clis_own_rate_formatter(self):
+        from catchfree.cli import format_rate as cli_format_rate
+        for value in self.NUMBERS:
+            self.assertEqual(graph.peak_text(value),
+                             "peak %s" % cli_format_rate(value), value)
+
+    def test_a_rate_is_a_byte_count_with_a_per_second_on_it(self):
+        from catchfree.cli import format_bytes as cli_format_bytes
+        for value in self.NUMBERS:
+            self.assertEqual(graph.peak_text(value),
+                             "peak %s/s" % cli_format_bytes(value), value)
+
+    def test_an_unmeasured_peak_is_the_same_dash_everywhere(self):
+        from catchfree.cli import format_rate as cli_format_rate
+        self.assertEqual(graph.peak_text(None), cli_format_rate(None))
+        self.assertEqual(graph.peak_text(None), display.DASH)
+
+    def test_the_eyebrow_names_the_direction_and_the_span(self):
+        self.assertEqual(graph.label(graph.RX), "↓ 60s")
+        self.assertEqual(graph.label(graph.TX), "↑ 60s")
+
+    def test_a_screen_reader_is_told_the_peak_in_words(self):
+        said = graph.accessible_text(graph.RX, 1258291.0)
+        self.assertIn("Traffic in", said)
+        self.assertIn("60 seconds", said)
+        self.assertIn("1.2 MiB/s", said)
+        self.assertIn("out", graph.accessible_text(graph.TX, None))
+
+
+class GraphGeometryTests(unittest.TestCase):
+    def test_unit_coordinates_become_widget_ones_with_y_the_other_way_up(self):
+        pixels = graph.to_pixels([[(0.0, 0.0), (1.0, 1.0)]], 102, 40, pad=2.0)
+        self.assertEqual(pixels, [[(2.0, 38.0), (100.0, 2.0)]])
+
+    def test_the_padding_keeps_a_line_at_the_peak_inside_the_widget(self):
+        (points,) = graph.to_pixels([[(0.0, 1.0)]], 100, 36)
+        self.assertGreaterEqual(points[0][1], 0.0)
+        self.assertEqual(points[0][1], graph.PADDING)
+
+    def test_a_widget_squeezed_to_nothing_still_gets_a_line_not_an_inside_out_one(self):
+        (points,) = graph.to_pixels([[(0.0, 0.0), (1.0, 1.0)]], 1, 1)
+        for x, y in points:
+            self.assertGreaterEqual(x, 0.0)
+            self.assertGreaterEqual(y, 0.0)
+
+    def test_a_hairline_lands_in_the_middle_of_a_device_pixel(self):
+        self.assertEqual(graph.device_aligned(34.0, 1.0), 34.5)
+        self.assertEqual(graph.device_aligned(34.0, 2.0), 34.25)
+        self.assertEqual(graph.device_aligned(34.3, 2.0), 34.25)
+
+    def test_a_nonsense_ratio_falls_back_to_one_rather_than_dividing_by_it(self):
+        for ratio in (0, -2.0, None, "two", float("nan"), float("inf")):
+            self.assertEqual(graph.device_aligned(10.0, ratio), 10.5, ratio)
 
 
 if __name__ == "__main__":

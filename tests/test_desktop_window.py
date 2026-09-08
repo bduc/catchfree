@@ -1666,3 +1666,260 @@ class SessionLogKeepsTheReadersPlaceTests(WindowTestCase):
         self.push(30, first=120)
         self.assertEqual(bar.maximum() - bar.value(), from_end)
         self.assertNotEqual(bar.value(), 0)
+
+
+class TrafficGraphTests(WindowTestCase):
+    """The two sparklines on the connection card, painted for real.
+
+    The decisions behind them -- what is held, what a gap is, where the axis
+    stops, what the peak reads as -- are tests/test_desktop_fleet.py's, and
+    need no display. What is here is what only Qt can answer: that a poll and
+    only a poll puts a sample in, that a hidden window and an idle session put
+    nothing in at all, that the line reaches the screen in greyscale, and that
+    one second of history costs two small repaints rather than a whole window.
+    """
+
+    def connected(self, device="LINE-3"):
+        """A shown window with a live tunnel, through the real worker."""
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.backend.connect(device)
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(self.window._headline.text(), device)
+        return self.window
+
+    def graph_module(self):
+        from catchfree.desktop import graph as module
+        return module
+
+    def feed(self, rates, tx=None, start=0.0, step=1.0):
+        """Drive push_stats -- the real path -- with a series of rates.
+
+        Timestamps are injected rather than waited for: a minute of history
+        takes a minute, and the buffer's own clock is what `now` overrides.
+        The buffer is emptied first, because the connect above already put a
+        real-clock sample or two in it.
+        """
+        self.window._graph.history().clear()
+        base = dict(self.tray._snapshot)
+        for index, value in enumerate(rates):
+            snapshot = dict(base)
+            reading = dict(base.get("stats") or {})
+            reading["rxRate"] = value
+            reading["txRate"] = value if tx is None else tx[index]
+            snapshot["stats"] = reading
+            self.window.push_stats(snapshot, now=start + index * step)
+        APP.processEvents()
+
+    def counter_on(self, widget):
+        """-> an object counting paint events delivered to `widget`."""
+        from PyQt6.QtCore import QEvent, QObject
+
+        class Counter(QObject):
+            def __init__(self):
+                QObject.__init__(self)
+                self.paints = 0
+
+            def eventFilter(self, _obj, event):
+                if event.type() == QEvent.Type.Paint:
+                    self.paints += 1
+                return False
+
+        counter = Counter()
+        widget.installEventFilter(counter)
+        self.addCleanup(widget.removeEventFilter, counter)
+        return counter
+
+    # -- when it exists at all
+
+    def test_it_appears_with_the_tunnel_and_leaves_with_it(self):
+        window = self.connected()
+        self.assertTrue(window._graph.isVisible())
+        window._disconnect_button.click()
+        self.settle(rounds=3)
+        self.assertFalse(window._graph.isVisible())
+        self.assertEqual(len(window._graph.history()), 0)
+
+    def test_an_idle_session_records_nothing_and_paints_nothing(self):
+        self.build()
+        counter = self.counter_on(
+            self.window._graph._sparks[self.graph_module().RX])
+        self.tray.request_snapshot()
+        self.settle()
+        for _ in range(5):
+            self.window.update_state(self.tray._snapshot)
+        APP.processEvents()
+        self.assertFalse(self.window._graph.isVisible())
+        self.assertEqual(len(self.window._graph.history()), 0)
+        self.assertEqual(counter.paints, 0)
+
+    def test_a_reconnect_never_inherits_the_last_tunnels_shape(self):
+        window = self.connected()
+        self.feed([1000.0, 900000.0, 2000.0])
+        self.assertGreater(len(window._graph.history()), 0)
+        window._disconnect_button.click()
+        self.settle(rounds=3)
+        self.assertEqual(len(window._graph.history()), 0)
+        self.backend.connect("MACHINE-042")
+        self.tray.request_snapshot()
+        self.settle(rounds=3)
+        self.assertEqual(window._headline.text(), "MACHINE-042")
+        # Whatever is in there now came from this connection and nothing else.
+        self.assertLessEqual(len(window._graph.history()), 2)
+        peak = window._graph._peaks[self.graph_module().RX].text()
+        self.assertNotIn("878.9 KiB/s", peak)
+
+    # -- one sample per POLL, and only while someone is looking
+
+    def test_a_poll_records_one_sample_and_sixty_events_record_none(self):
+        window = self.connected()
+        before = len(window._graph.history())
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(len(window._graph.history()), before + 1)
+        held = len(window._graph.history())
+        for index in range(60):
+            window.push_event({"step": "log", "status": "info",
+                               "message": "openvpn line %d" % index})
+            window.update_state(self.tray._snapshot)
+        APP.processEvents()
+        self.assertEqual(len(window._graph.history()), held)
+
+    def test_a_window_nobody_can_see_records_nothing(self):
+        window = self.connected()
+        window.hide()
+        APP.processEvents()
+        before = len(window._graph.history())
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(len(window._graph.history()), before)
+        window.show()
+        APP.processEvents()
+        self.tray.request_snapshot()
+        self.settle()
+        self.assertEqual(len(window._graph.history()), before + 1)
+
+    # -- what reaches the screen
+
+    def test_the_peak_label_is_the_top_of_the_line_that_is_drawn(self):
+        graph = self.graph_module()
+        window = self.connected()
+        self.feed([1000.0, 512000.0, 2000.0])
+        self.assertEqual(window._graph._peaks[graph.RX].text(),
+                         "peak 500.0 KiB/s")
+        heights = [y for segment in window._graph._sparks[graph.RX].segments()
+                   for _x, y in segment]
+        self.assertEqual(max(heights), 1.0)
+        self.assertIn("500.0 KiB/s",
+                      window._graph._sparks[graph.RX].accessibleName())
+
+    def test_an_unmeasured_rate_reaches_the_widget_as_a_break(self):
+        graph = self.graph_module()
+        window = self.connected()
+        # The first sample after a connect has no rate at all, then a reading,
+        # then two polls that could not be taken, then a run.
+        self.feed([None, 1000.0, None, None, 1500.0, 1600.0, 1700.0])
+        segments = window._graph._sparks[graph.RX].segments()
+        self.assertEqual([len(segment) for segment in segments], [1, 3])
+        for segment in segments:
+            for _x, y in segment:
+                self.assertNotEqual(y, 0.0)
+
+    def test_the_line_is_greyscale_and_never_a_state_colour(self):
+        from catchfree.desktop import icon as icon_module
+        graph = self.graph_module()
+        window = self.connected()
+        self.feed([1000.0 + 40000.0 * (index % 7) for index in range(40)])
+        spark = window._graph._sparks[graph.RX]
+        APP.processEvents()
+        image = spark.grab().toImage()
+        self.assertFalse(image.isNull())
+        seen = set()
+        for y in range(image.height()):
+            for x in range(image.width()):
+                seen.add(image.pixelColor(x, y).getRgb()[:3])
+        # Colour carries state and nothing else, so nothing on a graph of
+        # DATA may be coloured at all. Every state colour in either palette
+        # is far outside this: --ok is 143 apart in the dark scheme and 101
+        # in the light one.
+        for pixel in seen:
+            self.assertLessEqual(max(pixel) - min(pixel), 25, pixel)
+        # And the line is actually there, in the shared token.
+        self.assertIn(icon_module.dim_color(window._dark).getRgb()[:3], seen)
+        self.assertIn(icon_module.border_color(window._dark).getRgb()[:3], seen)
+
+    def test_it_paints_in_a_dark_scheme_too(self):
+        graph = self.graph_module()
+        window = self.connected()
+        self.feed([1000.0 + 20000.0 * (index % 5) for index in range(30)])
+        spark = window._graph._sparks[graph.RX]
+        light = spark.grab().toImage()
+        window._graph.set_dark(True)
+        APP.processEvents()
+        dark = spark.grab().toImage()
+        self.assertFalse(dark.isNull())
+        self.assertNotEqual(light, dark, "the scheme change changed nothing")
+        window._graph.set_dark(False)
+
+    def test_the_two_directions_scale_independently(self):
+        graph = self.graph_module()
+        window = self.connected()
+        self.feed([1000.0, 900000.0], tx=[1000.0, 2000.0])
+        self.assertEqual(window._graph._peaks[graph.RX].text(),
+                         "peak 878.9 KiB/s")
+        self.assertEqual(window._graph._peaks[graph.TX].text(), "peak 2.0 KiB/s")
+        # A shared axis would flatten the quiet direction onto the baseline;
+        # each reaches its own top instead.
+        for direction in graph.DIRECTIONS:
+            heights = [y for segment in window._graph._sparks[direction].segments()
+                       for _x, y in segment]
+            self.assertEqual(max(heights), 1.0)
+
+    # -- what a second of history costs
+
+    def test_a_sample_repaints_the_lines_and_not_the_fleet_table(self):
+        graph = self.graph_module()
+        window = self.connected()
+        spark = self.counter_on(window._graph._sparks[graph.RX])
+        table = self.counter_on(window._table.viewport())
+        self.feed([1000.0, 2000.0, 3000.0])
+        APP.processEvents()
+        self.assertGreater(spark.paints, 0, "the line never repainted")
+        self.assertEqual(table.paints, 0, "280 rows repainted for a sparkline")
+
+    def test_a_shape_that_did_not_move_is_not_repainted(self):
+        graph = self.graph_module()
+        window = self.connected()
+        spark = window._graph._sparks[graph.RX]
+        self.feed([1000.0, 2000.0])
+        self.assertFalse(spark.set_segments(spark.segments()))
+        # Emptying an already empty buffer is what an idle window does once a
+        # second for as long as it is open.
+        window._graph.history().clear()
+        window._graph.clear()
+        counter = self.counter_on(spark)
+        for _ in range(5):
+            window._graph.clear()
+        APP.processEvents()
+        self.assertEqual(counter.paints, 0)
+
+    def test_the_card_grabs_to_a_picture_with_both_graphs_in_it(self):
+        graph = self.graph_module()
+        window = self.connected()
+        # Rates that actually vary: a constant one draws a flat line, which
+        # is indistinguishable from a graph that does not work.
+        rates = [None] + [3000.0 + 200000.0 * (1.0 - abs(index - 20) / 20.0)
+                          for index in range(1, 40)]
+        self.feed(rates)
+        window.resize(1180, 820)
+        APP.processEvents()
+        pixmap = window._card.grab()
+        self.assertFalse(pixmap.isNull())
+        directory = tempfile.mkdtemp(prefix="catchfree-graph-shot-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "card.png")
+        self.assertTrue(pixmap.save(path))
+        self.assertGreater(os.path.getsize(path), 1000)
+        self.assertEqual(window._graph._peaks[graph.RX].text(), "peak 198.2 KiB/s")

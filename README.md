@@ -209,8 +209,10 @@ description, LAN, last seen, who has it open, and firmware with a marker on anyt
 security update. Search matches name, description, serial and LAN; the four filters are All, Online,
 Offline and Connected, and they combine with the search rather than replacing it. Above the table is
 the connection itself: the five-step checklist while connecting, then the live gateway, interface,
-routes, throughput and latency, and Disconnect. A left click on the tray icon raises it, and closing
-it leaves the application running in the panel.
+routes, throughput and latency, two sixty-second traffic graphs (one per direction, each labelled
+with its own peak, drawn in grey because colour here means state and a rate does not), and
+Disconnect. A left click on the tray icon raises it, and closing it leaves the application running
+in the panel.
 
 Under the table, on a splitter you can drag (and a `Logs` button, or Ctrl+L, that puts it away), are
 two panes that are deliberately two different things:

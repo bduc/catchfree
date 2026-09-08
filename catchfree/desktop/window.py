@@ -66,14 +66,16 @@ every other thing this window wants, because this window still never touches
 the Bridge.
 """
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QGuiApplication, QKeySequence
+from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QAction, QGuiApplication, QKeySequence, QPainter,
+                         QPen, QPolygonF)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
                              QFormLayout, QFrame, QHBoxLayout, QHeaderView,
                              QLabel, QLineEdit, QPushButton, QSizePolicy,
                              QSplitter, QTableView, QVBoxLayout, QWidget)
 
 from . import fleet as fleet_module
+from . import graph as graph_module
 from . import icon as icon_module
 from . import logpane as logpane_module
 from . import menu as menu_module
@@ -130,6 +132,16 @@ LOG_PANEL_HEIGHT = 200
 # that held arrow keys (which repeat every 30-40 ms) issue nothing at all,
 # short enough that a deliberate click feels answered.
 LOG_FETCH_DEBOUNCE_MS = 250
+
+# How tall one traffic sparkline is and how thick its trace is, in the
+# widget's own logical pixels. 36 is style.css's `.spark-canvas` height, kept
+# so the same minute of traffic reads at the same size in both front ends; the
+# 1.5 is app.js's own lineWidth, for the same reason. A dot is what a run of
+# ONE reading between two gaps is drawn as -- see _Spark.paintEvent.
+SPARK_HEIGHT = 36
+SPARK_LINE_WIDTH = 1.5
+SPARK_DOT_RADIUS = 1.25
+SPARK_COLUMN_GAP = 20        # style.css's --gap-l, between the two graphs
 
 
 def _dim(widget):
@@ -202,6 +214,207 @@ class _Facts(QWidget):
             if label not in wanted:
                 caption.setVisible(False)
                 value_label.setVisible(False)
+
+
+class _Spark(QWidget):
+    """One direction's last minute of throughput, painted with QPainter.
+
+    A widget of its own, and that is the point of it: `update()` on this
+    repaints THIS and nothing else. The card refreshes once a second while a
+    tunnel is up and the window is open, and repainting the whole window --
+    a table of 280 rows, a splitter, a log pane -- to move one line by a pixel
+    would not be a graph, it would be a frame rate.
+
+    It holds pixels and decides nothing. The segments arrive already worked
+    out (`graph.plot`), in unit coordinates, and every rule about what they
+    mean -- what is held, what a gap is, where the top of the axis comes from
+    -- is in graph.py, where it can be tested with no display at all.
+
+    No PNG and no bundled asset, the same reasoning as icon.py: a line and a
+    hairline are two calls, and a painted one is crisp at whatever size the
+    person drags the card to.
+    """
+
+    def __init__(self, parent=None):
+        QWidget.__init__(self, parent)
+        self._segments = ()
+        self._dark = False
+        self.setMinimumHeight(SPARK_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QSize(160, SPARK_HEIGHT)
+
+    def set_dark(self, dark):
+        dark = bool(dark)
+        if dark == self._dark:
+            return False
+        self._dark = dark
+        self.update()
+        return True
+
+    def set_segments(self, segments):
+        """The polylines to draw, in unit coordinates. -> True if anything moved.
+
+        Compared before repainting: a tunnel sitting at a steady rate produces
+        the same shape second after second only while nothing ages out of the
+        buffer, but an idle window whose graph is empty produces it forever,
+        and that case must cost nothing.
+        """
+        segments = tuple(tuple(segment) for segment in segments or ())
+        if segments == self._segments:
+            return False
+        self._segments = segments
+        self.update()
+        return True
+
+    def segments(self):
+        """What is on screen, in unit coordinates. For tests, and nothing else."""
+        return self._segments
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            width = self.width()
+            height = self.height()
+            ratio = self.devicePixelRatioF()
+
+            # The floor the trace stands on. Without it a flat line at zero
+            # and an empty graph look the same, and two sparklines side by
+            # side with no shared edge read as two accidents rather than one
+            # instrument. --border, because it separates rather than states.
+            floor = QPen(icon_module.border_color(self._dark))
+            floor.setWidthF(1.0 / (ratio if ratio > 0 else 1.0))
+            painter.setPen(floor)
+            base = graph_module.device_aligned(height - graph_module.PADDING, ratio)
+            painter.drawLine(QPointF(0.0, base), QPointF(float(width), base))
+
+            if not self._segments:
+                return                  # nothing measured yet: blank, not a lie
+            colour = icon_module.dim_color(self._dark)
+            pen = QPen(colour)
+            pen.setWidthF(SPARK_LINE_WIDTH)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            for segment in graph_module.to_pixels(self._segments, width, height):
+                points = [QPointF(x, y) for x, y in segment]
+                if len(points) == 1:
+                    # A run of one: a single reading with a gap on both sides
+                    # of it. drawPolyline of one point draws nothing at all,
+                    # so it would silently disappear -- and a measurement that
+                    # was actually taken is worth a mark.
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(colour)
+                    painter.drawEllipse(points[0], SPARK_DOT_RADIUS,
+                                        SPARK_DOT_RADIUS)
+                    continue
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolyline(QPolygonF(points))
+        finally:
+            # Explicit and in a finally, for icon.py's reason: a QPainter still
+            # active when its device is collected is a Qt warning at best.
+            painter.end()
+
+
+class _TrafficGraph(QWidget):
+    """The two sparklines on the connected card, and the minute behind them.
+
+    Two, one per direction, because in and out are different questions: an
+    Ewon pushing a file up while nothing comes down is a shape, and one line
+    of "total" would hide it. Side by side and the same height, so the two are
+    compared by eye -- which is only meaningful because each is labelled with
+    its own peak (they scale independently; a shared axis would flatten the
+    quiet direction into the baseline).
+
+    Owns a `graph.TrafficHistory` and nothing else. Everything it renders was
+    decided in graph.py; what is here is a layout, two labels and a repaint of
+    two small widgets.
+    """
+
+    def __init__(self, parent=None):
+        QWidget.__init__(self, parent)
+        self._history = graph_module.TrafficHistory()
+        self._dark = False
+        self._sparks = {}
+        self._peaks = {}
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        # style.css's --gap-l between the two, and it is not decoration: each
+        # column ends in its own right-aligned peak, so without a real gutter
+        # "peak 935.5 KiB/s" and the next column's "↑ 60s" run together into
+        # one phrase that belongs to neither graph. Seen in the first grab.
+        layout.setSpacing(SPARK_COLUMN_GAP)
+        for direction in graph_module.DIRECTIONS:
+            column = QVBoxLayout()
+            column.setSpacing(2)
+            head = QHBoxLayout()
+            head.setContentsMargins(0, 0, 0, 0)
+            head.addWidget(_dim(QLabel(graph_module.label(direction))))
+            head.addStretch(1)
+            peak = _dim(QLabel(graph_module.peak_text(None)))
+            self._peaks[direction] = peak
+            head.addWidget(peak)
+            column.addLayout(head)
+            spark = _Spark(self)
+            self._sparks[direction] = spark
+            column.addWidget(spark)
+            layout.addLayout(column, 1)
+        self.refresh()
+
+    def record(self, stats, now=None):
+        """One poll's readings, then a repaint of the two lines only.
+
+        ON THE GUI THREAD, from FleetWindow.push_stats and from nowhere else --
+        which is what keeps this at one sample per POLL rather than one per
+        event (an event arrives per openvpn log line, and sixty of those in a
+        second would draw a minute of history in a second).
+
+        `now` overrides the buffer's own monotonic clock, for the same reason
+        menu.uptime_text and graph.plot take one: a minute of history takes a
+        minute to happen, and no test is going to wait for it. It has to reach
+        the refresh as well as the record -- a sample stored at an injected
+        time and then aged against the real clock would be trimmed away the
+        instant it arrived.
+        """
+        self._history.record(stats, now=now)
+        self.refresh(now=now)
+
+    def clear(self):
+        """Forget the tunnel that just went down. Costs nothing when empty."""
+        if self._history.clear():
+            self.refresh()
+
+    def set_dark(self, dark):
+        dark = bool(dark)
+        if dark == self._dark:
+            return
+        self._dark = dark
+        for spark in self._sparks.values():
+            spark.set_dark(dark)
+
+    def refresh(self, now=None):
+        """Recompute both lines from the buffer and repaint whichever moved.
+
+        Also what ages a graph nobody has fed for a while: TrafficHistory.plot
+        trims against the clock, so a window raised after ten minutes in the
+        tray does not show a ten-minute-old trace pinned to the right edge for
+        the second before the next poll lands.
+        """
+        for direction in graph_module.DIRECTIONS:
+            segments, peak = self._history.plot(direction, now=now)
+            self._peaks[direction].setText(graph_module.peak_text(peak))
+            spark = self._sparks[direction]
+            spark.set_segments(segments)
+            # A painted line says nothing to a screen reader, so the peak --
+            # the one number that makes the shape mean anything -- is said in
+            # words as well. Same rule as the checklist's rows.
+            spark.setAccessibleName(graph_module.accessible_text(direction, peak))
+
+    def history(self):
+        """The buffer itself. For tests, and for nothing else."""
+        return self._history
 
 
 class _Checklist(QWidget):
@@ -333,6 +546,10 @@ class FleetWindow(QWidget):
         # False for every child of a window sitting in the tray. Same trap the
         # checklist's own comment records, one widget further down.
         self._logs_shown = True
+        # Whether this window is on screen at all, kept from showEvent and
+        # hideEvent for the same reason and used for the same kind of thing:
+        # the traffic graph records nothing while nobody is looking at it.
+        self._shown = False
 
         self.setWindowTitle("catchfree")
         self.resize(DEFAULT_SIZE)
@@ -406,6 +623,12 @@ class FleetWindow(QWidget):
         facts_row.addWidget(self._facts, 1)
         facts_row.addWidget(self._stats, 1)
         outer.addLayout(facts_row)
+
+        # Under the numbers, not beside them: the readout answers "what is it
+        # doing right now" and the graph answers "what has it been doing",
+        # and the second question is only ever asked after the first.
+        self._graph = _TrafficGraph(card)
+        outer.addWidget(self._graph)
 
         actions = QHBoxLayout()
         actions.addStretch(1)
@@ -636,6 +859,36 @@ class FleetWindow(QWidget):
         self._pending = pending
         self.render()
 
+    def push_stats(self, snapshot, now=None):
+        """One POLL's statistics, for the traffic graph. ON THE GUI THREAD.
+
+        Separate from update_state, and called from exactly one place -- the
+        tray's `snapshot` worker reply -- because the two run at completely
+        different rates. update_state runs once per EVENT, which during a
+        connect is once per openvpn log line; recording there would draw a
+        minute of history in a second and then claim it was a minute. A
+        snapshot reply is one per poll, which is the 1 Hz this graph is
+        scaled for.
+
+        TWO THINGS STOP IT DOING ANY WORK AT ALL, and both matter:
+
+          * a window nobody can see records nothing. The tray drops to the
+            5-second cadence when this window is hidden (see _window_shown),
+            so what would go in is not a 1 Hz series anyway -- and the buffer
+            ages by the clock, so whatever is in it is correctly gone or
+            correctly broken by the time anyone looks again.
+          * a session that is not live records nothing, and render() empties
+            the buffer besides. `tray_state` on the snapshot alone is enough
+            here: `_last_fail` and `_pending` only ever produce FAILED or
+            CONNECTING, neither of which is live.
+        """
+        if not self._shown:
+            return False
+        if menu_module.tray_state(snapshot) not in menu_module.LIVE_STATES:
+            return False
+        self._graph.record((snapshot or {}).get("stats"), now=now)
+        return True
+
     def push_event(self, payload):
         """Buffer one Bridge event. Does NOT render; update_state does.
 
@@ -736,9 +989,18 @@ class FleetWindow(QWidget):
         live = state in menu_module.LIVE_STATES
         self._facts.setVisible(live)
         self._stats.setVisible(live)
+        self._graph.setVisible(live)
         if live:
             self._facts.set_pairs(fleet_module.connection_rows(status))
             self._stats.set_pairs(fleet_module.statistics_rows(snapshot.get("stats")))
+            self._graph.set_dark(self._dark)
+        else:
+            # THE BUFFER IS EMPTIED THE MOMENT THE TUNNEL IS NOT UP. A
+            # connection to another customer's site must never open onto the
+            # shape of the last one's traffic, and a failed attempt must not
+            # leave the minute before it on screen. Free when it is already
+            # empty, which is every render of an idle window.
+            self._graph.clear()
 
         said = fleet_module.route_message(self._events, self._steps)
         conflict = status.get("conflict")
@@ -980,10 +1242,18 @@ class FleetWindow(QWidget):
 
     def showEvent(self, event):
         QWidget.showEvent(self, event)
+        self._shown = True
+        # Age the trace before it is looked at. The tray asks for a fresh
+        # snapshot the moment this window appears, but that is a round trip to
+        # a root daemon, and until it lands the graph would otherwise show
+        # whatever was on it when the window went away -- pinned to the right
+        # edge as if it were current.
+        self._graph.refresh()
         self.visibility_changed.emit(True)
 
     def hideEvent(self, event):
         QWidget.hideEvent(self, event)
+        self._shown = False
         self.visibility_changed.emit(False)
 
     def closeEvent(self, event):

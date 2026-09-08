@@ -69,6 +69,12 @@ LIGHT = {
     IDLE: "#5b666e",
 }
 
+# style.css's --border, the hairline it separates every surface with. Not a
+# state, so it is deliberately not in the two dicts above: nothing may look it
+# up by passing a tray state and getting chrome back.
+DARK_BORDER = "#2f373e"
+LIGHT_BORDER = "#d5dade"
+
 # The sizes a QIcon carries. A tray asks for whatever its panel is, times the
 # device pixel ratio, and picks the nearest pixmap at or above it; giving it
 # 64 means a 200% HiDPI panel at 32 logical pixels still gets a painted shape
@@ -110,6 +116,28 @@ def state_color(state, dark):
     """
     palette = DARK if dark else LIGHT
     return QColor(palette.get(state, palette[IDLE]))
+
+
+def dim_color(dark):
+    """style.css's --text-dim: the greyscale for chrome, and for DATA.
+
+    The traffic graph in the connection card draws in this and in nothing else.
+    Colour carries state in this project and a throughput reading is not a
+    state -- a busy download is not "good" -- so it gets the same grey as a
+    label or a unit, which is the decision `.spark-canvas` already records on
+    the web UI's side.
+
+    The same value as the IDLE tray state's, because IDLE *is* --text-dim
+    there too (see DARK/LIGHT above): one token read from one place, rather
+    than a second grey defined next to the first and free to drift from it.
+    """
+    palette = DARK if dark else LIGHT
+    return QColor(palette[IDLE])
+
+
+def border_color(dark):
+    """style.css's --border, for a hairline that separates rather than states."""
+    return QColor(DARK_BORDER if dark else LIGHT_BORDER)
 
 
 def paint(state, size, dark):

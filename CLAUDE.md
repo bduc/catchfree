@@ -126,6 +126,7 @@ Verified the hard way; do not re-derive:
 | `catchfree/desktop/qt.py` | the ONLY door into the Qt front end: the three soft-failure modes, `--check`. Stdlib-only at module scope — every PyQt6 import is inside a function |
 | `catchfree/desktop/menu.py` | what the tray's menu *says*, decided without Qt: the five icon states, the headline, uptime/throughput, the recent list. Stdlib only |
 | `catchfree/desktop/fleet.py` | what the fleet *window* shows, decided without Qt: the eight columns, the search, the four chips, the sort keys, the checklist, the recent-id codec. Stdlib only |
+| `catchfree/desktop/graph.py` | what the card's two traffic sparklines plot, decided without Qt: the minute of history, ageing by the clock, a null rate as a *gap* (never a zero), the auto-scaled axis, the peak label, the unit→pixel geometry. Stdlib only |
 | `catchfree/desktop/logs.py` | what the two *log panes* show, decided without Qt: a log line's grammar, newest-first, the device log's three outcomes, the two session sources. Stdlib only |
 | `catchfree/desktop/icon.py` | the tray icon, painted with `QPainter` — no PNGs. Follows the session's colour scheme, so the palette is `style.css`'s two blocks |
 | `catchfree/desktop/tray.py` | `QSystemTrayIcon`, its menu, and the two thread crossings (`EventRelay`, `Worker`). Owns the Bridge, the poller and the window |
@@ -203,7 +204,8 @@ are still the only proof the protocol matches, so run `list` after touching tran
 The desktop front end is split across five files for the same reason its package is. Three need no
 Qt at all: `tests/test_desktop.py` (the menu's wording and state rules, the three soft-failure
 messages, and the subprocess that blocks `PyQt6` outright), `tests/test_desktop_fleet.py` (the
-window's columns, search, chips, sort keys, holder wording, checklist and recent-id codec) and
+window's columns, search, chips, sort keys, holder wording, checklist, recent-id codec and every
+rule the traffic graph draws by — what is held, how it ages, a null as a gap, the peak) and
 `tests/test_desktop_logs.py` (a log line's grammar, newest-first, the device log's three outcomes,
 the two session sources). Two drive a real `QApplication` under `offscreen` and skip whole when
 PyQt6 is absent, so the suite still runs on a bare box: `tests/test_desktop_tray.py` — the queued
@@ -211,7 +213,9 @@ signal proved to run its slot on the GUI thread and not the emitter's, a slow or
 not to reach Bridge's pump thread, and Quit proved not to disconnect — and
 `tests/test_desktop_window.py`, which loads 280 rows, counts each filter, connects through the
 window's own button, watches the checklist advance, and proves that arrowing across sixty rows costs
-exactly one `device_log` call and that a line containing `<script>` comes out as characters.
+exactly one `device_log` call and that a line containing `<script>` comes out as characters. It also
+grabs the painted sparklines and reads their pixels back: nothing on a traffic graph may be
+coloured, because colour carries state and a rate is data.
 
 Anything asserting on a widget's `isVisible()` has to `show()` the window first: Qt answers "is this
 on screen", not "would this be drawn", so every child of a hidden window reports False regardless of
