@@ -161,3 +161,85 @@ def icon(state, dark):
     for size in SIZES:
         result.addPixmap(paint(state, size, dark))
     return result
+
+
+# The fleet table's status dot, per DEVICE status -- a different vocabulary
+# from the five SESSION states above, and deliberately so: those describe what
+# this client is doing, these describe what Talk2M last said about a machine at
+# a customer site.
+#
+# The shapes are style.css's, so the two front ends read the same:
+#   online    filled, --ok      the common good case
+#   offline   NOTHING           the common other case; see below
+#   waking    filled, --warn    coming up
+#   approval  hollow, --warn    waiting on someone
+#   disabled  filled, grey      switched off in Talk2M; waiting will not help
+#   unknown   dashed, grey      Talk2M did not say
+#
+# Offline draws nothing at all. A fleet is mostly online or offline, and across
+# 280 rows a green disc against blank space is read at a glance where green
+# against grey rings is a thing to compare. It also means anything at all in
+# that column is worth a second look, which is the useful signal once the two
+# common cases are green and blank.
+DEVICE_DOT = {
+    "online": (CONNECTED, "fill"),
+    "waking": (CONNECTING, "fill"),
+    "approval": (CONNECTING, "hollow"),
+    "disabled": (IDLE, "fill"),
+    "unknown": (IDLE, "dashed"),
+    # "offline" is deliberately absent: no entry means no dot.
+}
+
+
+def device_dot(status, size, dark):
+    """-> a QPixmap for one device status, or None when nothing should be drawn.
+
+    None rather than a transparent pixmap: a caller handing None to Qt's
+    DecorationRole gets no decoration and no space reserved for one, which is
+    what "offline draws nothing" has to mean in a table.
+    """
+    shape = DEVICE_DOT.get(status)
+    if shape is None:
+        return None
+    state, style = shape
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        colour = state_color(state, dark)
+        # Smaller than the tray's shapes: this sits beside text in a table row
+        # rather than alone on a panel, and a disc the height of the line would
+        # shout where the web UI's 8px dot murmurs.
+        inset = size * 0.28
+        box = QRectF(inset, inset, size - 2 * inset, size - 2 * inset)
+        if style == "fill":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(colour)
+            painter.drawEllipse(box)
+        else:
+            width = max(1.0, size * 0.10)
+            pen = QPen(colour)
+            pen.setWidthF(width)
+            if style == "dashed":
+                pen.setStyle(Qt.PenStyle.DotLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(box.adjusted(width / 2, width / 2,
+                                             -width / 2, -width / 2))
+    finally:
+        painter.end()
+    return pixmap
+
+
+def device_icon(status, dark):
+    """-> a QIcon for one device status, or None when nothing should be drawn."""
+    sizes = [size for size in SIZES if size <= 32]
+    first = device_dot(status, sizes[0], dark)
+    if first is None:
+        return None
+    result = QIcon()
+    result.addPixmap(first)
+    for size in sizes[1:]:
+        result.addPixmap(device_dot(status, size, dark))
+    return result

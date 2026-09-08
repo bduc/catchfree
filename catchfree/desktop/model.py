@@ -38,6 +38,7 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QStyle
 
 from . import fleet as fleet_module
+from . import icon as icon_module
 
 
 def _warning_icon():
@@ -85,6 +86,8 @@ class FleetModel(QAbstractTableModel):
         self._search = []      # one lowercased haystack per row, same order
         self._keys = []        # one tuple of len(COLUMNS) sort keys per row
         self._icon = None
+        self._dots = {}
+        self._dots_dark = None
         self._connected_id = None
 
     # -- the data going in
@@ -211,6 +214,21 @@ class FleetModel(QAbstractTableModel):
         # a control that promises something it cannot do.
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
+    def _status_icon(self, status):
+        """One QIcon per status, not per row: 280 rows, six statuses.
+
+        Rebuilt when the colour scheme flips, because the palette it is
+        painted from is the session's -- see icon.state_color.
+        """
+        app = QApplication.instance()
+        dark = icon_module.is_dark(app) if app is not None else False
+        if dark != self._dots_dark:
+            self._dots = {}
+            self._dots_dark = dark
+        if status not in self._dots:
+            self._dots[status] = icon_module.device_icon(status, dark)
+        return self._dots[status]
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
@@ -227,6 +245,14 @@ class FleetModel(QAbstractTableModel):
             return row.get("id")
         if role == self.ROW_ROLE:
             return row
+        if role == Qt.ItemDataRole.DecorationRole and column == fleet_module.COL_STATUS:
+            # The same dot the web UI draws, from the same palette, so the two
+            # front ends do not disagree about what green means. Offline
+            # returns None -- no decoration, no space reserved for one, which
+            # is what "offline draws nothing" has to mean here. The word stays
+            # in the cell beside it: a desktop table has room for it, and it is
+            # what a screen reader reads.
+            return self._status_icon(row.get("status"))
         if role == Qt.ItemDataRole.DecorationRole and column == fleet_module.COL_FIRMWARE:
             # Only an explicit True earns the marker -- see display.security_flag.
             # "We do not know" (every field None, which is what a device the

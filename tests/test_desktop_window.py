@@ -986,3 +986,74 @@ class ItLooksLikeAKdeApplicationTests(WindowTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StatusDotTests(WindowTestCase):
+    """The fleet table draws the same dot the web UI draws.
+
+    One palette, one set of shapes, two front ends: green means the same
+    thing in both, and offline draws nothing in both. A device status that
+    rendered one way in a browser and another way in a window would be two
+    things to learn for one fact.
+    """
+
+    ALL_STATUSES = ("online", "offline", "waking", "approval",
+                    "disabled", "unknown")
+
+    def rows_of_every_status(self):
+        rows = []
+        for index, status in enumerate(self.ALL_STATUSES):
+            rows.append({
+                "id": index, "name": "DEV-%d" % index, "sn": "1904-000%d" % index,
+                "description": "", "lanIp": "10.0.0.1",
+                "subnetMask": "255.255.255.0", "vpnIp": None, "status": status,
+                "lastSeen": None, "connectedUsers": [], "firmware": None,
+                "firmwareStatus": {"status": None, "statusText": None,
+                                   "securityUpgradeAvailable": None},
+            })
+        return rows
+
+    def model_of_every_status(self):
+        model = model_module.FleetModel()
+        model.set_rows(self.rows_of_every_status())
+        return model
+
+    def decoration(self, model, row):
+        return model.data(model.index(row, fleet_module.COL_STATUS),
+                          Qt.ItemDataRole.DecorationRole)
+
+    def test_online_has_a_dot(self):
+        model = self.model_of_every_status()
+        self.assertIsNotNone(self.decoration(model, 0))
+
+    def test_offline_has_none(self):
+        # None, not a transparent pixmap: Qt then reserves no space for a
+        # decoration at all, which is what "draws nothing" has to mean.
+        model = self.model_of_every_status()
+        self.assertIsNone(self.decoration(model, 1))
+
+    def test_every_other_status_keeps_a_mark(self):
+        # Once the two common cases are green and blank, anything at all in
+        # that column means look closer -- so the rare states must not also
+        # be blank.
+        model = self.model_of_every_status()
+        for row in range(2, len(self.ALL_STATUSES)):
+            self.assertIsNotNone(self.decoration(model, row),
+                                 "%s lost its mark" % self.ALL_STATUSES[row])
+
+    def test_the_word_is_still_there_for_a_screen_reader(self):
+        # The dot is not the only carrier of the status, which is what made
+        # the web UI's identical-grey-rings collapse a real defect.
+        model = self.model_of_every_status()
+        for row in range(len(self.ALL_STATUSES)):
+            word = model.data(model.index(row, fleet_module.COL_STATUS),
+                              Qt.ItemDataRole.DisplayRole)
+            self.assertTrue(word and word.strip())
+
+    def test_one_icon_per_status_not_one_per_row(self):
+        # 280 rows, six statuses: painting per row would be 280 pixmaps for
+        # six distinct pictures.
+        model = self.model_of_every_status()
+        first = self.decoration(model, 0)
+        model.set_rows(self.rows_of_every_status())
+        self.assertIs(self.decoration(model, 0), first)
