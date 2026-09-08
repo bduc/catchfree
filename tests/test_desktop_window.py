@@ -19,6 +19,7 @@ connect, and that closing the window does not take the application with it.
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -592,17 +593,42 @@ class ConnectRefusalTests(WindowTestCase):
         self.assertIn("Select", self.window._connect_button.toolTip())
 
 
+class HeldConnectBackend(FakeBackend):
+    """A backend whose connect() is still running until the test says stop.
+
+    The alternative -- a zero-delay fake, or a small sleep -- makes a race
+    rather than a test: connect() finishes almost at once, so an event pushed
+    afterwards arrives at a card that is already CONNECTED and draws no
+    checklist at all. That failed about one run in three. A blocked connect
+    puts the session deterministically in the state the assertion is about.
+    """
+
+    def __init__(self, *args, **kwargs):
+        FakeBackend.__init__(self, *args, **kwargs)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def connect(self, device_id):
+        self.entered.set()
+        self.release.wait(10.0)
+        return FakeBackend.connect(self, device_id)
+
+
 class ConnectThroughTheWindowTests(WindowTestCase):
     def test_a_hidden_window_still_tracks_the_connect_it_missed(self):
         # Qt answers "is this on screen", so every child of a hidden window
         # reports isVisible() False. render() must decide from its own state,
         # not read that back -- or a window sitting in the tray during a
         # connect paints one frame of a stale checklist when it is raised.
-        self.build(show=False)
+        backend = HeldConnectBackend(delay=0, devices=big_fleet())
+        self.build(backend, show=False)
         self.tray.request_snapshot()
         self.settle()
         self.tray.connect_device(1, "MACHINE-042")
-        self.settle(rounds=3)
+        # The worker is now inside connect() and stays there, so the session
+        # is genuinely mid-connect while the event below is delivered.
+        self.assertTrue(backend.entered.wait(10.0), "connect never started")
+        self.addCleanup(backend.release.set)
         # Exactly what the daemon pushes, through the real Bridge pump and the
         # real queued signal.
         self.tray._bridge._push(Event("endpoint", "start", "choosing an endpoint", ""))
