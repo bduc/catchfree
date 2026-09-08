@@ -98,6 +98,105 @@ else
 fi
 """
 
+[tasks.link]
+description = "Put `catchfree` on PATH as a symlink to this checkout (no sudo)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+SRC="$ROOT/catchfree.py"
+BINDIR="${BINDIR:-$HOME/.local/bin}"
+DEST="$BINDIR/catchfree"
+
+# A symlink, not a wrapper script. `catchfree` and `./catchfree.py` are then
+# the same file rather than two things that have to be kept saying the same
+# thing, and there is no second copy of "how to start this" to drift. CPython
+# resolves the symlink when it computes sys.path[0], so the package is found
+# through it from any working directory -- no PYTHONPATH, no exec line.
+# argparse picks the name up from argv[0], so `catchfree --help` says
+# "catchfree" on its own.
+
+if [ ! -x "$SRC" ]; then
+  echo "error: $SRC is missing or not executable." >&2
+  exit 1
+fi
+
+mkdir -p "$BINDIR"
+
+# Never clobber. Something else already answering to this name is a thing to
+# look at, not to overwrite.
+if [ -L "$DEST" ]; then
+  CURRENT="$(readlink -f "$DEST" || true)"
+  if [ "$CURRENT" = "$SRC" ]; then
+    echo "==> $DEST already points here, nothing to do"
+    exit 0
+  fi
+  echo "error: $DEST is a symlink to $CURRENT, not to this checkout." >&2
+  echo "       remove it first if you meant to repoint it:  rm $DEST" >&2
+  exit 1
+elif [ -e "$DEST" ]; then
+  echo "error: $DEST already exists and is not a symlink -- refusing to replace it." >&2
+  exit 1
+fi
+
+ln -s "$SRC" "$DEST"
+echo "==> $DEST -> $SRC"
+
+case ":$PATH:" in
+  *":$BINDIR:"*) ;;
+  *)
+    echo "warning: $BINDIR is not on your PATH, so the name will not resolve yet." >&2
+    echo "         add it to your shell profile, or:  BINDIR=/usr/local/bin sudo -E mise run link" >&2
+    ;;
+esac
+
+# Prove the name works rather than assume it: a symlink that resolves to a
+# file python cannot import is a worse outcome than no symlink at all.
+if CATCHFREE_BACKEND=fake "$DEST" list >/dev/null 2>&1; then
+  echo "==> verified: \\`catchfree list\\` runs"
+else
+  echo "error: the link is in place but running it failed." >&2
+  echo "       CATCHFREE_BACKEND=fake $DEST list" >&2
+  exit 1
+fi
+
+echo
+echo "note: this follows the CHECKOUT, so it changes as you edit."
+echo "      catchfreed does not -- it runs /usr/lib/catchfree until 'mise run deploy'."
+echo "      When the two disagree, catchfree says so under 'warning:'."
+"""
+
+[tasks.unlink]
+description = "Remove the `catchfree` symlink put on PATH by `mise run link`"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+BINDIR="${BINDIR:-$HOME/.local/bin}"
+DEST="$BINDIR/catchfree"
+
+# Only remove OUR link. Anything else with this name is somebody else's.
+if [ ! -L "$DEST" ]; then
+  if [ -e "$DEST" ]; then
+    echo "error: $DEST is not a symlink -- leaving it alone." >&2
+    exit 1
+  fi
+  echo "==> nothing at $DEST"
+  exit 0
+fi
+
+CURRENT="$(readlink -f "$DEST" || true)"
+if [ "$CURRENT" != "$ROOT/catchfree.py" ]; then
+  echo "error: $DEST points at $CURRENT, not at this checkout -- leaving it alone." >&2
+  exit 1
+fi
+
+rm "$DEST"
+echo "==> removed $DEST"
+"""
+
 [tasks.test]
 description = "The Python suite: stdlib only, no network, no root"
 run = "python3 -m unittest discover -s tests -t . -q"

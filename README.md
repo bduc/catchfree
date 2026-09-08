@@ -33,6 +33,26 @@ sudo -E ./catchfree.py connect "MACHINE-042"   # tunnel; Ctrl-C tears it down cl
 ./catchfree.py --backend fake list         # canned data, no account needed
 ```
 
+### Putting `catchfree` on PATH
+
+```bash
+mise run link      # ~/.local/bin/catchfree -> this checkout's catchfree.py
+mise run unlink    # take it away again
+```
+
+No sudo, no install step, and no wrapper script: it is a **symlink** to `catchfree.py`, so `catchfree`
+and `./catchfree.py` are the same file rather than two things that have to be kept saying the same
+thing. Python resolves the symlink when it works out where the package is, so it runs from any
+directory. `BINDIR=/usr/local/bin sudo -E mise run link` puts it somewhere system-wide instead —
+worth doing if you want `sudo catchfree connect` with `--backend direct`, because `sudo` drops
+`~/.local/bin` from `PATH`. Neither task will overwrite or delete a `catchfree` that is not this one.
+
+Because it points at the checkout, `catchfree` changes as you edit. **`catchfreed` does not** — it
+runs the installed copy under `/usr/lib/catchfree` until `mise run deploy`, so the two can disagree.
+That is the same trap as Upgrading, below, and the client detects it: when the daemon is missing
+something the client expects, every command prints a `warning:` naming what is missing and how to fix
+it, and the web UI shows it as a band under the topbar.
+
 `connect` accepts a device name or id. It opens the tunnel, waits until Talk2M reports the user
 tunnel online, connects the device, and routes the Ewon's LAN subnet via the device's VPN IP. If that
 subnet overlaps a network the host is already on (typical laptop LAN, `192.168.1.0/24` and friends),
@@ -134,11 +154,18 @@ newer `catchfree` (or `git pull`-ing this repo) changes the client immediately, 
 about `catchfreed` until that copy is refreshed and the service is restarted:
 
 ```bash
+sudo rm -rf /usr/lib/catchfree/catchfree   # replace the package, do not merge into it
 sudo cp -r catchfree /usr/lib/catchfree/
-sudo systemctl restart catchfreed        # drops any tunnel it is currently holding
+sudo systemctl restart catchfreed          # drops any tunnel it is currently holding
 ```
 
-`mise run deploy` does the same two steps, plus a refusal if a tunnel is currently up (override with
+The `rm -rf` is not tidiness. `cp -r` only ever *adds*: a module you deleted here stays behind in the
+installed tree forever, and a stale one there is worse than a missing one because it still imports.
+Renaming `catchfree/gui` to `catchfree/web` left exactly that behind. Removing it first is safe while
+`catchfreed` is running — the process holds its files by inode, not by path, and it is restarted on
+the next line anyway.
+
+`mise run deploy` does all three steps, plus a refusal if a tunnel is currently up (override with
 `FORCE=1`) and a diff against the checkout afterwards to confirm the copy actually took.
 
 Forgetting this step used to fail silently or confusingly — `catchfree status --stats` answering
