@@ -214,7 +214,8 @@ leave, `USERSTATUS`, `EWONSTATUS`, `USER_EWON_CONNECTION`, `INFO`, `ERROR`, `DEB
 `NONE` for what Talk2M writes itself. Ask `getLogCategoryList` rather than assuming this list — it
 is what the account defines. (`LogAccountCategoryEnum` marks the three `*LOG` categories
 `isBase64Encoded`, but the decompiled constructor drops the flag and nothing in eCatcher decodes a
-log line, so lines appear to be plain text. Unverified.)
+log line, which reads as "lines are plain text". That inference was wrong, and section 6 has what
+the wire actually returned: it is the line written with **no** category that comes back base64.)
 
 `addLogLine` writes one line, immediately and permanently: `Devices/Device.java` and
 `Users/User.java` expose `getLog`, `getLogLines` and `addLogLine` and **nothing that deletes or
@@ -308,11 +309,23 @@ For the NAP/443 case, stunnel wraps it: see `conf\stunnel.conf` + `Talk2MClientS
 | `startAndGetInfoWithSecondStep` login, token, `userCertificate`, `deviceInfos` | **live-verified** with real credentials (`list`, on Windows, 2026-09-04) |
 | `getVpnServerEndPointInfo`, `connectDevice`, routing | **live-verified** (2026-09-04) |
 | OpenVPN tunnel on Linux | **live-verified** — tunnel up, device connected, LAN routed (2026-09-04) |
-| `getLogLines` / `getLogCategoryList` / `addLogLine` | **not verified** — implemented from the SDK interfaces and eCatcher's call sites only. Never called against the account; whether this user's role permits either of them is unknown, and the line format above is read off eCatcher's parser, not off the wire |
+| `getLogLines` / `getLogCategoryList` / `addLogLine` | **live-verified** (2026-09-07) — role 197443 permits all three. A note typed in the GUI arrived, and eCatcher's own lines from the same day read back correctly. See below: the wire format is not what section 4 inferred |
+| The desktop front end, end to end | **live-verified** (2026-09-08) — tunnel opened from `catchfree gui` and used for real work |
 
 The full chain of section 3 has been executed end to end against production Talk2M, from a Linux
 host with no eCatcher and no Windows involved. Not yet exercised: the NAP/stunnel (443) fallback,
 and parallel access to several Ewons (needs one Talk2M user per concurrent device).
+
+**A line written with no category comes back base64-encoded**, which section 4 inferred otherwise
+from eCatcher's parser. Posting `Test` with an empty category list filed it as `INFO` and returned
+`USR197443:DEV2453227:VGVzdA==`. eCatcher's own lines from the same day do carry a category and read
+back as typed, so naming one (`USERLOG`) is the fix — though a post-fix write of ours has not itself
+been read back yet. Undocumented anywhere in the SDK; observed on the account.
+
+Both halves live in `backend.py`: `default_log_category()` never writes category-less, and
+`decode_log_line()` recovers the older lines that already are. That decode is deliberately
+conservative, because an ordinary short word can be base64-alphabet-shaped — it demands structure, a
+clean `validate=True` round trip, and a plausible result before rewriting anything a person wrote.
 
 ## 7. Running the prototype
 
