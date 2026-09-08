@@ -40,12 +40,26 @@ behaviour rather than as code we maintain and test.
 - **Bindings are packaged**: `python3-pyside6.qtwidgets` 6.8.2 and `python3-pyqt6` 6.9.1 in apt.
   Neither installed today.
 
-## PySide6, not PyQt6
+## PyQt6, decided by what actually installs
 
-PyQt6 is GPLv3 or a commercial licence; PySide6 is LGPL and is Qt's own binding. The repository has
-no licence file, so nothing forces the choice today — but PyQt6 would effectively make this GPLv3 the
-moment it is published, and PySide6 would not. The API difference is trivial. Choosing the one that
-does not constrain a decision nobody has taken yet.
+The first answer here was PySide6, for its LGPL licence against PyQt6's GPLv3. That was reversed by
+the machine rather than by argument: this box runs Qt 6.10.2, and apt's `python3-pyside6.*` is built
+for 6.8.2 and depends on `qt6-base-private-abi (= 6.8.2)` — a package with no candidate at all. It
+cannot be installed, and pinning to a *private* ABI means it will break again on the next Qt bump.
+
+`python3-pyqt6` 6.9.1 depends only on the public Qt libraries already present and installs cleanly.
+Verified afterwards: PyQt6 6.9.1 against Qt 6.9.2, `QApplication` constructs, and on the real Wayland
+session `QSystemTrayIcon.isSystemTrayAvailable()` is true.
+
+The licence consequence is real and worth stating rather than burying: **GPLv3 binds this project if
+it is ever published.** There is no `LICENSE` file today, so nothing is decided yet. Switching to
+PySide6 later is mechanical — a handful of import lines and signal spellings — so this is a door left
+ajar, not one closed. Anyone reaching for a licence decision should read this paragraph first.
+
+One convenient consequence: under `QT_QPA_PLATFORM=offscreen`, `isSystemTrayAvailable()` returns
+**false**, while the real session returns true. The "Qt runs but there is no tray" case below is
+therefore reproducible in an automated test on this very machine, rather than being a failure mode
+that can only be reasoned about.
 
 ## Layout
 
