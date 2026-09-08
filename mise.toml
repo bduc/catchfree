@@ -60,6 +60,15 @@ case "$STATE" in
 esac
 
 echo "==> copying $(git rev-parse --short HEAD) to $DEST"
+# Replace the package, do not merge into it. `cp -r` only ever ADDS: a module
+# deleted from the checkout stays behind in the installed tree forever, and a
+# stale one there is worse than a missing one because it still imports. The
+# rename of catchfree/gui to catchfree/web left exactly that behind, and the
+# diff at the end of this task is what caught it.
+#
+# Removing it first is safe while catchfreed is running: the process holds its
+# files by inode, not by path, and it is restarted immediately below anyway.
+sudo rm -rf "$DEST/catchfree"
 sudo cp -r catchfree "$DEST/"
 # Stale bytecode from a previous install can shadow a source file that has
 # since been deleted; never leave it behind.
