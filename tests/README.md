@@ -12,6 +12,21 @@ What is deliberately not covered here, because only production can answer it: th
 transport, the login call and the fault codes still match what HMS serves. `./catchfree.py list`
 is that check.
 
+## The desktop front end
+
+`test_desktop.py` needs no Qt at all: the menu's wording and state rules (`catchfree/desktop/menu.py`),
+the three soft-failure messages, and a subprocess that pushes a `PyQt6`-blocking finder onto
+`sys.meta_path` and then runs the CLI — which is how "works on a bare server" is proved without
+uninstalling anything.
+
+`test_desktop_tray.py` drives a real `QApplication`. It forces `QT_QPA_PLATFORM=offscreen` in
+`setUpModule` and then asserts the platform actually is offscreen, skipping rather than risking a
+tray icon or a window on the reviewer's desktop; it skips whole when PyQt6 is missing. Offscreen is
+not only safe, it is load-bearing: it genuinely reports `isSystemTrayAvailable()` false, so the
+"Qt runs but there is no tray" path is exercised for real on a machine that has a tray. The two
+tests worth reading first are the one asserting the queued signal's slot runs on the GUI thread and
+*not* on the emitting one, and the one asserting Quit never reaches `disconnect()`.
+
 ## The front end
 
 ```bash

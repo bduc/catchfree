@@ -144,6 +144,16 @@ def build_parser():
     # just through its own path rather than main()'s, because it needs a
     # different backend (never DirectBackend) and a different response to a
     # refusal (a login screen, not a parser.error()).
+    gui = sub.add_parser("gui", help="the native desktop front end: a system tray icon")
+    gui.add_argument("--check", action="store_true",
+                     help="report whether the desktop front end can run here "
+                          "(the Qt binding, a display, a system tray) and exit, "
+                          "without opening anything")
+    # Same deal as `web` above: handled by main()'s own early branch, no func.
+    # It additionally must never import anything from catchfree.desktop at
+    # module scope -- see cmd_gui, and the spec's "Missing libraries must fail
+    # softly": `import catchfree.cli` has to succeed on a box with no Qt at
+    # all, and `catchfree --help` has to list `gui` there just the same.
     return parser
 
 
@@ -847,12 +857,16 @@ def cmd_connect(backend, args):
             backend.disconnect()
 
 
-def _resolve_web_backend(args):
+def _resolve_web_backend(args, label="web"):
     """Credentials, then a backend -- shared by the foreground and --daemon
-    paths of `catchfree web`. Returns (backend, account, user, password,
-    error): on success `error` is None; on refusal `backend` is None and
-    `error` is the message (unprefixed, exactly what used to follow
-    "error: " here) describing why.
+    paths of `catchfree web`, and by `catchfree gui`. Returns (backend,
+    account, user, password, error): on success `error` is None; on refusal
+    `backend` is None and `error` is the message (unprefixed, exactly what
+    used to follow "error: " here) describing why.
+
+    `label` only names the subcommand in that refusal. The rule it describes
+    is the same one for both front ends and is not negotiable per caller: a
+    front end never runs as root.
 
     Nothing is printed in here, unlike every other refusal in this file:
     `--daemon` needs to route this same text through a pipe to a process
@@ -903,9 +917,9 @@ def _resolve_web_backend(args):
         return backend, account, user, password, None
     if args.backend == "direct":
         return None, None, None, None, (
-            "the web subcommand never runs as a privileged in-process session.\n"
+            "the %s subcommand never runs as a privileged in-process session.\n"
             "       start the service and use --backend service (the default), or use\n"
-            "       the other subcommands to drive the API directly.")
+            "       the other subcommands to drive the API directly." % label)
     # "auto" or "service" -- both mean "the service, never direct" here.
     probe = service_probe(args.socket)
     if probe == "denied":
@@ -1193,12 +1207,79 @@ def cmd_web_stop(args):
     return 0
 
 
+def cmd_gui(args):
+    """`catchfree gui`: the native desktop front end. -> an exit code.
+
+    Shaped like cmd_web, and for the same reasons -- its own credential
+    resolution, its own backend, its own login, none of main()'s -- with one
+    addition: everything it needs from `catchfree.desktop` is imported HERE,
+    inside the function, never at module scope. `import catchfree.cli` has to
+    keep working on a bare server with no Qt installed, and `catchfree --help`
+    has to keep listing this command there (see the spec's "Missing libraries
+    must fail softly"). catchfree.desktop.qt itself is standard-library only
+    for exactly that reason: importing it proves nothing about whether PyQt6
+    is there, which is what makes it safe to import before finding out.
+
+    The backend is never DirectBackend: a desktop application must not run as
+    root, so `--backend direct` is refused outright rather than quietly
+    downgraded (same shared refusal `web` uses -- see _resolve_web_backend).
+
+    The order below is deliberate. The Qt check comes BEFORE the backend, so
+    someone over SSH on a box with no daemon and no PyQt6 is told about the
+    missing front end -- which is what they asked for -- rather than about a
+    service that would not have helped them.
+    """
+    from .desktop import qt as desktop_qt
+
+    if args.check:
+        return desktop_qt.check(verbose=args.verbose)
+
+    try:
+        front_end = desktop_qt.front_end()
+    except desktop_qt.Unavailable as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return desktop_qt.EXIT_UNAVAILABLE
+
+    backend, account, user, password, error = _resolve_web_backend(args, label="gui")
+    if backend is None:
+        print("error: %s" % error, file=sys.stderr)
+        return 1
+    try:
+        return front_end.run(backend, account=account, user=user, password=password,
+                             sms_code=args.sms_code, send_sms=args.send_sms,
+                             verbose=args.verbose,
+                             web_argv=_web_argv(args))
+    except desktop_qt.Unavailable as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return desktop_qt.EXIT_UNAVAILABLE
+    finally:
+        # Same belt-and-braces as cmd_web's: a clean shutdown already released
+        # this backend through Tray.shutdown() -> Bridge.close(), and both
+        # backends tolerate a second release().
+        backend.release()
+
+
+def _web_argv(args):
+    """The global flags the tray should hand a `catchfree web --daemon` it starts.
+
+    Three, and never more: which socket, which backend, which credentials
+    FILE. The account, the user and above all the password are deliberately
+    absent -- argv is readable by every process this user owns, via ps and
+    /proc -- and they are not needed: the child resolves them itself from that
+    file or from CATCHFREE_*, exactly as a hand-typed `catchfree web` would.
+    """
+    return ["--credentials", args.credentials, "--socket", args.socket,
+            "--backend", args.backend]
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.cmd == "web":
         return cmd_web(args)
+    if args.cmd == "gui":
+        return cmd_gui(args)
 
     stored = load_credentials(args.credentials)
     account, user, password = resolve_credentials(args, stored)

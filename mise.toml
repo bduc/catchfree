@@ -109,3 +109,11 @@ run = "./catchfree.py list"
 [tasks.web]
 description = "Serve the web UI and open a browser (Ctrl-C to stop)"
 run = "./catchfree.py web"
+
+[tasks.gui]
+description = "The desktop tray icon (Ctrl-C to stop). Puts an icon on your panel."
+run = "./catchfree.py gui"
+
+[tasks."gui:check"]
+description = "Whether the desktop front end can run here. Opens nothing."
+run = "./catchfree.py gui --check"

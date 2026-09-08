@@ -186,6 +186,34 @@ shows a blocking screen naming the cause and the fix rather than a generic conne
 `catchfree web --backend fake` opens the same app against canned data, with a permanent "fake data"
 marker in the topbar.
 
+## Desktop front end
+
+`catchfree gui` puts a system tray icon on the panel — the connection's state in one glance, and a
+menu with the current device, its uptime and throughput, Disconnect, a short list of devices to
+connect to, a way into the web UI, and Quit. Like the web UI it is `ServiceBackend`-only and never
+runs privileged; unlike it, it needs a desktop.
+
+```bash
+catchfree gui             # the tray icon
+catchfree gui --check     # report whether it can run here, and exit; opens nothing
+```
+
+It needs PyQt6 (`sudo apt install python3-pyqt6`) — the only third-party dependency this project
+has, used by nothing outside `catchfree/desktop/`. **Its absence is not an error anywhere else**:
+every other subcommand, `catchfree web` included, works on a box with no Qt, no display and no
+desktop packages at all, and `catchfree gui` there prints one line naming what is missing and the
+command that fixes it. `--check` is what to run, and paste, when it will not start:
+
+```
+PyQt6         6.9.1 (Qt 6.9.2)
+display       wayland
+system tray   available
+```
+
+**Quitting the tray never drops a tunnel.** `catchfreed` holds it, so quitting is exactly like
+closing a terminal — the tunnel stays up and `catchfree status` still sees it. Only `disconnect`
+(from the menu, the CLI or the web UI) tears one down.
+
 ## How it works
 
 ```
@@ -223,6 +251,10 @@ is in **[PROTOCOL.md](PROTOCOL.md)**. Read it before changing the client.
 - **NAP/stunnel (443) fallback** for sites where both UDP 1194 and TCP are blocked. eCatcher wraps
   OpenVPN in stunnel there; see `Talk2MClientStunnel.ovpn` and `stunnel.conf` in the eCatcher install.
 - **Multi-device access** in one process (needs one Talk2M user per concurrent device).
+- **The desktop fleet window.** `catchfree gui` is the tray icon only; the sortable, filterable fleet
+  list and the connection card belong in a real window next to it. Until it exists, a session with no
+  system tray has nothing to fall back on and `catchfree gui` refuses there rather than running
+  invisibly — see `catchfree/desktop/qt.py`'s `TRAY_MESSAGE`.
 
 ## Regenerating the decompiled reference
 

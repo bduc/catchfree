@@ -1,0 +1,695 @@
+"""The tray, driven for real against a QApplication.
+
+Everything here runs under QT_QPA_PLATFORM=offscreen, forced in setUpModule
+and then asserted -- a Qt test that quietly fell back to the session's real
+platform would put an icon on the person's panel and, worse, would stop
+testing the thing it exists to test: the offscreen plugin genuinely reports
+`isSystemTrayAvailable()` false, which is how the "Qt runs but there is no
+tray" path gets exercised on a machine that has a perfectly good tray.
+
+Skipped whole when PyQt6 is absent, so the suite still runs on a bare box.
+"""
+
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest import mock
+
+from catchfree.backend import FakeBackend
+from catchfree.bridge import Bridge
+from catchfree.session import Event, State
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+APP = None
+QTimer = None
+Qt = None
+icon_module = None
+qt_module = None
+tray_module = None
+
+
+def setUpModule():
+    """Force the offscreen platform, then build the one QApplication.
+
+    One per process: Qt allows exactly one QApplication, and unittest runs
+    every module in the same interpreter.
+    """
+    global APP, QTimer, Qt, icon_module, qt_module, tray_module
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    try:
+        from PyQt6.QtCore import QTimer as QtTimer
+        from PyQt6.QtCore import Qt as QtNamespace
+    except ImportError:
+        raise unittest.SkipTest("PyQt6 is not installed")
+
+    from catchfree.desktop import icon as icon_mod
+    from catchfree.desktop import qt as qt_mod
+    from catchfree.desktop import tray as tray_mod
+
+    QTimer = QtTimer
+    Qt = QtNamespace
+    icon_module = icon_mod
+    qt_module = qt_mod
+    tray_module = tray_mod
+    APP = qt_mod.application(argv=["catchfree-tests"])
+    if APP.platformName() != "offscreen":
+        raise unittest.SkipTest(
+            "a QApplication already exists on the %r platform; refusing to draw "
+            "on a real desktop" % APP.platformName())
+
+
+class DaemonBackend(FakeBackend):
+    """A fake whose tunnel belongs to someone else, like ServiceBackend's does.
+
+    `owns_tunnel = False` is the flag FakeBackend.release() already keys off
+    (see its docstring): releasing a backend that does not own its tunnel ends
+    nothing. The two guards below are the actual assertion of this file's most
+    important test -- if quitting the tray ever reaches either of them, the
+    test fails loudly rather than subtly.
+    """
+
+    owns_tunnel = False
+
+    def __init__(self, **kwargs):
+        FakeBackend.__init__(self, **kwargs)
+        self.released = 0
+
+    def release(self):
+        self.released += 1
+        FakeBackend.release(self)
+
+    def disconnect(self):
+        raise AssertionError("the tray must never drop a tunnel it does not own")
+
+    def logout(self):
+        raise AssertionError("the tray must never end the session")
+
+
+class TrayTestCase(unittest.TestCase):
+    """Shared plumbing: a real Tray over a real Bridge over a fake backend."""
+
+    def build(self, backend=None, **kwargs):
+        backend = backend if backend is not None else FakeBackend(delay=0)
+        kwargs.setdefault("opener", lambda url: self.opened.append(url))
+        kwargs.setdefault("launcher", lambda: self.launched.append(True))
+        tray = tray_module.build(backend, account="test-account", user="test-user",
+                                 password="test-password", **kwargs)
+        self.addCleanup(tray.shutdown)
+        self.backend = backend
+        return tray
+
+    def setUp(self):
+        self.opened = []
+        self.launched = []
+
+    def settle(self, tray, rounds=2):
+        """Let the worker finish and the GUI thread apply the results."""
+        for _ in range(rounds):
+            self.assertTrue(tray._worker.wait_idle(10.0), "worker did not go idle")
+            APP.processEvents()
+
+    def labels(self, tray):
+        return [action.text() for action in tray._menu.actions()
+                if action.isVisible() and not action.isSeparator()]
+
+
+class MenuFromASnapshotTests(TrayTestCase):
+    def test_an_idle_tray_offers_devices_and_nothing_to_disconnect(self):
+        tray = self.build()
+        tray.request_snapshot()
+        self.settle(tray)
+        labels = self.labels(tray)
+        self.assertEqual(labels[0], "Not connected")
+        self.assertNotIn("Disconnect", labels)
+        self.assertIn("Open catchfree", labels)
+        self.assertIn("Quit", labels)
+        self.assertIn("MACHINE-042", labels)
+        self.assertEqual(tray._state, "idle")
+
+    def test_a_connected_snapshot_names_the_device_and_offers_disconnect(self):
+        tray = self.build()
+        self.backend.connect("LINE-3")
+        tray.request_snapshot()
+        self.settle(tray)
+        labels = self.labels(tray)
+        self.assertEqual(labels[0], "LINE-3")
+        self.assertTrue(labels[1].startswith("up "), labels[1])
+        self.assertIn("Disconnect", labels)
+        self.assertEqual(tray._state, "connected")
+        # The device already connected is not offered again.
+        self.assertNotIn("LINE-3", labels[2:])
+
+    def test_the_tooltip_says_the_same_thing_without_opening_the_menu(self):
+        tray = self.build()
+        self.backend.connect("OVEN-12")
+        tray.request_snapshot()
+        self.settle(tray)
+        self.assertIn("OVEN-12", tray._tray.toolTip())
+
+    def test_an_ampersand_in_a_device_name_does_not_become_a_mnemonic(self):
+        devices = [{"id": 9, "name": "R&D line", "sn": "1904-0099",
+                    "description": "", "lanIp": "10.0.0.1",
+                    "subnetMask": "255.255.255.0", "online": True,
+                    "lastSeenAge": 10, "connectedUsers": [],
+                    "firmware": None,
+                    "firmwareStatus": {"status": None, "statusText": None,
+                                       "securityUpgradeAvailable": None}}]
+        tray = self.build(FakeBackend(delay=0, devices=devices))
+        tray.request_snapshot()
+        self.settle(tray)
+        self.assertIn("R&&D line", [a.text() for a in tray._recent_actions])
+
+    def test_opening_the_menu_speeds_the_poll_up_and_closing_it_slows_it_down(self):
+        tray = self.build()
+        tray._menu_opened()
+        self.assertEqual(tray._timer.interval(), tray_module.POLL_OPEN_MS)
+        tray._menu_closed()
+        self.assertEqual(tray._timer.interval(), tray_module.POLL_CLOSED_MS)
+
+    def test_the_open_menu_recounts_uptime_with_no_round_trip(self):
+        tray = self.build()
+        self.backend.connect("LINE-3")
+        tray.request_snapshot()
+        self.settle(tray)
+        first = self.labels(tray)[1]
+        # Wind the tunnel's start back a minute; a tick must notice without
+        # asking the daemon anything, which is what makes a 1 Hz refresh safe.
+        tray._snapshot["status"]["since"] -= 60
+        with mock.patch.object(tray, "request_snapshot",
+                               side_effect=AssertionError("must not poll")):
+            tray._refresh_menu()
+        second = self.labels(tray)[1]
+        self.assertNotEqual(first, second)
+        self.assertIn("1:0", second)
+
+
+class MenuChangesOnAnEventTests(TrayTestCase):
+    def test_a_failure_event_moves_the_menu_with_no_snapshot_in_between(self):
+        tray = self.build()
+        tray.request_snapshot()
+        self.settle(tray)
+        self.assertEqual(self.labels(tray)[0], "Not connected")
+
+        # Exactly what the daemon pushes, through the real Bridge pump and the
+        # real queued signal -- not a direct call to the slot. Nothing here
+        # calls snapshot(): during a connect the daemon would not answer one,
+        # which is why the tray renders from the event alone.
+        with mock.patch.object(tray, "request_snapshot",
+                               side_effect=AssertionError("must not poll on an event")):
+            tray._bridge._push(Event("tunnel", "fail", "openvpn exited", "code 1"))
+            self._pump_until(lambda: tray._state == "failed")
+        labels = self.labels(tray)
+        self.assertEqual(labels[0], "Connection failed")
+        self.assertEqual(labels[1], "openvpn exited")
+
+    def test_a_fresh_attempt_clears_the_remembered_failure(self):
+        tray = self.build()
+        tray.request_snapshot()
+        self.settle(tray)
+        tray._bridge._push(Event("device", "fail", "the Ewon is offline", ""))
+        self._pump_until(lambda: tray._state == "failed")
+        first_step = tray._bridge.steps()[0]
+        tray._bridge._push(Event(first_step, "start", "asking Talk2M", ""))
+        self._pump_until(lambda: tray._state == "idle")
+        self.assertEqual(self.labels(tray)[0], "Not connected")
+
+    def test_clicking_a_device_connects_it_and_the_icon_follows(self):
+        tray = self.build()
+        tray.request_snapshot()
+        self.settle(tray)
+        row = next(a for a in tray._recent_actions if a.isVisible())
+        name = row.text()
+        row.trigger()
+        APP.processEvents()
+        # Pending: submitted, nothing back yet, and the icon already says so.
+        self.assertEqual(tray._state, "connecting")
+        self.assertEqual(self.labels(tray)[0], "Connecting to %s" % name)
+        self.settle(tray, rounds=3)
+        self.assertEqual(tray._state, "connected")
+        self.assertEqual(self.labels(tray)[0], name)
+        self.assertIn("Disconnect", self.labels(tray))
+
+    def test_disconnect_puts_it_back_and_never_appears_when_idle(self):
+        tray = self.build()
+        self.backend.connect("LINE-3")
+        tray.request_snapshot()
+        self.settle(tray)
+        self.assertIn("Disconnect", self.labels(tray))
+        tray._disconnect()
+        self.settle(tray, rounds=3)
+        self.assertEqual(tray._state, "idle")
+        self.assertNotIn("Disconnect", self.labels(tray))
+
+    def _pump_until(self, predicate, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            APP.processEvents()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("the GUI never reached the expected state")
+
+
+class QuitLeavesTheTunnelAloneTests(TrayTestCase):
+    def test_quit_releases_the_backend_and_never_disconnects_or_logs_out(self):
+        backend = DaemonBackend(delay=0)
+        tray = self.build(backend)
+        backend.connect("LINE-3")
+        tray.request_snapshot()
+        self.settle(tray)
+        self.assertEqual(tray._state, "connected")
+
+        with mock.patch.object(APP, "quit") as quit_called:
+            tray.quit()
+        self.assertTrue(quit_called.called)
+        # DaemonBackend.disconnect and .logout raise AssertionError; getting
+        # here at all is the assertion. The tunnel is still up afterwards.
+        self.assertEqual(backend.released, 1)
+        self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+    def test_shutdown_is_idempotent_and_run_can_call_it_after_quit(self):
+        backend = DaemonBackend(delay=0)
+        tray = self.build(backend)
+        backend.connect("LINE-3")
+        with mock.patch.object(APP, "quit"):
+            tray.quit()
+        tray.shutdown()
+        tray.shutdown()
+        self.assertEqual(backend.released, 1)
+        self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+    def test_the_pump_thread_is_stopped_so_nothing_is_left_running(self):
+        tray = self.build(DaemonBackend(delay=0))
+        pump = tray._bridge._pump
+        with mock.patch.object(APP, "quit"):
+            tray.quit()
+        pump.join(3.0)
+        self.assertFalse(pump.is_alive())
+
+
+class RunUntilQuitTests(unittest.TestCase):
+    """run() end to end: a real event loop, a real Quit, a real teardown.
+
+    `tray_available` is forced True here and nowhere else in this file: the
+    offscreen platform genuinely says no (which is what NoTrayInThisSessionTests
+    is for), and this is the only way to exercise everything on the other side
+    of that gate without a real desktop.
+    """
+
+    def _quit_after(self, trays, delay=50):
+        real_build = tray_module.build
+
+        def capture(*args, **kwargs):
+            tray = real_build(*args, **kwargs)
+            trays.append(tray)
+            quit_action = next(a for a in tray._menu.actions() if a.text() == "Quit")
+            QTimer.singleShot(delay, quit_action.trigger)
+            return tray
+
+        return capture
+
+    def test_the_event_loop_runs_until_quit_and_the_tunnel_is_still_up(self):
+        backend = DaemonBackend(delay=0)
+        backend.login("acme", "ann", "secret")
+        backend.connect("LINE-3")
+        # run() installs a SIGINT handler; put unittest's back afterwards.
+        import signal
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+
+        trays = []
+        with mock.patch.object(qt_module, "tray_available", return_value=True), \
+             mock.patch.object(tray_module, "build", self._quit_after(trays)):
+            code = tray_module.run(backend, account="acme", user="ann",
+                                   password="secret")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(trays), 1)
+        # DaemonBackend.disconnect and .logout raise; reaching here is the test.
+        self.assertEqual(backend.status()["state"], State.CONNECTED)
+        # Bridge._stop_pump clears its own handle once the thread is gone.
+        self.assertIsNone(trays[0]._bridge._pump)
+
+    def test_ctrl_c_quits_the_same_way(self):
+        backend = DaemonBackend(delay=0)
+        backend.login("acme", "ann", "secret")
+        backend.connect("OVEN-12")
+        import signal
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+
+        trays = []
+        real_build = tray_module.build
+
+        def capture(*args, **kwargs):
+            tray = real_build(*args, **kwargs)
+            trays.append(tray)
+            # Straight at this process, the way a terminal's Ctrl-C arrives.
+            # It only takes effect because run() also starts a timer that lets
+            # the interpreter run while Qt's C++ loop is in charge.
+            QTimer.singleShot(50, lambda: os.kill(os.getpid(), signal.SIGINT))
+            return tray
+
+        with mock.patch.object(qt_module, "tray_available", return_value=True), \
+             mock.patch.object(tray_module, "build", capture):
+            code = tray_module.run(backend, account="acme", user="ann",
+                                   password="secret")
+        self.assertEqual(code, 0)
+        self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+
+class ThreadCrossingTests(TrayTestCase):
+    def test_the_widget_touching_slot_runs_on_the_gui_thread_not_the_emitter(self):
+        tray = self.build()
+        gui_thread = threading.get_ident()
+        ran_on = []
+        original = tray._refresh_menu
+
+        def recording():
+            ran_on.append(threading.get_ident())
+            return original()
+
+        tray._refresh_menu = recording
+
+        emitted_on = []
+
+        def emit():
+            emitted_on.append(threading.get_ident())
+            # The exact call Bridge's pump thread makes.
+            tray._relay.post({"step": "tunnel", "status": "ok",
+                              "message": "up", "detail": ""})
+
+        thread = threading.Thread(target=emit)
+        thread.start()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertNotEqual(emitted_on[0], gui_thread)
+
+        # THE PROOF THAT THE CONNECTION IS QUEUED: the emitting thread has
+        # already finished, and the slot has still not run. A direct
+        # connection would have run it inside emit(), on that thread.
+        self.assertEqual(ran_on, [])
+
+        APP.processEvents()
+        self.assertEqual(ran_on, [gui_thread])
+
+    def test_the_worker_result_crosses_the_same_way(self):
+        tray = self.build()
+        gui_thread = threading.get_ident()
+        seen = []
+        tray._worker.done.connect(
+            lambda _tag, _result: seen.append(threading.get_ident()),
+            Qt.ConnectionType.QueuedConnection)
+        ran_on = []
+        tray._worker.submit("probe", lambda: ran_on.append(threading.get_ident()))
+        self.assertTrue(tray._worker.wait_idle(5.0))
+        self.assertNotEqual(ran_on, [gui_thread])
+        APP.processEvents()
+        self.assertEqual(seen, [gui_thread])
+
+    def test_the_connections_are_declared_queued_not_left_to_auto(self):
+        # Read from the source rather than from Qt, which does not expose a
+        # connection's type: the risk this guards against is someone changing
+        # it to AutoConnection, where thread affinity decides per emit.
+        with open(os.path.join(REPO_ROOT, "catchfree", "desktop", "tray.py"),
+                  "r", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("self._relay.event.connect(self._on_event, "
+                      "Qt.ConnectionType.QueuedConnection)", source)
+        self.assertIn("self._worker.done.connect(self._on_worker_done, "
+                      "Qt.ConnectionType.QueuedConnection)", source)
+
+
+class TheCallbackNeverDisturbsThePumpTests(unittest.TestCase):
+    """bridge.py's pump thread ultimately feeds from openvpn's stdout.
+
+    Whatever the GUI does with an event -- take half a second over it, or
+    raise -- must not reach back into that thread. These build the Bridge by
+    hand rather than through tray.build(), because what is under test is the
+    callback itself, not the tray around it.
+    """
+
+    def test_a_slow_gui_thread_never_holds_the_pump_up(self):
+        relay = tray_module.EventRelay()
+        arrived = []
+        relay.event.connect(lambda payload: (time.sleep(0.05), arrived.append(payload)),
+                            Qt.ConnectionType.QueuedConnection)
+
+        posted = []
+
+        def on_event(payload):
+            relay.post(payload)
+            posted.append(payload)
+
+        backend = FakeBackend(delay=0)
+        bridge = Bridge(backend, on_event=on_event)
+        self.addCleanup(bridge.close)
+
+        start = time.monotonic()
+        # _push is the producer entry point the backend's own event thread
+        # calls; going through it is the point, not around it.
+        for index in range(10):
+            bridge._push(Event("log", "start", "line %d" % index, ""))
+        deadline = time.monotonic() + 5.0
+        while len(posted) < 10 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        elapsed = time.monotonic() - start
+
+        self.assertEqual(len(posted), 10)
+        # Ten events at 0.05s of GUI work each is half a second if the emit
+        # blocked on the slot. It must not.
+        self.assertLess(elapsed, 0.25, "the pump waited for the GUI thread")
+        self.assertEqual(arrived, [], "the slot ran without an event loop")
+        APP.processEvents()
+        self.assertEqual(len(arrived), 10)
+
+    def test_a_raising_slot_is_contained_and_the_pump_survives_it(self):
+        backend = FakeBackend(delay=0)
+        relay = tray_module.EventRelay()
+        worker = tray_module.Worker()
+        bridge = Bridge(backend, on_event=relay.post)
+        tray = tray_module.Tray(bridge, relay, worker)
+        self.addCleanup(tray.shutdown)
+
+        boom = mock.Mock(side_effect=RuntimeError("the menu blew up"))
+        tray._refresh_menu = boom
+
+        err = StringIO()
+        with redirect_stderr(err):
+            bridge._push(Event("tunnel", "fail", "openvpn exited", ""))
+            deadline = time.monotonic() + 5.0
+            while not boom.called and time.monotonic() < deadline:
+                APP.processEvents()
+                time.sleep(0.005)
+        self.assertTrue(boom.called)
+        self.assertIn("warning: tray: event", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        # The pump thread is still there, and still delivering.
+        self.assertTrue(bridge._pump.is_alive())
+        seen = []
+        tray._refresh_menu = lambda: seen.append(True)
+        bridge._push(Event("route", "ok", "10.0.0.0/24 via gw", ""))
+        deadline = time.monotonic() + 5.0
+        while not seen and time.monotonic() < deadline:
+            APP.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(seen)
+
+    def test_a_worker_call_that_raises_does_not_kill_the_worker(self):
+        worker = tray_module.Worker()
+        self.addCleanup(worker.stop)
+        results = []
+        worker.done.connect(lambda tag, result: results.append((tag, result)),
+                            Qt.ConnectionType.QueuedConnection)
+        worker.submit("boom", lambda: (_ for _ in ()).throw(ValueError("nope")))
+        worker.submit("fine", lambda: "answer")
+        self.assertTrue(worker.wait_idle(5.0))
+        APP.processEvents()
+        self.assertEqual(len(results), 2)
+        self.assertIsInstance(results[0][1], ValueError)
+        self.assertEqual(results[1], ("fine", "answer"))
+
+
+class OpenTheWebUiTests(TrayTestCase):
+    def test_an_already_running_server_is_reused_never_restarted(self):
+        record = {"origin": "http://127.0.0.1:4242", "token": "tok", "pid": 1}
+        tray = self.build()
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=record):
+            tray._open_web()
+            self.settle(tray)
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.opened, ["http://127.0.0.1:4242/?t=tok"])
+
+    def test_one_is_started_when_there_is_none(self):
+        record = {"origin": "http://127.0.0.1:4243", "token": "t2", "pid": 2}
+        answers = [None, record]
+        tray = self.build()
+        with mock.patch("catchfree.web.urlfile.find_running",
+                        side_effect=lambda: answers.pop(0)):
+            tray._open_web()
+            self.settle(tray)
+        self.assertEqual(self.launched, [True])
+        self.assertEqual(self.opened, ["http://127.0.0.1:4243/?t=t2"])
+
+    def test_a_server_that_will_not_start_says_so_and_opens_nothing(self):
+        tray = self.build()
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
+             mock.patch.object(tray._tray, "showMessage") as notified:
+            tray._open_web()
+            self.settle(tray)
+        self.assertEqual(self.opened, [])
+        self.assertTrue(notified.called)
+
+
+class IconTests(unittest.TestCase):
+    def _pixel(self, pixmap, x, y):
+        return pixmap.toImage().pixelColor(x, y)
+
+    def test_every_state_paints_something(self):
+        for state in ("connected", "connecting", "idle", "failed"):
+            pixmap = icon_module.paint(state, 32, dark=True)
+            self.assertFalse(pixmap.isNull(), state)
+            self.assertEqual(pixmap.width(), 32)
+
+    def test_the_settled_states_are_filled_in_their_palette_colour(self):
+        for state in ("connected", "failed"):
+            for dark in (True, False):
+                pixmap = icon_module.paint(state, 32, dark)
+                # Off the punched bar, and well inside the disc.
+                colour = self._pixel(pixmap, 16, 8)
+                expected = icon_module.state_color(state, dark)
+                self.assertEqual(colour.name(), expected.name(), (state, dark))
+
+    def test_a_failure_is_told_from_a_connection_by_shape_not_only_colour(self):
+        connected = icon_module.paint("connected", 32, dark=True)
+        failed = icon_module.paint("failed", 32, dark=True)
+        self.assertGreater(self._pixel(connected, 16, 16).alpha(), 0)
+        # The bar is punched through, so it reads on a panel of any colour.
+        self.assertEqual(self._pixel(failed, 16, 16).alpha(), 0)
+
+    def test_the_pending_and_absent_states_are_hollow(self):
+        for state in ("connecting", "idle"):
+            pixmap = icon_module.paint(state, 32, dark=True)
+            self.assertEqual(self._pixel(pixmap, 16, 16).alpha(), 0, state)
+
+    def test_the_two_palettes_are_the_web_uis_own(self):
+        self.assertEqual(icon_module.DARK["connected"], "#4cc38a")
+        self.assertEqual(icon_module.DARK["connecting"], "#e0a13a")
+        self.assertEqual(icon_module.DARK["failed"], "#e5615a")
+        self.assertEqual(icon_module.LIGHT["connected"], "#1a7f52")
+        self.assertEqual(icon_module.LIGHT["connecting"], "#8a5a05")
+        self.assertEqual(icon_module.LIGHT["failed"], "#c33a33")
+
+    def test_the_palette_follows_the_session_and_the_two_differ(self):
+        self.assertNotEqual(icon_module.state_color("connected", True).name(),
+                            icon_module.state_color("connected", False).name())
+        # The offscreen platform's palette is a light one, and is_dark says so
+        # without needing a colour scheme the plugin does not report.
+        self.assertFalse(icon_module.is_dark(APP))
+
+    def test_an_unknown_state_is_grey_rather_than_an_exception(self):
+        self.assertEqual(icon_module.state_color("nonsense", True).name(),
+                         icon_module.state_color("idle", True).name())
+
+    def test_the_icon_carries_every_size_a_panel_might_ask_for(self):
+        result = icon_module.icon("connected", dark=True)
+        for size in icon_module.SIZES:
+            self.assertFalse(result.pixmap(size, size).isNull(), size)
+
+
+class NoTrayInThisSessionTests(unittest.TestCase):
+    """Mode 3, against a platform that genuinely has no tray."""
+
+    def test_the_offscreen_platform_really_does_report_no_tray(self):
+        self.assertEqual(APP.platformName(), "offscreen")
+        self.assertFalse(qt_module.tray_available())
+
+    def test_run_refuses_rather_than_sitting_there_invisible(self):
+        backend = FakeBackend(delay=0)
+        with self.assertRaises(qt_module.Unavailable) as caught:
+            tray_module.run(backend)
+        self.assertEqual(caught.exception.reason, qt_module.REASON_TRAY)
+        self.assertIn("catchfree web", str(caught.exception))
+
+    def test_the_command_says_so_once_and_exits_one(self):
+        from catchfree import cli
+
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("no system tray", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_check_reports_binding_display_and_tray(self):
+        out = StringIO()
+        code = qt_module.check(out=out)
+        text = out.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("PyQt6", text)
+        self.assertIn("display       offscreen", text)
+        self.assertIn("system tray   not available", text)
+        self.assertIn("catchfree web", text)
+
+
+class QtCannotStartTests(unittest.TestCase):
+    """Mode 2, in a child process, because Qt's answer to it is abort().
+
+    A platform plugin that will not load is a qFatal: no Python exception, a
+    core dump and exit 134. The guard in qt.py turns that into one line and an
+    ordinary exit status, and the only way to prove it is to let it happen.
+    """
+
+    def _run(self, platform):
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = platform
+        return subprocess.run(
+            [sys.executable, "-c",
+             "from catchfree.desktop import qt; qt.application(); print('started')"],
+            cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+
+    def test_a_missing_platform_plugin_exits_cleanly_with_advice(self):
+        done = self._run("no-such-platform")
+        # A clean status, not signal 6 (returncode -6, or 134 through a shell),
+        # which is what an uncaught qFatal gives.
+        self.assertEqual(done.returncode, qt_module.EXIT_UNAVAILABLE,
+                         "expected a clean exit, got %r" % done.returncode)
+        self.assertIn("no platform plugin would load", done.stderr)
+        self.assertIn("catchfree web", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertNotIn("started", done.stdout)
+
+    def test_it_does_not_claim_there_is_no_display_when_there_is_one(self):
+        # The environment check already passed here -- DISPLAY/WAYLAND_DISPLAY
+        # are set in this session -- so this is a plugin problem, and saying
+        # "there is no display" would send someone after the wrong thing.
+        done = self._run("no-such-platform")
+        self.assertNotIn("there is no display", done.stderr)
+
+    def test_qts_own_four_line_diagnostic_does_not_reach_the_user(self):
+        done = self._run("no-such-platform")
+        self.assertNotIn("Reinstalling the application may fix this problem",
+                         done.stderr)
+        # One quoted line of Qt's own words is kept, because it names the
+        # plugin that failed and nothing else here can.
+        self.assertIn("Qt said:", done.stderr)
+
+    def test_the_same_happens_through_the_command_itself(self):
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "no-such-platform"
+        done = subprocess.run(
+            [sys.executable, "-m", "catchfree", "--credentials", "/nonexistent",
+             "--backend", "fake", "gui"],
+            cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("catchfree web", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

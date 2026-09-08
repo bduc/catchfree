@@ -86,6 +86,20 @@ Verified the hard way; do not re-derive:
    `service.check_skew`/`describe_skew` — and prints a `warning:` naming what is missing and the fix
    rather than the raw symptom; the web UI shows the same fact as a band under its topbar. Trust that
    warning before re-deriving the theory this trap records.
+10. **A Qt platform-plugin failure does not raise — it aborts.** `QApplication([])` with no usable
+    plugin calls `qFatal()`: a four-line diagnostic naming nothing actionable, then `abort()` —
+    SIGABRT, exit 134, a core dump, and **no Python exception to catch**. Verified here with
+    `QT_QPA_PLATFORM=no-such-platform` and with `DISPLAY`/`WAYLAND_DISPLAY` unset. `try:` around the
+    construction is therefore worthless. `catchfree/desktop/qt.py` handles it twice: an environment
+    check before Qt is ever asked (the SSH case), and a `qInstallMessageHandler` that intercepts the
+    fatal message and leaves through `os._exit(1)` before the abort. Do not "simplify" either away.
+11. **Never run anything Qt without `QT_QPA_PLATFORM=offscreen`.** `DISPLAY` and `WAYLAND_DISPLAY`
+    are set in this repo's shell, and a stray `QSystemTrayIcon.show()` or `QWidget.show()` puts a
+    real icon or window on the user's desktop. `tests/test_desktop_tray.py` forces it in
+    `setUpModule` and then *asserts* `platformName() == "offscreen"`, skipping rather than drawing.
+    Offscreen is also useful rather than merely safe: it genuinely reports
+    `isSystemTrayAvailable()` false, which is how the no-tray path is tested on a machine with a
+    perfectly good tray.
 
 ## Layout
 
@@ -108,6 +122,10 @@ Verified the hard way; do not re-derive:
 | `catchfree/web/server.py` | the loopback HTTP server that exposes `Bridge` to the browser, and the security model around it |
 | `catchfree/web/urlfile.py` | where a running `catchfree web --daemon` publishes itself |
 | `catchfree/web/assets/` | `index.html`, `style.css`, `app.js` — no build step, no npm |
+| `catchfree/desktop/qt.py` | the ONLY door into the Qt front end: the three soft-failure modes, `--check`. Stdlib-only at module scope — every PyQt6 import is inside a function |
+| `catchfree/desktop/menu.py` | what the tray's menu *says*, decided without Qt: the four icon states, the headline, uptime/throughput, the recent list. Stdlib only |
+| `catchfree/desktop/icon.py` | the tray icon, painted with `QPainter` — no PNGs. Follows the session's colour scheme, so the palette is `style.css`'s two blocks |
+| `catchfree/desktop/tray.py` | `QSystemTrayIcon`, its menu, and the two thread crossings (`EventRelay`, `Worker`) |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |
 | `PROTOCOL.md` | protocol map, call sequence, fault codes, verification status |
@@ -122,12 +140,21 @@ from a Windows eCatcher install.
 
 ## Conventions
 
-- Python 3.9+. Standard library only, everywhere, with no exceptions left.
+- Python 3.9+. Standard library only everywhere except `catchfree/desktop/`, which is the one
+  dependency boundary and the next bullet.
 - One package, not one file. `catchfree/` holds the client; `catchfree.py` is the executable
   entry point. The privileged process stays standard-library only and ships as readable
-  source — no third-party code runs as root. **Nothing in `catchfree/` imports a third-party
-  package**, the web UI included: it is `http.server` and the user's own browser, so the CLI, the
-  daemon and the web UI all ship as a single stdlib zipapp.
+  source — no third-party code runs as root. **The only third-party import in the tree is PyQt6
+  inside `catchfree/desktop/`**: the CLI, the daemon and the web UI stay stdlib-only and ship as a
+  single zipapp, and `import catchfree.cli` must keep working on a box with no Qt at all.
+  `tests/test_desktop.py` enforces both halves — an import scan over `catchfree/`, and a subprocess
+  that blocks `PyQt6` in `sys.meta_path` and then runs the CLI.
+- **The desktop front end fails softly, in three distinct modes**, and this is a requirement rather
+  than a nicety (see the spec). No PyQt6 → name the apt package. Qt cannot start → point at
+  `catchfree web`, which needs no display. No system tray → say so; today that is fatal because the
+  tray *is* the front end, and it stops being fatal the moment the fleet window lands. Every one
+  ends in one short line and a non-zero exit; **no traceback ever reaches the user**.
+  `catchfree gui --check` reports all three without opening anything.
 - **The web UI installs nothing.** `catchfree web` binds a loopback port, prints a URL carrying a
   one-time token, and opens the user's browser at it. No venv, no system package, no `--check`.
   `--no-browser` prints the URL and waits, which is also how you drive it over an SSH-forwarded port
@@ -153,6 +180,14 @@ planning, fault translation, the connect state machine, dump redaction — plus 
 security model, endpoint by endpoint (`tests/test_web_server.py`). It never calls Talk2M. Live calls
 are still the only proof the protocol matches, so run `list` after touching transport or login.
 
+The desktop front end is split across two files for the same reason its package is:
+`tests/test_desktop.py` runs with no Qt at all (the menu's wording and state rules, the three
+soft-failure messages, and the subprocess that blocks `PyQt6` outright), and
+`tests/test_desktop_tray.py` drives a real `QApplication` under `offscreen` — the queued signal
+proved to run its slot on the GUI thread and not the emitter's, a slow or raising slot proved not to
+reach Bridge's pump thread, and Quit proved not to disconnect. It skips whole when PyQt6 is absent,
+so the suite still runs on a bare box.
+
 `tests/js/` is the web layer's own suite: `tests/js/dom.js` is a hand-cut DOM (no npm, no jsdom, no
 `package.json`) and `harness.js` runs the real `index.html` + `app.js` in a `node:vm` context, with a
 fake clock and a transport whose `/api/snapshot` can be held open — which is how the daemon really
@@ -170,9 +205,19 @@ python3 -m catchfree --backend fake web --no-browser        # prints http://127.
 chromium --headless=new --user-data-dir=$(mktemp -d) --dump-dom "$URL"
 ```
 
+Reviewing the tray means running it — and running it means it appears on the user's real panel, so
+ask before you do. Everything that can be reviewed headlessly is in the suite; what cannot be is the
+icon against a live Plasma panel in both colour schemes, the menu's typography, and left-click
+behaviour on Wayland.
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m catchfree --backend fake gui --check   # safe, opens nothing
+```
+
 `CATCHFREE_BACKEND=fake` runs any command against canned data, with no account and no network.
 
 ## Open work
 
-See "Not built yet" in README: stunnel/443 fallback, multi-device sessions. Also outstanding and
-non-technical: getting HMS's written OK for third-party client use.
+See "Not built yet" in README: stunnel/443 fallback, multi-device sessions, and the desktop fleet
+window (`catchfree gui` is the tray only). Also outstanding and non-technical: getting HMS's written
+OK for third-party client use.

@@ -1,0 +1,442 @@
+"""The desktop front end's decisions, tested without Qt.
+
+Everything in here runs on a machine with no PyQt6 at all, which is the point:
+`catchfree.desktop.menu` and `catchfree.desktop.qt` are standard-library only,
+and the three soft-failure paths have to be provable without uninstalling
+anything. The half that genuinely needs a QApplication lives in
+tests/test_desktop_tray.py.
+"""
+
+import io
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+from catchfree import cli
+from catchfree.desktop import menu, qt
+from catchfree.session import State
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def snapshot(state=State.IDLE, status=None, stats=None, fleet=()):
+    """A Bridge.snapshot()-shaped dict with only the keys the tray reads."""
+    return {"state": state, "status": status, "stats": stats, "fleet": list(fleet)}
+
+
+class TrayStateTests(unittest.TestCase):
+    def test_the_four_states_and_nothing_else(self):
+        self.assertEqual(menu.TRAY_STATES,
+                         ("connected", "connecting", "idle", "failed"))
+
+    def test_idle_with_nothing_behind_it_is_idle(self):
+        self.assertEqual(menu.tray_state(None), menu.IDLE)
+        self.assertEqual(menu.tray_state(snapshot()), menu.IDLE)
+
+    def test_a_live_tunnel_is_connected(self):
+        self.assertEqual(menu.tray_state(snapshot(State.CONNECTED)), menu.CONNECTED)
+
+    def test_disconnecting_looks_like_connecting_not_like_a_fifth_state(self):
+        self.assertEqual(menu.tray_state(snapshot(State.DISCONNECTING)), menu.CONNECTING)
+
+    def test_a_submitted_connect_shows_before_the_daemon_has_answered(self):
+        # The snapshot still says idle -- the daemon has not been asked yet --
+        # and this is the one second someone is actually watching the icon.
+        self.assertEqual(menu.tray_state(snapshot(), pending="LINE-3"), menu.CONNECTING)
+
+    def test_a_failure_only_counts_once_the_session_is_back_in_idle(self):
+        fail = {"step": "tunnel", "status": "fail", "message": "no route"}
+        self.assertEqual(menu.tray_state(snapshot(), fail), menu.FAILED)
+        # Still unwinding: the state machine's own word is the truer one.
+        self.assertEqual(menu.tray_state(snapshot(State.DISCONNECTING), fail),
+                         menu.CONNECTING)
+
+
+class HeadlineTests(unittest.TestCase):
+    def test_idle_says_so_and_offers_no_second_line(self):
+        title, detail = menu.headline(snapshot(), menu.IDLE)
+        self.assertEqual(title, "Not connected")
+        self.assertEqual(detail, "")
+
+    def test_connected_names_the_device_and_shows_uptime_and_throughput(self):
+        state = snapshot(State.CONNECTED,
+                         status={"device": {"id": 3, "name": "LINE-3"},
+                                 "since": 1000.0, "conflict": None},
+                         stats={"rxRate": 2560, "txRate": 700})
+        title, detail = menu.headline(state, menu.CONNECTED, now=1000.0 + 3725)
+        self.assertEqual(title, "LINE-3")
+        self.assertIn("up 1:02:05", detail)
+        self.assertIn("in 2.5 KiB/s", detail)
+        self.assertIn("out 700 B/s", detail)
+
+    def test_a_route_conflict_is_named_but_stays_a_connection(self):
+        state = snapshot(State.CONNECTED,
+                         status={"device": {"name": "DRYER-2"}, "since": 1000.0,
+                                 "conflict": "192.168.1.0/24"},
+                         stats={})
+        title, detail = menu.headline(state, menu.CONNECTED, now=1000.0)
+        self.assertEqual(title, "DRYER-2")
+        self.assertIn("192.168.1.0/24 routed by host", detail)
+
+    def test_connecting_names_the_device_the_click_asked_for(self):
+        title, _detail = menu.headline(snapshot(), menu.CONNECTING,
+                                       pending_name="OVEN-12")
+        self.assertEqual(title, "Connecting to OVEN-12")
+
+    def test_a_connected_status_with_no_device_never_borrows_the_pending_name(self):
+        state = snapshot(State.CONNECTED, status={"device": None, "since": None})
+        title, _detail = menu.headline(state, menu.CONNECTED, pending_name="OVEN-12")
+        self.assertEqual(title, "Connected")
+
+    def test_disconnecting_says_disconnecting(self):
+        state = snapshot(State.DISCONNECTING, status={"device": {"name": "PUMP-7"}})
+        title, _detail = menu.headline(state, menu.CONNECTING)
+        self.assertEqual(title, "Disconnecting PUMP-7")
+
+    def test_a_failure_shows_the_event_that_explains_it(self):
+        fail = {"step": "device", "status": "fail", "message": "the Ewon is offline"}
+        title, detail = menu.headline(snapshot(), menu.FAILED, fail)
+        self.assertEqual(title, "Connection failed")
+        self.assertEqual(detail, "the Ewon is offline")
+
+
+class UptimeTests(unittest.TestCase):
+    def test_under_an_hour_drops_the_hours(self):
+        self.assertEqual(menu.uptime_text(1000.0, now=1000.0 + 125), "2:05")
+
+    def test_over_an_hour_keeps_them(self):
+        self.assertEqual(menu.uptime_text(1000.0, now=1000.0 + 3725), "1:02:05")
+
+    def test_an_unknown_since_is_a_dash_never_a_zero(self):
+        self.assertEqual(menu.uptime_text(None), menu.DASH)
+        self.assertEqual(menu.uptime_text(""), menu.DASH)
+        self.assertEqual(menu.uptime_text("not a time"), menu.DASH)
+
+    def test_a_clock_that_stepped_backwards_reads_zero_not_a_negative(self):
+        self.assertEqual(menu.uptime_text(2000.0, now=1000.0), "0:00")
+
+
+class ThroughputTests(unittest.TestCase):
+    def test_a_first_sample_with_no_rate_yet_is_a_dash(self):
+        self.assertEqual(menu.throughput_text({"rxRate": None, "txRate": None}),
+                         "in -  out -")
+
+    def test_totals_render_through_the_cli_formatter(self):
+        self.assertEqual(menu.traffic_text({"rxBytes": 1536, "txBytes": None}),
+                         "1.5 KiB in / - out")
+
+
+class CanDisconnectTests(unittest.TestCase):
+    def test_idle_offers_nothing_to_disconnect(self):
+        self.assertFalse(menu.can_disconnect(snapshot()))
+        self.assertFalse(menu.can_disconnect(None))
+
+    def test_every_other_state_does(self):
+        for state in (State.CONNECTING, State.CONNECTED, State.DISCONNECTING):
+            self.assertTrue(menu.can_disconnect(snapshot(state)), state)
+
+
+class RecentDevicesTests(unittest.TestCase):
+    FLEET = [
+        {"id": 1, "name": "MACHINE-042", "status": "online",
+         "lastSeen": "2026-09-07T10:00:00"},
+        {"id": 2, "name": "PUMP-7", "status": "offline", "lastSeen": None},
+        {"id": 3, "name": "LINE-3", "status": "online",
+         "lastSeen": "2026-09-07T12:00:00"},
+        {"id": 4, "name": "OVEN-12", "status": "online", "lastSeen": None},
+    ]
+
+    def test_what_this_tray_connected_to_comes_first_in_that_order(self):
+        rows = menu.recent_devices(self.FLEET, recent_ids=["4", "1"])
+        self.assertEqual([r["name"] for r in rows][:2], ["OVEN-12", "MACHINE-042"])
+
+    def test_the_rest_is_filled_with_online_devices_most_recently_seen_first(self):
+        rows = menu.recent_devices(self.FLEET, recent_ids=[])
+        self.assertEqual([r["name"] for r in rows],
+                         ["LINE-3", "MACHINE-042", "OVEN-12"])
+
+    def test_an_offline_device_is_never_offered(self):
+        rows = menu.recent_devices(self.FLEET, recent_ids=[])
+        self.assertNotIn("PUMP-7", [r["name"] for r in rows])
+
+    def test_a_remembered_device_is_offered_even_when_it_is_offline_now(self):
+        # It is what someone asked for last time; whether Talk2M currently
+        # calls it online is the connect attempt's business, not the menu's.
+        rows = menu.recent_devices(self.FLEET, recent_ids=["2"])
+        self.assertEqual(rows[0]["name"], "PUMP-7")
+
+    def test_the_connected_device_is_not_offered_a_second_time(self):
+        rows = menu.recent_devices(self.FLEET, recent_ids=["3"], exclude=3)
+        self.assertNotIn("LINE-3", [r["name"] for r in rows])
+
+    def test_nothing_is_listed_twice(self):
+        rows = menu.recent_devices(self.FLEET, recent_ids=["3", "3", "1"])
+        names = [r["name"] for r in rows]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_the_list_stays_short(self):
+        fleet = [{"id": i, "name": "SITE-%03d" % i, "status": "online",
+                  "lastSeen": "2026-09-07T10:00:00"} for i in range(50)]
+        self.assertEqual(len(menu.recent_devices(fleet)), menu.RECENT_LIMIT)
+
+    def test_a_remembered_id_no_longer_in_the_fleet_is_dropped(self):
+        rows = menu.recent_devices(self.FLEET, recent_ids=["999"])
+        self.assertNotIn("999", [str(r["id"]) for r in rows])
+
+    def test_an_empty_fleet_is_an_empty_list_not_a_crash(self):
+        self.assertEqual(menu.recent_devices([], recent_ids=["1"]), [])
+        self.assertEqual(menu.recent_devices(None), [])
+
+
+class SoftFailureMode1Tests(unittest.TestCase):
+    """PyQt6 is not installed."""
+
+    def test_load_raises_unavailable_with_the_install_command(self):
+        with mock.patch.object(qt, "_import_qt",
+                               side_effect=ImportError("No module named 'PyQt6'")):
+            with self.assertRaises(qt.Unavailable) as caught:
+                qt.load()
+        self.assertEqual(caught.exception.reason, qt.REASON_BINDING)
+        self.assertIn("PyQt6 is not installed", str(caught.exception))
+        self.assertIn("sudo apt install python3-pyqt6", str(caught.exception))
+
+    def test_the_import_error_is_not_chained_into_a_traceback(self):
+        # `raise ... from None`: no __cause__, and the implicit context
+        # suppressed, so an unhandled one would not print "During handling of
+        # the above exception, another exception occurred" and two stacks.
+        with mock.patch.object(qt, "_import_qt", side_effect=ImportError("boom")):
+            with self.assertRaises(qt.Unavailable) as caught:
+                qt.load()
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_the_command_exits_non_zero_with_one_line_and_no_traceback(self):
+        with mock.patch.object(qt, "_import_qt", side_effect=ImportError("nope")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("PyQt6 is not installed", err.getvalue())
+        self.assertIn("sudo apt install python3-pyqt6", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_check_reports_it_and_exits_one(self):
+        out = io.StringIO()
+        with mock.patch.object(qt, "_import_qt", side_effect=ImportError("nope")):
+            code = qt.check(out=out)
+        self.assertEqual(code, 1)
+        self.assertIn("PyQt6         not installed", out.getvalue())
+        self.assertIn("sudo apt install python3-pyqt6", out.getvalue())
+
+
+class SoftFailureMode2Tests(unittest.TestCase):
+    """PyQt6 is installed but Qt has nothing to draw on."""
+
+    def test_no_display_at_all_is_detected_before_qt_is_asked(self):
+        with mock.patch.dict(os.environ, clear=False) as _env:
+            for name in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+                os.environ.pop(name, None)
+            self.assertTrue(qt.display_missing())
+
+    def test_a_display_is_enough(self):
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
+            os.environ.pop("QT_QPA_PLATFORM", None)
+            self.assertFalse(qt.display_missing())
+
+    def test_an_explicit_platform_is_trusted_over_the_environment(self):
+        with mock.patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}, clear=False):
+            os.environ.pop("DISPLAY", None)
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            self.assertFalse(qt.display_missing())
+
+    def test_front_end_refuses_before_importing_anything_qt_shaped(self):
+        with mock.patch.object(qt, "load", return_value=None), \
+             mock.patch.object(qt, "display_missing", return_value=True):
+            with self.assertRaises(qt.Unavailable) as caught:
+                qt.front_end()
+        self.assertEqual(caught.exception.reason, qt.REASON_DISPLAY)
+
+    def test_the_advice_for_no_display_is_the_browser_ui(self):
+        with mock.patch.object(qt, "display_missing", return_value=True), \
+             mock.patch.object(qt, "load", return_value=None), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("there is no display", err.getvalue())
+        self.assertIn("catchfree web", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+
+class SoftFailureMode3Tests(unittest.TestCase):
+    """Qt starts, but there is no system tray.
+
+    Exercised for real against the offscreen platform in
+    tests/test_desktop_tray.py, which is the point of that plugin here: it
+    genuinely reports no tray. This half only checks the wording and the exit
+    code, which needs no Qt.
+    """
+
+    def test_the_message_names_the_missing_piece_and_the_way_out(self):
+        self.assertIn("no system tray", qt.TRAY_MESSAGE)
+        self.assertIn("catchfree web", qt.TRAY_MESSAGE)
+
+    def test_the_command_turns_it_into_one_line_and_a_non_zero_exit(self):
+        fake_front_end = mock.Mock()
+        fake_front_end.run.side_effect = qt.Unavailable(qt.REASON_TRAY, qt.TRAY_MESSAGE)
+        with mock.patch.object(qt, "front_end", return_value=fake_front_end), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("no system tray", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+
+class CommandWiringTests(unittest.TestCase):
+    def test_help_lists_gui_alongside_web(self):
+        parser = cli.build_parser()
+        with io.StringIO() as buffer:
+            parser.print_help(buffer)
+            text = buffer.getvalue()
+        self.assertIn("gui", text)
+        self.assertIn("web", text)
+
+    def test_check_is_a_flag_on_gui(self):
+        args = cli.build_parser().parse_args(["gui", "--check"])
+        self.assertEqual(args.cmd, "gui")
+        self.assertTrue(args.check)
+
+    def test_a_desktop_app_never_runs_as_root(self):
+        # --backend direct is an in-process, privileged session. The same
+        # refusal `web` gets, named for this subcommand.
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "direct", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("gui subcommand never runs as a privileged", err.getvalue())
+
+    def test_web_keeps_its_own_wording_for_the_same_refusal(self):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "direct", "web"])
+        self.assertEqual(code, 1)
+        self.assertIn("web subcommand never runs as a privileged", err.getvalue())
+
+    def test_the_qt_check_happens_before_the_backend_is_resolved(self):
+        # Someone over SSH on a box with neither the daemon nor PyQt6 must be
+        # told about the front end they asked for, not about a service that
+        # would not have helped.
+        with mock.patch.object(qt, "_import_qt", side_effect=ImportError("nope")), \
+             mock.patch.object(cli, "_resolve_web_backend",
+                               side_effect=AssertionError("must not be reached")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("PyQt6", err.getvalue())
+
+    def test_the_flags_handed_to_a_web_daemon_carry_no_credentials(self):
+        args = cli.build_parser().parse_args(
+            ["--credentials", "/tmp/creds.json", "--socket", "/tmp/sock",
+             "--backend", "fake", "--account", "acme", "--user", "ann",
+             "--password", "hunter2", "gui"])
+        argv = cli._web_argv(args)
+        self.assertEqual(argv, ["--credentials", "/tmp/creds.json",
+                                "--socket", "/tmp/sock", "--backend", "fake"])
+        self.assertNotIn("hunter2", " ".join(argv))
+        self.assertNotIn("ann", " ".join(argv))
+        self.assertNotIn("acme", " ".join(argv))
+
+
+class NoThirdPartyImportTests(unittest.TestCase):
+    """`import catchfree.cli` must succeed with no Qt installed anywhere."""
+
+    def _run(self, body):
+        script = (
+            "import sys\n"
+            "class Blocker:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'PyQt6' or name.startswith('PyQt6.'):\n"
+            "            raise ImportError(\"No module named 'PyQt6'\")\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, Blocker())\n"
+        ) + body
+        return subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT,
+                              capture_output=True, text=True, timeout=120)
+
+    def test_the_cli_imports_and_still_lists_gui(self):
+        done = self._run(
+            "from catchfree import cli\n"
+            "assert 'PyQt6' not in sys.modules\n"
+            "import io\n"
+            "buffer = io.StringIO()\n"
+            "cli.build_parser().print_help(buffer)\n"
+            "assert 'gui' in buffer.getvalue()\n"
+            "print('ok')\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ok", done.stdout)
+
+    def test_the_stdlib_only_desktop_modules_import_too(self):
+        done = self._run(
+            "from catchfree.desktop import qt, menu\n"
+            "assert 'PyQt6' not in sys.modules\n"
+            "print(qt.binding_version())\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("None", done.stdout)
+
+    def test_gui_refuses_with_a_message_and_no_traceback(self):
+        done = self._run(
+            "from catchfree import cli\n"
+            "sys.exit(cli.main(['--credentials', '/nonexistent', "
+            "'--backend', 'fake', 'gui']))\n")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("PyQt6 is not installed", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_gui_check_reports_it_and_exits_one(self):
+        done = self._run(
+            "from catchfree import cli\n"
+            "sys.exit(cli.main(['--credentials', '/nonexistent', 'gui', '--check']))\n")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("not installed", done.stdout)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_every_other_subcommand_is_unaffected(self):
+        done = self._run(
+            "from catchfree import cli\n"
+            "sys.exit(cli.main(['--credentials', '/nonexistent', '--account', 'a', "
+            "'--user', 'u', '--password', 'p', '--backend', 'fake', 'list']))\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("MACHINE-042", done.stdout)
+
+    def test_no_module_outside_the_desktop_package_imports_pyqt(self):
+        # Prose about PyQt6 is fine and there is plenty of it -- an import
+        # statement is what would break a bare server, so that is what this
+        # looks for.
+        offenders = []
+        for root, dirs, files in os.walk(os.path.join(REPO_ROOT, "catchfree")):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                if os.path.basename(os.path.dirname(path)) == "desktop":
+                    continue
+                with open(path, "r", encoding="utf-8") as handle:
+                    for number, line in enumerate(handle, 1):
+                        stripped = line.strip()
+                        if stripped.startswith(("import PyQt6", "from PyQt6")):
+                            offenders.append("%s:%d" % (path, number))
+        self.assertEqual(offenders, [])
+
+    def test_the_only_pyqt_imports_at_module_scope_are_tray_and_icon(self):
+        # qt.py is the door everything else goes through, so it must stay
+        # importable with no Qt: its own PyQt6 imports live inside functions.
+        for name in ("__init__.py", "qt.py", "menu.py"):
+            path = os.path.join(REPO_ROOT, "catchfree", "desktop", name)
+            with open(path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.startswith(("import PyQt6", "from PyQt6")):
+                        self.fail("%s imports PyQt6 at module scope" % name)
+
+
+if __name__ == "__main__":
+    unittest.main()
