@@ -1105,8 +1105,20 @@ body[data-surface="main"] #main {
 .row[data-status="approval"] .dot { background: transparent; border-color: var(--warn); }
 .row[data-status="disabled"] .dot { background: var(--text-dim); border-color: var(--text-dim); }
 .row[data-status="unknown"] .dot { border-style: dashed; }
-/* offline: no override -- the base hollow, solid-border grey above is
- * exactly the quiet "not reachable now" reading it should have. */
+
+/* Offline draws NOTHING. A fleet is mostly online or offline, and across 280
+ * rows a green disc against blank space is read at a glance where green
+ * against grey rings is a thing to compare. The rarer states keep a mark for
+ * the same reason: something in that column means look closer.
+ *
+ * Hidden with visibility, not display: the dot is a grid cell and the column
+ * is a fixed track (--w-dot), so removing the box would be fine here but the
+ * habit is wrong -- an empty cell must still occupy its cell. Nothing is lost
+ * for a screen reader either way: the status is in the row's accessible name
+ * (rowLabel in app.js), never in the dot alone, which is what made the
+ * offline/disabled/unknown collapse a real defect when they were all one
+ * grey ring. */
+.row[data-status="offline"] .dot { visibility: hidden; }
 
 /* Exactly one of these exists at a time (see renderFleet's own comment): the
  * inline detail a row click reveals. Sits inside the same <li>, under the
