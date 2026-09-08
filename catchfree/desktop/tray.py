@@ -56,6 +56,7 @@ from ..web import urlfile
 from . import fleet as fleet_module
 from . import icon as icon_module
 from . import menu as menu_module
+from . import note as note_module
 from . import qt as qt_module
 from . import window as window_module
 
@@ -224,6 +225,8 @@ class Tray(QObject):
                   state; app.js derives it the same way, from the same events)
       _pending    a connect has been submitted and nothing has come back yet
       _recent     device ids this front end has connected to, most recent first
+      _note_dialog   the open disconnect-note dialog, or None -- see
+                     _open_note_prompt and note.py's own header
 
     THE FLEET WINDOW SHARES ALL OF IT. `window.py` holds no Bridge, no worker
     and no session; it renders what `apply_snapshot`/`apply_event` hand it and
@@ -268,6 +271,26 @@ class Tray(QObject):
         self._window = None
         self._window_visible = False
         self._menu_open = False
+
+        # The disconnect note (CLAUDE.md's one write, addLogLine). See
+        # _open_note_prompt/_note_save/_note_skip/_apply_note_result.
+        # _disconnect_device is captured out of the status BEFORE a
+        # disconnect() is even submitted (see disconnect_device) -- a moment
+        # later the session is idle and there is nothing left to name, the
+        # same reason cli.py's cmd_disconnect captures it first. _note_dialog
+        # is the one open prompt, if any; _note_device_id is which device it
+        # belongs to; _note_categories is the account's own list
+        # (Bridge.log_categories()), asked for once and cached, never
+        # invented; _note_saving_dialog is set only while a write submitted
+        # by that dialog is in flight, so a reply that lands after the dialog
+        # was skipped or superseded has something to check itself against
+        # (mirrors app.js's saveNote() comparing ui.notePrompt against its own
+        # local `prompt`).
+        self._disconnect_device = None
+        self._note_dialog = None
+        self._note_device_id = None
+        self._note_categories = None
+        self._note_saving_dialog = None
 
         self._tray = QSystemTrayIcon(self)
         self._menu = QMenu()
@@ -383,6 +406,12 @@ class Tray(QObject):
         if self._closed:
             return
         self._closed = True
+        # Before the window and the worker: a note dialog left on screen past
+        # shutdown would be a stray top-level widget with nothing left running
+        # behind it, and closing it this way writes nothing (see
+        # _discard_note_prompt) -- Quit must not turn an unfinished note into
+        # a write nobody asked for.
+        _guard("shutdown.note", self._discard_note_prompt)
         _guard("shutdown.timer", self._timer.stop)
         _guard("shutdown.tray", self._tray.hide)
         if self._window is not None:
@@ -563,12 +592,26 @@ class Tray(QObject):
         self._remember(device_id)
         self._pending = name or str(device_id)
         self._last_fail = None
+        # Starting a new attempt is "navigating away" from whatever the last
+        # disconnect offered a note for -- see app.js's requestConnect() for
+        # the same rule. Discarded, not saved: identical to Skip.
+        self._discard_note_prompt()
         if self._window is not None:
             self._window.set_error(None)
         self._refresh_menu()
         self._worker.submit("connect", lambda: self._bridge.connect(device_id))
 
     def disconnect_device(self):
+        # Captured BEFORE the teardown, exactly like cli.py's cmd_disconnect:
+        # once disconnect() returns (on the worker thread, asynchronously) the
+        # session is idle and status.device is gone, so this is the only
+        # moment left that still knows which device a note would belong to.
+        # Read from the last snapshot this tray actually has -- the same
+        # status the Disconnect action itself was offered from, since it is
+        # only ever visible/enabled while connected.
+        status = (self._snapshot or {}).get("status") or {}
+        device = status.get("device")
+        self._disconnect_device = dict(device) if device else None
         self._worker.submit("disconnect", self._bridge.disconnect)
 
     def _remember(self, device_id):
@@ -684,8 +727,9 @@ class Tray(QObject):
                     # -- see _on_event for why the first event must not do it.
                     self._pending = None
             elif tag in ("connect", "disconnect"):
-                if isinstance(result, dict) and not result.get("ok"):
-                    error = result.get("error") or {}
+                ok = isinstance(result, dict) and bool(result.get("ok"))
+                if not ok:
+                    error = (result.get("error") if isinstance(result, dict) else None) or {}
                     self._notify(error)
                     if self._window is not None:
                         # The same refusal, in the window as well as in a
@@ -695,9 +739,37 @@ class Tray(QObject):
                         self._window.set_error(error)
                 elif self._window is not None:
                     self._window.set_error(None)
+                if tag == "disconnect":
+                    # Consumed here regardless of ok -- a refused disconnect
+                    # leaves nothing to offer a note for either, and the value
+                    # must not linger for whatever disconnect happens next.
+                    device = self._disconnect_device
+                    self._disconnect_device = None
+                    if ok:
+                        # Never for a refusal: CLAUDE.md is explicit that this
+                        # write must never look automatic, and a prompt after
+                        # a failure would read as exactly that. The tunnel is
+                        # already down by the time this can even run, so a
+                        # failure INSIDE the note (see _apply_note_result) can
+                        # never be mistaken for a failed disconnect either.
+                        self._open_note_prompt(device)
                 # The state the daemon is in now is worth one call, whichever
                 # way it went.
                 self.request_snapshot()
+            elif tag == "note-categories":
+                if isinstance(result, dict) and result.get("ok"):
+                    self._note_categories = list(result.get("categories") or [])
+                    if self._note_dialog is not None:
+                        self._note_dialog.set_categories(self._note_categories)
+            elif tag == "note-write":
+                dialog = self._note_saving_dialog
+                self._note_saving_dialog = None
+                # Stale unless this is still the prompt it was submitted for --
+                # skipped, or superseded by a fresh connect, while the write
+                # was in flight. Mirrors app.js's saveNote() comparing
+                # ui.notePrompt against the `prompt` it captured locally.
+                if dialog is not None and dialog is self._note_dialog:
+                    self._apply_note_result(dialog, result)
             elif tag == "open" and isinstance(result, str) and result:
                 # A string here is the one thing _open_web_blocking returns on
                 # failure; an exception falls through to the warning below.
@@ -707,6 +779,119 @@ class Tray(QObject):
             self._refresh_menu()
         except Exception as exc:                  # noqa: BLE001 - deliberate
             _warn("worker-done", exc)
+
+    # -- the disconnect note: CLAUDE.md's one write (Device.addLogLine)
+    #
+    # Every path here mirrors app.js's own openNotePrompt/noteForm/saveNote/
+    # skipNote -- see note.py's module header for the settled rules. Nothing
+    # below fires from a render, a poll, or a timer: the dialog only ever
+    # opens from a successful disconnect (_on_worker_done, above) and the
+    # write only ever happens from NoteDialog.save_requested, which only ever
+    # fires from a person clicking Save with the button enabled.
+
+    def _open_note_prompt(self, device):
+        """Offer the note dialog for `device`, ON THE GUI THREAD.
+
+        `device` is whatever disconnect_device() captured out of the status
+        BEFORE the teardown. None -- nothing was captured, or the disconnect
+        was a no-op the daemon reported with no device at all -- means there
+        is nothing to write a note against, so nothing opens; the same rule
+        cli.py's cmd_disconnect already applies to its own --note.
+        """
+        device_id = device.get("id") if device else None
+        if device_id is None:
+            return
+        # A leftover from an earlier disconnect, if the daemon somehow answers
+        # two in a row without anyone touching the first prompt -- discarded,
+        # never carried over onto a different device's write.
+        self._discard_note_prompt()
+        dialog = note_module.NoteDialog(device.get("name") or "")
+        self._note_dialog = dialog
+        self._note_device_id = device_id
+        dialog.save_requested.connect(
+            lambda message, category: _guard(
+                "note-save", self._note_save, dialog, message, category))
+        dialog.skip_requested.connect(
+            lambda: _guard("note-skip", self._note_skip, dialog))
+        # Ctrl+Q must work from this dialog too -- see note.py's own comment
+        # on why the window's WindowShortcut does not reach a separate
+        # top-level widget.
+        dialog.quit_requested.connect(lambda: _guard("note-quit", self.quit))
+        if self._note_categories is not None:
+            dialog.set_categories(self._note_categories)   # already known
+        else:
+            self._worker.submit("note-categories", self._bridge.log_categories)
+        # Parentless and explicitly raised -- see note.py's class docstring
+        # for why this does not try to raise the fleet window first. Works
+        # the same way whether that window is open, hidden, or was never
+        # built (with_window=False, as every bare-tray test here uses).
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _note_skip(self, dialog):
+        """Skip, Escape, or the dialog's own close button. Writes nothing."""
+        if dialog is not self._note_dialog:
+            return   # already discarded by a fresh connect, or superseded
+        self._note_dialog = None
+        self._note_device_id = None
+
+    def _discard_note_prompt(self):
+        """Close whatever note prompt is open, writing nothing. Idempotent.
+
+        `self._note_dialog` is cleared BEFORE close() so the reject() that
+        close() triggers (see NoteDialog.reject) finds nothing left to act
+        on in _note_skip -- one discard, not two.
+        """
+        dialog = self._note_dialog
+        self._note_dialog = None
+        self._note_device_id = None
+        if dialog is not None:
+            dialog.close()
+
+    def _note_save(self, dialog, message, category):
+        """Save clicked. The only path that calls Bridge.add_device_log."""
+        if dialog is not self._note_dialog:
+            return   # a stale signal from a dialog already discarded
+        dialog.set_pending(True)
+        dialog.set_error(None)
+        device_id = self._note_device_id
+        categories = [category] if category else []
+        self._note_saving_dialog = dialog
+        self._worker.submit(
+            "note-write",
+            lambda: self._bridge.add_device_log(device_id, message, categories))
+
+    def _apply_note_result(self, dialog, result):
+        """A note write's outcome, ON THE GUI THREAD. Mirrors app.js's saveNote().
+
+        Never touches connect/disconnect state: whatever this says, the
+        tunnel is already down, and nothing here calls request_snapshot() or
+        _notify() -- a failed note must not read as a failed disconnect.
+        """
+        dialog.set_pending(False)
+        if isinstance(result, dict) and result.get("ok"):
+            if (result.get("result") or {}).get("written"):
+                self._note_dialog = None
+                self._note_device_id = None
+                # accept(), not close(): close() -> reject() -> skip_requested,
+                # which would misreport a successful save as a discard. accept()
+                # just hides it.
+                dialog.accept()
+                return
+            # bridge.py's own answer for a message it decided was blank after
+            # all -- Save was already inert for that case client-side, but
+            # reaching this means it happened anyway.
+            dialog.set_error("The message was empty.")
+            return
+        if isinstance(result, dict):
+            error = result.get("error") or {}
+            dialog.set_error(error.get("message") or "Could not save the note.")
+            return
+        # Worker.done carries the exception itself as `result` when the
+        # submitted call raised (see Worker's own docstring) -- the generic
+        # `if isinstance(result, Exception): _warn(...)` below still logs it.
+        dialog.set_error("Could not reach the catchfree service.")
 
     def _notify(self, error):
         """Show a refusal as a desktop notification. Never a dialog.

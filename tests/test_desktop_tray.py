@@ -24,6 +24,7 @@ from unittest import mock
 
 from catchfree.backend import FakeBackend
 from catchfree.bridge import Bridge
+from catchfree.errors import Talk2MError
 from catchfree.session import Event, State
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +33,10 @@ APP = None
 QTimer = None
 Qt = None
 QSystemTrayIcon = None
+QTest = None
+QKeySequence = None
 icon_module = None
+note_module = None
 qt_module = None
 tray_module = None
 CONFIG_HOME = None
@@ -45,25 +49,31 @@ def setUpModule():
     One per process: Qt allows exactly one QApplication, and unittest runs
     every module in the same interpreter.
     """
-    global APP, QTimer, Qt, QSystemTrayIcon
-    global icon_module, qt_module, tray_module
+    global APP, QTimer, Qt, QSystemTrayIcon, QTest, QKeySequence
+    global icon_module, note_module, qt_module, tray_module
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     try:
         from PyQt6.QtCore import QTimer as QtTimer
         from PyQt6.QtCore import Qt as QtNamespace
+        from PyQt6.QtGui import QKeySequence as QtKeySequence
+        from PyQt6.QtTest import QTest as QtTest
         from PyQt6.QtWidgets import QSystemTrayIcon as QtTrayIcon
     except ImportError:
         raise unittest.SkipTest("PyQt6 is not installed")
 
     from catchfree.desktop import icon as icon_mod
+    from catchfree.desktop import note as note_mod
     from catchfree.desktop import qt as qt_mod
     from catchfree.desktop import tray as tray_mod
 
     QTimer = QtTimer
     Qt = QtNamespace
     QSystemTrayIcon = QtTrayIcon
+    QTest = QtTest
+    QKeySequence = QtKeySequence
     icon_module = icon_mod
+    note_module = note_mod
     qt_module = qt_mod
     tray_module = tray_mod
     APP = qt_mod.application(argv=["catchfree-tests"])
@@ -1015,3 +1025,191 @@ class LeftClickOpensTests(TrayTestCase):
         tray = self.build()
         self.assertTrue(tray._tray.receivers(tray._tray.activated) > 0,
                         "nothing is connected to activated")
+
+
+class DisconnectNoteTests(TrayTestCase):
+    """CLAUDE.md's one write (Device.addLogLine), offered after a successful
+    disconnect. Both places a disconnect can be started -- the tray menu's own
+    Disconnect action, and the fleet window's Disconnect button -- fall
+    through to the same Tray.disconnect_device(), so both are exercised here
+    rather than only one standing in for the other.
+    """
+
+    def _connect_and_disconnect(self, tray, trigger):
+        self.backend.connect("LINE-3")
+        tray.request_snapshot()
+        self.settle(tray)
+        status = self.backend.status()
+        device_id = status["device"]["id"]
+        device_name = status["device"]["name"]
+        trigger()
+        self.settle(tray, rounds=3)
+        return device_id, device_name
+
+    def test_disconnecting_from_the_tray_menu_prompts_for_a_note(self):
+        tray = self.build()
+        device_id, device_name = self._connect_and_disconnect(
+            tray, tray._disconnect_action.trigger)
+        self.assertIsNotNone(tray._note_dialog)
+        self.assertEqual(tray._note_device_id, device_id)
+        self.assertIn(device_name, tray._note_dialog._device_name)
+
+    def test_disconnecting_from_the_fleet_window_prompts_for_a_note(self):
+        tray = self.build(with_window=True)
+        device_id, _name = self._connect_and_disconnect(
+            tray, self.window._disconnect_button.click)
+        self.assertIsNotNone(tray._note_dialog)
+        self.assertEqual(tray._note_device_id, device_id)
+
+    def test_skip_writes_nothing(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        with mock.patch.object(self.backend, "add_device_log",
+                               wraps=self.backend.add_device_log) as spy:
+            dialog._message.setPlainText("swapped the fuse")
+            dialog._skip_button.click()
+            self.settle(tray)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(tray._note_dialog)
+
+    def test_escape_writes_nothing(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        with mock.patch.object(self.backend, "add_device_log",
+                               wraps=self.backend.add_device_log) as spy:
+            dialog._message.setPlainText("swapped the fuse")
+            QTest.keyClick(dialog, Qt.Key.Key_Escape)
+            self.settle(tray)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(tray._note_dialog)
+
+    def test_closing_the_dialog_writes_nothing(self):
+        # The titlebar close button and plain .close() both route through
+        # QDialog's own reject(), exactly like Escape -- see note.py.
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        with mock.patch.object(self.backend, "add_device_log",
+                               wraps=self.backend.add_device_log) as spy:
+            dialog._message.setPlainText("swapped the fuse")
+            dialog.close()
+            self.settle(tray)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(tray._note_dialog)
+
+    def test_whitespace_writes_nothing_and_save_stays_disabled(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        dialog._message.setPlainText("   \n\t  ")
+        APP.processEvents()
+        self.assertFalse(dialog._save_button.isEnabled())
+        with mock.patch.object(self.backend, "add_device_log",
+                               wraps=self.backend.add_device_log) as spy:
+            dialog._on_save()   # defence in depth, bypassing the disabled button
+            self.settle(tray)
+        self.assertEqual(spy.call_count, 0)
+
+    def test_a_successful_save_writes_exactly_once_with_the_right_device_and_category(self):
+        tray = self.build()
+        device_id, _name = self._connect_and_disconnect(
+            tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        self.assertGreater(dialog._category.count(), 1, "categories never loaded")
+        dialog._message.setPlainText("swapped the PLC battery")
+        index = dialog._category.findData("OPERATORLOG")
+        self.assertGreaterEqual(index, 0)
+        dialog._category.setCurrentIndex(index)
+        with mock.patch.object(self.backend, "add_device_log",
+                               wraps=self.backend.add_device_log) as spy:
+            self.assertTrue(dialog._save_button.isEnabled())
+            dialog._save_button.click()
+            self.settle(tray, rounds=3)
+        self.assertEqual(spy.call_count, 1)
+        args, kwargs = spy.call_args
+        self.assertEqual(args[0], device_id)
+        self.assertEqual(args[1], "swapped the PLC battery")
+        self.assertEqual(kwargs.get("categories"), ["OPERATORLOG"])
+        self.assertIsNone(tray._note_dialog)
+        written = "\n".join(self.backend.device_log(device_id)["lines"])
+        self.assertIn("swapped the PLC battery", written)
+
+    def test_a_failed_write_keeps_the_text_and_never_reads_as_a_failed_disconnect(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        self.assertEqual(tray._state, "idle")
+        dialog._message.setPlainText("swapped the fuse")
+        with mock.patch.object(self.backend, "add_device_log",
+                               side_effect=Talk2MError("could not reach Talk2M")):
+            dialog._save_button.click()
+            self.settle(tray, rounds=3)
+        self.assertIsNotNone(tray._note_dialog, "the dialog must not close on a failed write")
+        self.assertTrue(dialog._error.isVisible())
+        self.assertIn("could not reach Talk2M", dialog._error.text())
+        # The typed text is never discarded because a write failed.
+        self.assertEqual(dialog._message.toPlainText(), "swapped the fuse")
+        # And Save is ready to try again -- not retried automatically, but not
+        # locked out either.
+        self.assertTrue(dialog._save_button.isEnabled())
+        # A failed note must never read as a failed disconnect: the tunnel is
+        # already down, and the tray's own state must not move to "failed".
+        self.assertEqual(tray._state, "idle")
+        self.assertEqual(self.backend.status()["state"], State.IDLE)
+
+    def test_the_prompt_appears_even_when_the_fleet_window_is_hidden(self):
+        tray = self.build(with_window=True)
+        self.assertFalse(self.window.isVisible())
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        self.assertIsNotNone(tray._note_dialog)
+        self.assertTrue(tray._note_dialog.isVisible())
+        self.assertFalse(self.window.isVisible(),
+                         "the note prompt must not force the fleet window open")
+
+    def test_starting_a_new_connect_discards_an_open_prompt(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        self.assertIsNotNone(tray._note_dialog)
+        with mock.patch.object(self.backend, "add_device_log",
+                               wraps=self.backend.add_device_log) as spy:
+            row = next(a for a in tray._recent_actions if a.isVisible())
+            row.trigger()
+            self.settle(tray, rounds=3)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(tray._note_dialog)
+
+    def test_a_refused_disconnect_offers_no_prompt_at_all(self):
+        tray = self.build()
+        self.backend.connect("LINE-3")
+        tray.request_snapshot()
+        self.settle(tray)
+        with mock.patch.object(self.backend, "disconnect",
+                               side_effect=Talk2MError("busy")):
+            tray.disconnect_device()
+            self.settle(tray, rounds=3)
+        self.assertIsNone(tray._note_dialog)
+
+    def test_ctrl_q_still_quits_while_the_dialog_has_focus(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        with mock.patch.object(APP, "quit") as quit_called:
+            QTest.keySequence(dialog, QKeySequence.StandardKey.Quit)
+            self.settle(tray)
+        self.assertTrue(quit_called.called)
+
+    def test_the_dialog_grabs_to_a_picture(self):
+        tray = self.build()
+        self._connect_and_disconnect(tray, tray._disconnect_action.trigger)
+        dialog = tray._note_dialog
+        dialog.resize(420, 320)
+        APP.processEvents()
+        pixmap = dialog.grab()
+        self.assertFalse(pixmap.isNull())
+        directory = tempfile.mkdtemp(prefix="catchfree-note-shot-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "note.png")
+        self.assertTrue(pixmap.save(path))
+        self.assertGreater(os.path.getsize(path), 500)
