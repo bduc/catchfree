@@ -427,9 +427,21 @@ class FleetWindow(QWidget):
         browser.clicked.connect(self.browser_requested.emit)
         row.addWidget(browser)
 
-        self._quit_button = QPushButton("Quit", self)
-        self._quit_button.clicked.connect(self.quit_requested.emit)
-        row.addWidget(self._quit_button)
+        # Quit lives on the tray icon, not in here. A panel application is
+        # quit from its panel icon; a Quit button in the window invites
+        # someone to end the whole application when all they wanted was to
+        # put the window away, and closing already does that.
+        #
+        # The exception is mode 3, where Qt runs but this session has no
+        # system tray: there is then no icon to quit from, and a window with
+        # no way out is the "unquittable" state the spec forbids. That is the
+        # same condition as _hide_on_close being false, so the two cannot
+        # drift apart.
+        self._quit_button = None
+        if not self._hide_on_close:
+            self._quit_button = QPushButton("Quit", self)
+            self._quit_button.clicked.connect(self.quit_requested.emit)
+            row.addWidget(self._quit_button)
         return row
 
     def _build_shortcuts(self):

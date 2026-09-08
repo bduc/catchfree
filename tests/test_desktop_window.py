@@ -43,6 +43,9 @@ PREVIOUS_CONFIG_HOME = None
 # five rows and unusable with 280 is a table nobody has actually tested.
 FLEET_SIZE = 280
 
+# The five connect steps, from the state machine rather than a copy.
+from catchfree.session import STEPS as SESSION_STEPS
+
 
 def setUpModule():
     global APP, Qt, QSystemTrayIcon
@@ -820,13 +823,47 @@ class ClosingIsNotQuittingTests(WindowTestCase):
         self.tray.request_snapshot()
         self.settle()
         with mock.patch.object(APP, "quit") as app_quit:
-            self.window._quit_button.click()
+            # The signal both Quit paths use. Not the button: with a tray
+            # there is no button, because quitting a panel application is the
+            # panel icon's job -- see WhereQuitLivesTests below.
+            self.window.quit_requested.emit()
             APP.processEvents()
         self.assertTrue(app_quit.called)
         # DaemonBackend.disconnect and .logout raise AssertionError; getting
         # here at all is the assertion. The tunnel is still up.
         self.assertEqual(backend.released, 1)
         self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+
+class WhereQuitLivesTests(WindowTestCase):
+    """Quit belongs to the tray icon, except when there is no tray icon.
+
+    A Quit button in the window invites someone to end the whole application
+    when all they wanted was to put the window away -- and closing already
+    does that. The exception is mode 3, Qt running on a session with no
+    system tray: there is no icon to quit from, and a window with no way out
+    is the "unquittable" state the spec forbids.
+    """
+
+    def test_no_quit_button_when_there_is_a_tray(self):
+        self.build()
+        self.assertIsNone(self.window._quit_button)
+        labels = [b.text() for b in self.window.findChildren(window_module.QPushButton)]
+        self.assertNotIn("Quit", labels)
+
+    def test_a_quit_button_when_there_is_no_tray(self):
+        window = window_module.FleetWindow(steps=SESSION_STEPS, hide_on_close=False)
+        self.addCleanup(window.deleteLater)
+        labels = [b.text() for b in window.findChildren(window_module.QPushButton)]
+        self.assertIn("Quit", labels, "mode 3 would leave the app unquittable")
+
+    def test_the_two_conditions_cannot_drift_apart(self):
+        # The button's presence and "closing quits" are the same question --
+        # is this window the only surface? -- so they read the same flag.
+        window = window_module.FleetWindow(steps=SESSION_STEPS, hide_on_close=False)
+        self.addCleanup(window.deleteLater)
+        self.assertIsNotNone(window._quit_button)
+        self.assertFalse(window._hide_on_close)
 
 
 class RecentDevicesArePersistedTests(WindowTestCase):
