@@ -95,6 +95,20 @@ def _restore_env(name, value):
         os.environ[name] = value
 
 
+def _preserve_signals(test_case):
+    """Put back whatever SIGINT/SIGTERM/SIGUSR1 were before a test that calls
+    tray_module.run() -- _wire_signals installs all three unconditionally
+    (see that function's own docstring), so every test that reaches it needs
+    to restore all three, not just SIGINT the way tests here did before
+    SIGTERM/SIGUSR1 existed.
+    """
+    import signal
+    for name in ("SIGINT", "SIGTERM", "SIGUSR1"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            test_case.addCleanup(signal.signal, sig, signal.getsignal(sig))
+
+
 class DaemonBackend(FakeBackend):
     """A fake whose tunnel belongs to someone else, like ServiceBackend's does.
 
@@ -370,7 +384,7 @@ class RunUntilQuitTests(unittest.TestCase):
         backend.connect("LINE-3")
         # run() installs a SIGINT handler; put unittest's back afterwards.
         import signal
-        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        _preserve_signals(self)
 
         trays = []
         with mock.patch.object(qt_module, "tray_available", return_value=True), \
@@ -389,7 +403,7 @@ class RunUntilQuitTests(unittest.TestCase):
         backend.login("acme", "ann", "secret")
         backend.connect("OVEN-12")
         import signal
-        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        _preserve_signals(self)
 
         trays = []
         real_build = tray_module.build
@@ -409,6 +423,94 @@ class RunUntilQuitTests(unittest.TestCase):
                                    password="secret")
         self.assertEqual(code, 0)
         self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+    def test_sigterm_quits_the_same_way(self):
+        # `catchfree gui --stop`, from another terminal, is a SIGTERM at this
+        # process -- see cli.py's cmd_gui_stop. Same mechanism as Ctrl-C
+        # (_wire_signals wires both to Tray.quit()), so this only has to prove
+        # SIGTERM specifically reaches it.
+        backend = DaemonBackend(delay=0)
+        backend.login("acme", "ann", "secret")
+        backend.connect("OVEN-12")
+        import signal
+        _preserve_signals(self)
+
+        real_build = tray_module.build
+
+        def capture(*args, **kwargs):
+            tray, window = real_build(*args, **kwargs)
+            QTimer.singleShot(50, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            return tray, window
+
+        with mock.patch.object(qt_module, "tray_available", return_value=True), \
+             mock.patch.object(tray_module, "build", capture):
+            code = tray_module.run(backend, account="acme", user="ann",
+                                   password="secret")
+        self.assertEqual(code, 0)
+        self.assertEqual(backend.status()["state"], State.CONNECTED)
+
+    def test_sigusr1_raises_the_window_without_quitting(self):
+        # `catchfree gui --open`, from another terminal, is a SIGUSR1 at this
+        # process -- see cli.py's cmd_gui_open. The window is checked for
+        # visibility from a second timer INSIDE the still-running event loop,
+        # not after run() returns: by then Tray.shutdown() has already hidden
+        # it again, which would make this pass for the wrong reason.
+        backend = DaemonBackend(delay=0)
+        backend.login("acme", "ann", "secret")
+        import signal
+        _preserve_signals(self)
+
+        windows = []
+        observed = []
+        real_build = tray_module.build
+
+        def capture(*args, **kwargs):
+            tray, window = real_build(*args, **kwargs)
+            windows.append(window)
+            self.assertFalse(window.isVisible())
+            QTimer.singleShot(50, lambda: os.kill(os.getpid(), signal.SIGUSR1))
+            QTimer.singleShot(200, lambda: observed.append(window.isVisible()))
+            QTimer.singleShot(250, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            return tray, window
+
+        with mock.patch.object(qt_module, "tray_available", return_value=True), \
+             mock.patch.object(tray_module, "build", capture):
+            code = tray_module.run(backend, account="acme", user="ann",
+                                   password="secret")
+        self.assertEqual(code, 0)
+        self.assertEqual(observed, [True], "SIGUSR1 did not raise the window")
+
+    def test_ready_is_called_with_the_tray_before_the_event_loop_blocks(self):
+        # This is cli.py's hook for publishing the pid (--foreground) or
+        # reporting readiness down a pipe (the background default) -- see
+        # cmd_gui_foreground/_gui_child. It has to run after the icon/window
+        # are up and the signal handlers are wired (a caller publishing a pid
+        # must never race the handler that is supposed to answer a signal
+        # sent to it), and it must not block run() from returning once quit
+        # actually happens.
+        backend = DaemonBackend(delay=0)
+        backend.login("acme", "ann", "secret")
+        _preserve_signals(self)
+
+        seen = {}
+        real_build = tray_module.build
+
+        def capture(*args, **kwargs):
+            tray, window = real_build(*args, **kwargs)
+            QTimer.singleShot(50, tray.quit)
+            return tray, window
+
+        def ready(tray):
+            seen["tray"] = tray
+            seen["quit_still_pending"] = not tray._closed
+
+        with mock.patch.object(qt_module, "tray_available", return_value=True), \
+             mock.patch.object(tray_module, "build", capture):
+            code = tray_module.run(backend, account="acme", user="ann",
+                                   password="secret", ready=ready)
+        self.assertEqual(code, 0)
+        self.assertIn("tray", seen)
+        self.assertTrue(seen["quit_still_pending"])
 
 
 class ThreadCrossingTests(TrayTestCase):
@@ -674,7 +776,7 @@ class NoTrayInThisSessionTests(unittest.TestCase):
     def test_run_opens_the_window_instead_of_refusing(self):
         import signal
 
-        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        _preserve_signals(self)
         backend = DaemonBackend(delay=0)
         backend.login("acme", "ann", "secret")
         seen = {}
@@ -786,7 +888,28 @@ class LeftClickOpensTests(TrayTestCase):
     browser. `Open catchfree` on the menu still opens the browser, which is
     what tray.py's own comment said should happen the moment there was a
     window to raise.
+
+    find_running is stubbed for every test here, as it is in OpenTheWebUiTests
+    above. Without it these read $XDG_RUNTIME_DIR/catchfree/web.json -- the
+    record of the RUNNING SERVER BELONGING TO WHOEVER IS AT THIS MACHINE. That
+    is not hypothetical: these tests passed for an afternoon because they found
+    the developer's own live `catchfree web --daemon`, and a concurrent agent
+    reported the resulting flakiness as a mystery collision. On a machine with
+    no server running the same path falls through to the launcher and would
+    start a real one from a unit test.
+
+    The rule, so it is not re-learned: a test must never be able to see, or act
+    on, a server the developer is actually using.
     """
+
+    RECORD = {"origin": "http://127.0.0.1:4244", "token": "tok", "pid": 1}
+
+    def setUp(self):
+        TrayTestCase.setUp(self)
+        patcher = mock.patch("catchfree.web.urlfile.find_running",
+                             return_value=self.RECORD)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_left_click_raises_the_window_and_opens_no_browser(self):
         # Emitted on the signal, not by calling the handler: the bug this

@@ -9,8 +9,11 @@ tests/test_desktop_tray.py.
 
 import io
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -20,6 +23,35 @@ from catchfree.desktop import menu, qt
 from catchfree.session import State
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_RUNTIME_DIR = None
+_PREVIOUS_XDG_RUNTIME_DIR = None
+
+
+def setUpModule():
+    """Point XDG_RUNTIME_DIR at a throwaway tempdir for the whole file.
+
+    Several tests below call cli.main([..., "gui"]) for real, past the point
+    where cmd_gui asks catchfree.web.urlfile.find_running_gui() whether a gui
+    is already running -- that call is genuinely unmocked in most of them,
+    the same way test_cli.py's WebSubcommandTests needs an isolated
+    XDG_RUNTIME_DIR for the equivalent web check (see that file's own
+    setUp). Without this, these tests would read -- and race -- whatever
+    real `catchfree gui` a person running this suite happens to have up.
+    """
+    global _RUNTIME_DIR, _PREVIOUS_XDG_RUNTIME_DIR
+    _RUNTIME_DIR = tempfile.mkdtemp(prefix="catchfree-desktop-cli-tests-")
+    _PREVIOUS_XDG_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR")
+    os.environ["XDG_RUNTIME_DIR"] = _RUNTIME_DIR
+
+
+def tearDownModule():
+    if _PREVIOUS_XDG_RUNTIME_DIR is None:
+        os.environ.pop("XDG_RUNTIME_DIR", None)
+    else:
+        os.environ["XDG_RUNTIME_DIR"] = _PREVIOUS_XDG_RUNTIME_DIR
+    if _RUNTIME_DIR:
+        shutil.rmtree(_RUNTIME_DIR, ignore_errors=True)
 
 
 def snapshot(state=State.IDLE, status=None, stats=None, fleet=()):
@@ -332,13 +364,216 @@ class SoftFailureMode3Tests(unittest.TestCase):
         # cmd_gui must not turn a missing tray into an exit code of its own:
         # whatever front_end.run() returns is the answer, and mode 3 returns
         # the event loop's own 0.
+        #
+        # --foreground: without it, this would be the no-flags-at-all default,
+        # which forks for real (see cmd_gui_background) -- fine against a real
+        # Qt front end, wrong against `fake_front_end`, a Mock that never
+        # invokes the `ready` callback the child relies on to report success.
+        # The real fork path is exercised end to end, with a real subprocess,
+        # in tests/test_gui_daemon.py; this one stays a same-process unit test
+        # by taking the attached shape, exactly as WebSubcommandTests does for
+        # `web` (see that class's own _argv docstring).
         fake_front_end = mock.Mock()
         fake_front_end.run.return_value = 0
         with mock.patch.object(qt, "front_end", return_value=fake_front_end), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake",
+                             "gui", "--foreground"])
         self.assertEqual(code, 0)
         self.assertTrue(fake_front_end.run.called)
+
+
+class GuiDaemonModeTests(unittest.TestCase):
+    """The default (backgrounded)/--foreground/--open/--stop wiring for
+    `catchfree gui`, mirroring test_cli.py's WebDaemonModeTests for `web`.
+
+    Real fork()/setsid()/SIGTERM/SIGUSR1 against a real subprocess (and a
+    real, offscreen QApplication) is covered end to end in
+    tests/test_gui_daemon.py; this class checks cmd_gui's own logic --
+    refusals, messages, what talks to what -- without ever actually forking.
+    qt.front_end is mocked to return a stand-in module wherever a test needs
+    to get past the Qt-availability check (the same technique
+    SoftFailureMode3Tests uses above), so every test here runs on a bare box
+    with no PyQt6 at all, exactly like the rest of this file -- unlike
+    test_a_desktop_app_never_runs_as_root above, which predates this task and
+    happens to only need Qt to get as far as the backend refusal it is
+    actually testing.
+    """
+
+    def _fake_front_end(self):
+        front_end = mock.Mock()
+        front_end.run.return_value = 0
+        return front_end
+
+    def test_the_three_flags_are_registered_and_default_to_false(self):
+        args = cli.build_parser().parse_args(["gui"])
+        self.assertFalse(args.foreground)
+        self.assertFalse(args.open)
+        self.assertFalse(args.stop)
+
+    def test_foreground_open_and_stop_are_mutually_exclusive(self):
+        parser = cli.build_parser()
+        for combo in (["--foreground", "--open"], ["--foreground", "--stop"],
+                     ["--open", "--stop"], ["--foreground", "--open", "--stop"]):
+            with self.assertRaises(SystemExit):
+                with redirect_stderr(io.StringIO()):
+                    parser.parse_args(["gui", *combo])
+
+    # -- --stop/--open need no Qt at all ---------------------------------
+
+    def test_stop_and_open_never_touch_qt(self):
+        with mock.patch.object(qt, "front_end",
+                               side_effect=AssertionError("must not touch Qt")), \
+             mock.patch("catchfree.web.urlfile.find_running_gui", return_value=None), \
+             mock.patch.object(cli.os, "kill",
+                               side_effect=AssertionError("nothing to signal")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            stop_code = cli.main(["--credentials", "/nonexistent", "gui", "--stop"])
+            open_code = cli.main(["--credentials", "/nonexistent", "gui", "--open"])
+        self.assertEqual(stop_code, 0)
+        self.assertEqual(open_code, 1)
+
+    def test_stop_says_nothing_running_when_nothing_is_published(self):
+        with mock.patch("catchfree.web.urlfile.find_running_gui", return_value=None), \
+             mock.patch.object(cli.os, "kill",
+                               side_effect=AssertionError("nothing to signal")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "gui", "--stop"])
+        self.assertEqual(code, 0)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+
+    def test_stop_signals_sigterm_and_confirms_once_the_pid_is_gone(self):
+        kills = []
+
+        def fake_kill(pid, sig):
+            kills.append((pid, sig))
+            if sig == 0 and len(kills) > 1:
+                raise ProcessLookupError()
+
+        with mock.patch("catchfree.web.urlfile.find_running_gui",
+                        return_value={"pid": 4242}), \
+             mock.patch("catchfree.web.urlfile.remove_gui") as remove, \
+             mock.patch.object(cli.os, "kill", side_effect=fake_kill), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(["--credentials", "/nonexistent", "gui", "--stop"])
+        self.assertEqual(code, 0)
+        self.assertIn("stopped", out.getvalue())
+        self.assertEqual(kills[0], (4242, signal.SIGTERM))
+        remove.assert_called_once()
+
+    def test_stop_cleans_up_a_file_whose_pid_is_already_gone(self):
+        with mock.patch("catchfree.web.urlfile.find_running_gui",
+                        return_value={"pid": 4242}), \
+             mock.patch("catchfree.web.urlfile.remove_gui") as remove, \
+             mock.patch.object(cli.os, "kill", side_effect=ProcessLookupError), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "gui", "--stop"])
+        self.assertEqual(code, 0)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+        remove.assert_called_once()
+
+    def test_open_says_so_and_starts_nothing_when_no_gui_is_published(self):
+        with mock.patch("catchfree.web.urlfile.find_running_gui", return_value=None), \
+             mock.patch.object(cli.os, "kill",
+                               side_effect=AssertionError("nothing to signal")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "gui", "--open"])
+        self.assertEqual(code, 1)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+        self.assertIn("start one: catchfree gui", err.getvalue())
+
+    def test_open_sends_sigusr1_to_the_published_pid(self):
+        kills = []
+        with mock.patch("catchfree.web.urlfile.find_running_gui",
+                        return_value={"pid": 4242}), \
+             mock.patch.object(cli.os, "kill",
+                               side_effect=lambda pid, sig: kills.append((pid, sig))), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(["--credentials", "/nonexistent", "gui", "--open"])
+        self.assertEqual(code, 0)
+        self.assertEqual(kills, [(4242, signal.SIGUSR1)])
+        self.assertIn("4242", out.getvalue())
+
+    def test_open_cleans_up_a_file_whose_pid_is_already_gone(self):
+        with mock.patch("catchfree.web.urlfile.find_running_gui",
+                        return_value={"pid": 4242}), \
+             mock.patch("catchfree.web.urlfile.remove_gui") as remove, \
+             mock.patch.object(cli.os, "kill", side_effect=ProcessLookupError), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "gui", "--open"])
+        self.assertEqual(code, 1)
+        self.assertIn("no catchfree gui is running", err.getvalue())
+        remove.assert_called_once()
+
+    # -- the default (no mode flag): refused before anything is forked -----
+
+    def test_background_refuses_when_a_gui_is_already_published(self):
+        with mock.patch.object(qt, "front_end", return_value=self._fake_front_end()), \
+             mock.patch("catchfree.web.urlfile.find_running_gui",
+                        return_value={"pid": 4242}), \
+             mock.patch.object(cli.os, "fork",
+                               side_effect=AssertionError("must not fork")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("already running", err.getvalue())
+        self.assertIn("--stop", err.getvalue())
+
+    def test_background_refuses_the_same_way_the_foreground_path_does(self):
+        # _resolve_web_backend's refusals (--backend direct here) are shared
+        # code; this just proves the background default actually reaches it,
+        # and before any fork.
+        with mock.patch.object(qt, "front_end", return_value=self._fake_front_end()), \
+             mock.patch("catchfree.web.urlfile.find_running_gui", return_value=None), \
+             mock.patch.object(cli.os, "fork",
+                               side_effect=AssertionError("must not fork")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "direct", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("gui subcommand never runs as a privileged", err.getvalue())
+
+    def test_background_refuses_outright_with_no_fork_on_the_platform(self):
+        real_hasattr = cli.hasattr if hasattr(cli, "hasattr") else hasattr
+
+        def no_fork(obj, name):
+            if obj is cli.os and name == "fork":
+                return False
+            return real_hasattr(obj, name)
+
+        with mock.patch.object(qt, "front_end", return_value=self._fake_front_end()), \
+             mock.patch("catchfree.web.urlfile.find_running_gui", return_value=None), \
+             mock.patch.object(cli, "hasattr", no_fork, create=True), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake", "gui"])
+        self.assertEqual(code, 1)
+        self.assertIn("fork", err.getvalue())
+        self.assertIn("--foreground", err.getvalue())
+
+    # -- --foreground -----------------------------------------------------
+
+    def test_foreground_refuses_when_a_gui_is_already_published(self):
+        front_end = self._fake_front_end()
+        with mock.patch.object(qt, "front_end", return_value=front_end), \
+             mock.patch("catchfree.web.urlfile.find_running_gui",
+                        return_value={"pid": 4242}), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake",
+                             "gui", "--foreground"])
+        self.assertEqual(code, 1)
+        self.assertIn("already running", err.getvalue())
+        front_end.run.assert_not_called()
+
+    def test_foreground_registers_itself_so_open_and_stop_can_find_it(self):
+        front_end = self._fake_front_end()
+        with mock.patch.object(qt, "front_end", return_value=front_end), \
+             mock.patch("catchfree.web.urlfile.find_running_gui", return_value=None), \
+             mock.patch("catchfree.web.urlfile.remove_gui") as remove, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["--credentials", "/nonexistent", "--backend", "fake",
+                             "gui", "--foreground"])
+        self.assertEqual(code, 0)
+        self.assertIs(front_end.run.call_args.kwargs["ready"], cli._register_gui_running)
+        remove.assert_called_once()
 
 
 class CommandWiringTests(unittest.TestCase):

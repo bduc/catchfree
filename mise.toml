@@ -107,12 +107,12 @@ description = "The cheapest live end-to-end check -- run after any transport or 
 run = "./catchfree.py list"
 
 [tasks.web]
-description = "Serve the web UI and open a browser (Ctrl-C to stop)"
-run = "./catchfree.py web"
+description = "Serve the web UI and open a browser, attached (Ctrl-C to stop). `catchfree web` with no flags backgrounds instead; see `catchfree web --stop`."
+run = "./catchfree.py web --foreground"
 
 [tasks.gui]
-description = "The desktop tray icon (Ctrl-C to stop). Puts an icon on your panel."
-run = "./catchfree.py gui"
+description = "The desktop tray icon and fleet window, attached (Ctrl-C to stop). `catchfree gui` with no flags backgrounds instead; see `catchfree gui --stop`."
+run = "./catchfree.py gui --foreground"
 
 [tasks."gui:check"]
 description = "Whether the desktop front end can run here. Opens nothing."

@@ -802,7 +802,7 @@ def build(backend, account=None, user=None, password=None, sms_code=None,
 
 
 def run(backend, account=None, user=None, password=None, sms_code=None,
-        send_sms=False, verbose=False, argv=None, web_argv=()):
+        send_sms=False, verbose=False, argv=None, web_argv=(), ready=None):
     """`catchfree gui`: the tray and its window, until Quit. -> an exit code.
 
     Raises qt.Unavailable for the one failure mode that can still be raised at
@@ -819,6 +819,19 @@ def run(backend, account=None, user=None, password=None, sms_code=None,
     unkillable from the desktop. Closing the window quits too in that mode, and
     only in that mode: with a tray, closing hides, the way a panel application
     behaves.
+
+    `ready`, when given, is called with the built Tray right after the icon
+    (or, in mode 3, the window) is shown and the signal handlers are wired --
+    and before app.exec(). That is exactly where cli.py hooks in the
+    fork/pipe/URL-file machinery that turns this ordinary, blocking call into
+    a detached one from the outside (cmd_gui_background/_gui_child), or
+    registers an attached one so `--stop`/`--open` can still find it
+    (cmd_gui_foreground) -- mirroring web_server.run()'s own `ready` hook, and
+    for the same reason: this function never forks, backgrounds, or decides
+    what gets published. It only guarantees that by the time `ready` runs, a
+    signal sent to this process's pid already reaches a live handler (see
+    _wire_signals), so a caller cannot publish a pid and lose a race with the
+    handler that is supposed to answer it.
     """
     app = qt_module.application(argv=argv, verbose=verbose)
     have_tray = qt_module.tray_available()
@@ -831,7 +844,9 @@ def run(backend, account=None, user=None, password=None, sms_code=None,
     tray.show(with_icon=have_tray)
     if not have_tray and window is not None:
         window.show()
-    heartbeat = _wire_ctrl_c(tray)
+    heartbeat = _wire_signals(tray)
+    if ready is not None:
+        ready(tray)
     try:
         return app.exec()
     finally:
@@ -839,30 +854,52 @@ def run(backend, account=None, user=None, password=None, sms_code=None,
         tray.shutdown()
 
 
-def _wire_ctrl_c(tray):
-    """Make Ctrl-C in the terminal that started this quit the tray. -> the timer.
+def _wire_signals(tray):
+    """Make Ctrl-C, SIGTERM and SIGUSR1 do what the menu's own actions do.
+    -> the timer that makes any of them actually run.
 
     Two halves, and both are needed. `app.exec()` is a C++ loop that does not
     return to the interpreter, so a Python signal handler installed here would
     not actually run until some other Qt event happened to cross back into
     Python -- which, for a tray sitting idle with its menu shut, could be
     minutes. A timer that does nothing five times a second gives the
-    interpreter that chance, which is what turns the handler from theory into
-    a working Ctrl-C.
+    interpreter that chance, which is what turns each handler from theory
+    into something that actually fires.
 
-    Quitting this way goes through Tray.quit() like the menu item does, so it
-    obeys the same rule: the tunnel is not touched. That is also why an
-    unclean death here would be survivable -- catchfreed holds the tunnel --
-    but a clean one still releases the socket and stops the pump.
+    Three signals, one mechanism, and the same split `catchfree web` uses:
+    SIGINT (Ctrl-C, in the terminal that started an attached gui) and SIGTERM
+    (`catchfree gui --stop`, from any terminal, attached or not -- see
+    cmd_gui_stop) both quit; SIGUSR1 (`catchfree gui --open`, likewise from
+    any terminal) raises the window instead -- the one thing a second process
+    can legitimately ask this one to do to its own window, and the only
+    reason it can: this handler runs INSIDE the process that owns the
+    window, so calling show_window() here is exactly what a left click on
+    the icon already does, not a foreign process reaching in. See
+    cmd_gui_open's own docstring for why no other mechanism was on the
+    table, and for the honest limit on what raising accomplishes under a
+    strict Wayland compositor.
+
+    Quitting goes through Tray.quit() like the menu item does, so it obeys
+    the same rule: the tunnel is not touched. That is also why an unclean
+    death here would be survivable -- catchfreed holds the tunnel -- but a
+    clean one still releases the socket and stops the pump.
 
     signal.signal is only legal on the main thread; a caller running run() on
-    another one gets the timer and no handler rather than an exception.
+    another one gets the timer and no handlers rather than an exception.
+    SIGUSR1 does not exist on Windows, hence the hasattr guard -- an attached
+    gui there still gets Ctrl-C, it just cannot be raised or stopped from
+    another terminal (which, on a platform with no os.fork() either, has no
+    backgrounded gui to find in the first place; see cmd_gui_background).
     """
     heartbeat = QTimer(tray)
     heartbeat.timeout.connect(lambda: None)
     heartbeat.start(200)
     try:
         signal.signal(signal.SIGINT, lambda *_args: tray.quit())
+        signal.signal(signal.SIGTERM, lambda *_args: tray.quit())
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1,
+                          lambda *_args: _guard("raise", tray.show_window))
     except ValueError:
         pass
     return heartbeat

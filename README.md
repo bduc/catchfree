@@ -167,18 +167,28 @@ privileged itself — no service, no tunnel. There is nothing to install: it is 
 browser you already have.
 
 ```bash
-catchfree web                 # binds 127.0.0.1 on a free port, opens your browser at it
-catchfree web --no-browser    # print the URL and wait, for a headless box or an SSH-forwarded port
+catchfree web                 # binds 127.0.0.1 on a free port, opens your browser, backgrounds
+catchfree web --no-browser    # same, but print the URL instead of opening a browser
+catchfree web --foreground    # stay attached; Ctrl-C stops it (for a headless box, a script, a log)
+catchfree web --open          # open a browser at the already-running one; never starts one
+catchfree web --stop          # stop it, however it was started
 ```
 
 The URL it prints carries a one-time key for that run (`?t=…`). The page reads it, removes it from
 the address bar, and sends it in a request header on every call; nothing else on the machine's
 network can reach the server, no other web page can drive it, and the key is never written to disk.
-The server stops when the last tab closes, or on Ctrl-C. Over SSH, forward the **same** port on both
-sides — `ssh -L PORT:127.0.0.1:PORT host` — and open the printed URL unchanged: the server checks
-that the `Host` header names the address and port it is serving (that is what stops a hostile page
-from reaching it by pointing a DNS name at 127.0.0.1), so a forward that renumbers the port is
-refused with a 421.
+
+By default `catchfree web` backgrounds: it prints the URL and returns you to the shell, and keeps
+serving until `catchfree web --stop` — closing every tab does not stop it, so `--open` always has
+something to open a browser at later. `--foreground` is the attached shape instead: it stays in your
+terminal, and closing the last tab or hitting Ctrl-C stops it, same as it always has. Only one server
+runs at a time, attached or not — a second `catchfree web` while one is already up (of either shape)
+is refused, naming the one that is running and how to stop it.
+
+Over SSH, forward the **same** port on both sides — `ssh -L PORT:127.0.0.1:PORT host` — and open the
+printed URL unchanged: the server checks that the `Host` header names the address and port it is
+serving (that is what stops a hostile page from reaching it by pointing a DNS name at 127.0.0.1), so
+a forward that renumbers the port is refused with a 421.
 
 Since the web UI is `ServiceBackend`-only, it needs `catchfreed` running and the invoking user in the
 `catchfree` group — see "Running as a service" above; the web UI launched with no service reachable
@@ -205,9 +215,19 @@ it leaves the application running in the panel.
 Like the web UI it is `ServiceBackend`-only and never runs privileged; unlike it, it needs a desktop.
 
 ```bash
-catchfree gui             # the tray icon and the fleet window
+catchfree gui             # the tray icon and the fleet window, backgrounded; returns you to the shell
+catchfree gui --foreground  # stay attached; Ctrl-C stops it
+catchfree gui --open      # raise the window of the already-running gui; never starts one
+catchfree gui --stop      # quit it, however it was started
 catchfree gui --check     # report whether it can run here, and exit; opens nothing
 ```
+
+Same vocabulary as the web UI, for the same reason: by default `gui` backgrounds and hands the shell
+back once the icon and window are up, and only `--foreground` stays attached with Ctrl-C as the way
+out. `--open` asks a running gui to raise its window rather than starting a second one — under
+Wayland that is a request, not a guarantee (see "Desktop front end" below on `activateWindow()`), so
+on a strict compositor the window may come up without taking focus rather than being silently
+ignored. `--stop` works the same way against either shape, from any terminal.
 
 It needs PyQt6 (`sudo apt install python3-pyqt6`) — the only third-party dependency this project
 has, used by nothing outside `catchfree/desktop/`. **Its absence is not an error anywhere else**:

@@ -1064,7 +1064,21 @@ class WebSubcommandTests(unittest.TestCase):
     is under test is cmd_web's own logic on the way in and on the way out;
     the server itself has its own file (tests/test_web_server.py), where it
     is started for real.
+
+    cmd_web_foreground (which every test here reaches, via --foreground; see
+    _argv) genuinely calls urlfile.find_running() -- unmocked -- to refuse a
+    second server, so XDG_RUNTIME_DIR is pointed at a fresh, throwaway
+    tempdir for the whole class: without it, these tests would read (and,
+    depending on timing, race) whatever real `catchfree web` a person running
+    this suite happens to have up.
     """
+
+    def setUp(self):
+        self._runtime_dir = tempfile.mkdtemp(prefix="catchfree-cli-tests-")
+        self.addCleanup(shutil.rmtree, self._runtime_dir, ignore_errors=True)
+        patcher = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self._runtime_dir})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _argv(self, global_args=(), sub_args=()):
         # No --account/--user/--password anywhere, and --credentials points
@@ -1073,13 +1087,34 @@ class WebSubcommandTests(unittest.TestCase):
         # --backend) belong before the "web" token, sub_args (e.g.
         # --no-browser) after it -- argparse subparsers do not accept the
         # reverse.
-        return ["--credentials", "/nonexistent/catchfree.json", *global_args, "web", *sub_args]
+        #
+        # --foreground is always included: every test in this class and in
+        # WebCredentialTests below is testing cmd_web_foreground's own logic
+        # against a mocked web_server.run(), the same way this whole project
+        # unit-tests --daemon's refusals without ever forking (see
+        # WebDaemonModeTests) -- the real, no-flags-at-all default forks for
+        # real and is only exercised end to end, with a real subprocess, in
+        # tests/test_web_daemon.py.
+        return ["--credentials", "/nonexistent/catchfree.json", *global_args,
+               "web", "--foreground", *sub_args]
 
     def test_web_is_registered_with_its_flag(self):
         args = cli.build_parser().parse_args(["web", "--no-browser"])
         self.assertEqual(args.cmd, "web")
         self.assertTrue(args.no_browser)
         self.assertFalse(cli.build_parser().parse_args(["web"]).no_browser)
+
+    def test_foreground_open_and_stop_are_registered_and_default_to_false(self):
+        args = cli.build_parser().parse_args(["web"])
+        self.assertFalse(args.foreground)
+        self.assertFalse(args.open)
+        self.assertFalse(args.stop)
+
+    def test_there_is_no_daemon_flag_any_more(self):
+        # Clean break: no alias, no silent acceptance.
+        with self.assertRaises(SystemExit):
+            with redirect_stderr(io.StringIO()):
+                cli.build_parser().parse_args(["web", "--daemon"])
 
     def test_backend_direct_is_refused_outright(self):
         err = io.StringIO()
@@ -1211,6 +1246,15 @@ class WebCredentialTests(unittest.TestCase):
     that actually matters for CLAUDE.md's "never put credentials in the
     transcript" rule; this file only has to prove the right three strings
     reach web_server.run()'s keyword arguments.
+
+    Every argv below carries --foreground, for the same reason
+    WebSubcommandTests' _argv does (see its docstring): that is the shape
+    whose logic is unit-testable against a mocked web_server.run(). It also
+    genuinely calls urlfile.find_running() to refuse a second server, so
+    _run_web mocks that too, return_value=None -- a plain env-var isolation
+    would not survive the `mock.patch.dict(os.environ, {}, clear=True)`
+    several of these tests already use to pin down credential resolution,
+    which would strip an XDG_RUNTIME_DIR override right back out.
     """
 
     def _credentials_file(self, account, user, password, mode=0o600):
@@ -1224,11 +1268,15 @@ class WebCredentialTests(unittest.TestCase):
     def _run_web(self, argv, backend_up=True):
         """cli.main() with web_server.run() intercepted and the service
         probe stubbed "up" -- ServiceBackend itself is mocked too, so this
-        never touches a socket, root, or a daemon.
+        never touches a socket, root, or a daemon. urlfile.find_running() is
+        stubbed "nothing running" so cmd_web_foreground's own refusal never
+        fires here -- see the class docstring for why that is a mock and not
+        an isolated XDG_RUNTIME_DIR.
         """
         with mock.patch.object(cli, "service_probe",
                                return_value="up" if backend_up else "down"), \
              mock.patch.object(cli, "ServiceBackend"), \
+             mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(argv)
@@ -1238,7 +1286,7 @@ class WebCredentialTests(unittest.TestCase):
         path = self._credentials_file("Acme", "bob", "distinctive-pw-1")
         with mock.patch.dict(os.environ, {}, clear=True):
             code, run, _err = self._run_web(
-                ["--credentials", path, "web", "--no-browser"])
+                ["--credentials", path, "web", "--foreground", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["account"], "Acme")
         self.assertEqual(run.call_args.kwargs["user"], "bob")
@@ -1248,7 +1296,8 @@ class WebCredentialTests(unittest.TestCase):
         path = self._credentials_file("Stored", "stored-user", "stored-pw")
         with mock.patch.dict(os.environ, {}, clear=True):
             code, run, _err = self._run_web(
-                ["--credentials", path, "--account", "Explicit", "web", "--no-browser"])
+                ["--credentials", path, "--account", "Explicit",
+                 "web", "--foreground", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["account"], "Explicit")
         self.assertEqual(run.call_args.kwargs["user"], "stored-user")
@@ -1259,7 +1308,8 @@ class WebCredentialTests(unittest.TestCase):
                 "CATCHFREE_ACCOUNT": "EnvAcme", "CATCHFREE_USER": "envbob",
                 "CATCHFREE_PASSWORD": "env-pw"}, clear=True):
             code, run, _err = self._run_web(
-                ["--credentials", "/nonexistent/catchfree.json", "web", "--no-browser"])
+                ["--credentials", "/nonexistent/catchfree.json",
+                 "web", "--foreground", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["account"], "EnvAcme")
         self.assertEqual(run.call_args.kwargs["user"], "envbob")
@@ -1268,7 +1318,8 @@ class WebCredentialTests(unittest.TestCase):
     def test_no_credentials_anywhere_passes_none_through(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             code, run, _err = self._run_web(
-                ["--credentials", "/nonexistent/catchfree.json", "web", "--no-browser"])
+                ["--credentials", "/nonexistent/catchfree.json",
+                 "web", "--foreground", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertIsNone(run.call_args.kwargs["account"])
         self.assertIsNone(run.call_args.kwargs["user"])
@@ -1277,7 +1328,8 @@ class WebCredentialTests(unittest.TestCase):
     def test_the_file_permission_warning_still_fires_for_the_web(self):
         path = self._credentials_file("Acme", "bob", "pw", mode=0o644)
         with mock.patch.dict(os.environ, {}, clear=True):
-            _code, _run, err = self._run_web(["--credentials", path, "web", "--no-browser"])
+            _code, _run, err = self._run_web(
+                ["--credentials", path, "web", "--foreground", "--no-browser"])
         self.assertIn("readable by other users", err)
 
     def test_sms_flags_reach_web_server_run(self):
@@ -1285,7 +1337,7 @@ class WebCredentialTests(unittest.TestCase):
             code, run, _err = self._run_web([
                 "--credentials", "/nonexistent/catchfree.json",
                 "--account", "A", "--user", "u", "--password", "p",
-                "--sms-code", "123456", "--send-sms", "web", "--no-browser"])
+                "--sms-code", "123456", "--send-sms", "web", "--foreground", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.kwargs["sms_code"], "123456")
         self.assertTrue(run.call_args.kwargs["send_sms"])
@@ -1300,9 +1352,11 @@ class WebCredentialTests(unittest.TestCase):
         # what lets AutoLoginTests exercise this exact path without a daemon.
         path = self._credentials_file("Acme", "bob", "distinctive-pw-2")
         with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(web_server, "run", return_value=0) as run, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            code = cli.main(["--credentials", path, "--backend", "fake", "web", "--no-browser"])
+            code = cli.main(["--credentials", path, "--backend", "fake",
+                             "web", "--foreground", "--no-browser"])
         self.assertEqual(code, 0)
         self.assertIsInstance(run.call_args.args[0], FakeBackend)
         self.assertEqual(run.call_args.kwargs["account"], "Acme")
@@ -1310,14 +1364,14 @@ class WebCredentialTests(unittest.TestCase):
 
 
 class WebDaemonModeTests(unittest.TestCase):
-    """`--daemon`/`--open`/`--stop`'s wiring in cli.py.
+    """The default (backgrounded)/--foreground/--open/--stop wiring in cli.py.
 
     Real fork()/setsid()/SIGTERM against a real subprocess is covered end to
     end in tests/test_web_daemon.py; this file mocks catchfree.web.urlfile
     (and os.fork/os.kill/webbrowser.open where a scenario needs them) so it
     can check cmd_web's own logic -- the refusals, the messages, what talks
-    to what -- the same way WebSubcommandTests above does for the default
-    path, without ever actually forking, signalling a process or touching a
+    to what -- the same way WebSubcommandTests above does for --foreground,
+    without ever actually forking, signalling a process or touching a
     filesystem.
     """
 
@@ -1326,55 +1380,55 @@ class WebDaemonModeTests(unittest.TestCase):
 
     def test_the_three_flags_are_registered_and_default_to_false(self):
         args = cli.build_parser().parse_args(["web"])
-        self.assertFalse(args.daemon)
+        self.assertFalse(args.foreground)
         self.assertFalse(args.open)
         self.assertFalse(args.stop)
 
-    def test_daemon_open_and_stop_are_mutually_exclusive(self):
+    def test_foreground_open_and_stop_are_mutually_exclusive(self):
         parser = cli.build_parser()
-        for combo in (["--daemon", "--open"], ["--daemon", "--stop"],
-                     ["--open", "--stop"], ["--daemon", "--open", "--stop"]):
+        for combo in (["--foreground", "--open"], ["--foreground", "--stop"],
+                     ["--open", "--stop"], ["--foreground", "--open", "--stop"]):
             with self.assertRaises(SystemExit):
                 with redirect_stderr(io.StringIO()):
                     parser.parse_args(["web", *combo])
 
-    def test_daemon_and_no_browser_may_be_combined(self):
-        args = cli.build_parser().parse_args(["web", "--daemon", "--no-browser"])
-        self.assertTrue(args.daemon)
+    def test_foreground_and_no_browser_may_be_combined(self):
+        args = cli.build_parser().parse_args(["web", "--foreground", "--no-browser"])
+        self.assertTrue(args.foreground)
         self.assertTrue(args.no_browser)
 
-    # -- --daemon: refused before anything is forked ------------------------
+    # -- the default (no mode flag): refused before anything is forked ------
 
-    def test_daemon_refuses_when_a_server_is_already_published(self):
+    def test_background_refuses_when_a_server_is_already_published(self):
         with mock.patch("catchfree.web.urlfile.find_running",
                         return_value={"origin": "http://127.0.0.1:4242",
                                       "token": "t", "pid": 4242}), \
              mock.patch.object(cli.os, "fork",
                                side_effect=AssertionError("must not fork")), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            code = cli.main(self._argv(["--daemon", "--no-browser"]))
+            code = cli.main(self._argv(["--no-browser"]))
         self.assertEqual(code, 1)
         self.assertIn("already running", err.getvalue())
         self.assertIn("127.0.0.1:4242", err.getvalue())
         self.assertIn("--stop", err.getvalue())
 
-    def test_daemon_refuses_the_same_way_the_foreground_path_does(self):
+    def test_background_refuses_the_same_way_the_foreground_path_does(self):
         # _resolve_web_backend's refusals (--backend direct here) are shared
-        # code; this just proves --daemon actually reaches it, and before
-        # any fork.
+        # code; this just proves the background default actually reaches it,
+        # and before any fork.
         with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(cli.os, "fork",
                                side_effect=AssertionError("must not fork")), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = cli.main(["--credentials", "/nonexistent/catchfree.json",
-                             "--backend", "direct", "web", "--daemon"])
+                             "--backend", "direct", "web"])
         self.assertEqual(code, 1)
         self.assertIn("privileged", err.getvalue())
 
-    def test_daemon_refuses_outright_with_no_fork_on_the_platform(self):
-        # cmd_web_daemon's own platform gate (`hasattr(os, "fork")`), forced
-        # False without touching the real os.fork -- this process's test
-        # runner, and every other test in it, still needs a working one.
+    def test_background_refuses_outright_with_no_fork_on_the_platform(self):
+        # cmd_web_background's own platform gate (`hasattr(os, "fork")`),
+        # forced False without touching the real os.fork -- this process's
+        # test runner, and every other test in it, still needs a working one.
         real_hasattr = cli.hasattr if hasattr(cli, "hasattr") else hasattr
 
         def no_fork(obj, name):
@@ -1385,9 +1439,37 @@ class WebDaemonModeTests(unittest.TestCase):
         with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
              mock.patch.object(cli, "hasattr", no_fork, create=True), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            code = cli.main(self._argv(["--daemon", "--no-browser"]))
+            code = cli.main(self._argv(["--no-browser"]))
         self.assertEqual(code, 1)
         self.assertIn("fork", err.getvalue())
+        self.assertIn("--foreground", err.getvalue())
+
+    # -- --foreground: refused up front too, same as the background default -
+
+    def test_foreground_refuses_when_a_server_is_already_published(self):
+        with mock.patch("catchfree.web.urlfile.find_running",
+                        return_value={"origin": "http://127.0.0.1:4242",
+                                      "token": "t", "pid": 4242}), \
+             mock.patch.object(web_server, "run",
+                               side_effect=AssertionError("must not serve")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(self._argv(["--foreground", "--no-browser"]))
+        self.assertEqual(code, 1)
+        self.assertIn("already running", err.getvalue())
+        self.assertIn("127.0.0.1:4242", err.getvalue())
+        self.assertIn("--stop", err.getvalue())
+
+    def test_foreground_registers_itself_so_open_and_stop_can_find_it(self):
+        # cmd_web_foreground passes _register_running as web_server.run()'s
+        # `ready` hook -- exactly what the background child does (see
+        # _web_child) -- rather than never publishing at all, which is what
+        # made an attached `catchfree web` invisible to another terminal's
+        # --open/--stop before this task.
+        with mock.patch("catchfree.web.urlfile.find_running", return_value=None), \
+             mock.patch.object(web_server, "run", return_value=0) as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(self._argv(["--foreground", "--no-browser"]))
+        self.assertIs(run.call_args.kwargs["ready"], cli._register_running)
 
     # -- --open ---------------------------------------------------------
 
@@ -1398,7 +1480,7 @@ class WebDaemonModeTests(unittest.TestCase):
             code = cli.main(self._argv(["--open"]))
         self.assertEqual(code, 1)
         self.assertIn("no catchfree web is running", err.getvalue())
-        self.assertIn("--daemon", err.getvalue())
+        self.assertIn("start one: catchfree web", err.getvalue())
         browser.open.assert_not_called()
 
     def test_open_opens_the_browser_at_the_published_url(self):

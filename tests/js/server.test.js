@@ -21,6 +21,8 @@
 var assert = require("node:assert");
 var test = require("node:test");
 var child_process = require("node:child_process");
+var fs = require("node:fs");
+var os = require("node:os");
 var path = require("node:path");
 var vm = require("node:vm");
 
@@ -32,16 +34,32 @@ var START_TIMEOUT = 20000;
 
 /* Starts the real command and waits for the URL it prints.
  *
- * --no-browser is not optional here: without it this would open a window on
- * the screen of whoever is running the suite. --backend fake is what keeps it
- * away from a daemon, an account and any real hardware.
+ * --foreground: `catchfree web` with no flags backgrounds by default now
+ * (forks, detaches, and returns immediately once it is serving), which would
+ * make `child` here the parent of the real server rather than the server
+ * itself -- wrong for every test below, and specifically wrong for "the
+ * server exits on its own when the last client goes away", which watches
+ * THIS process exit. --foreground is the attached shape: this spawned child
+ * IS the server, for as long as it runs, exactly as every test here assumes.
+ *
+ * --no-browser is not optional either: without it this would open a window
+ * on the screen of whoever is running the suite. --backend fake is what
+ * keeps it away from a daemon, an account and any real hardware.
+ *
+ * XDG_RUNTIME_DIR is pointed at a fresh tempdir so this process's own
+ * self-registration (_register_running, part of what makes --foreground
+ * reachable by `catchfree web --stop` from elsewhere) neither collides with,
+ * nor is refused by, a real `catchfree web` a person running this suite may
+ * have up.
  */
 function startServer() {
+  var runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "catchfree-js-tests-"));
+  var env = Object.assign({}, process.env, { XDG_RUNTIME_DIR: runtimeDir });
   var child = child_process.spawn(
     "python3",
     ["-m", "catchfree", "--credentials", "/nonexistent", "--backend", "fake",
-     "web", "--no-browser"],
-    { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+     "web", "--foreground", "--no-browser"],
+    { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env: env });
 
   var out = "";
   var err = "";
@@ -69,13 +87,19 @@ function startServer() {
         stderr: function () { return err; },
         stop: function () {
           child.kill("SIGTERM");
-          return new Promise(function (done) { child.on("exit", function () { done(); }); });
+          return new Promise(function (done) {
+            child.on("exit", function () {
+              fs.rmSync(runtimeDir, { recursive: true, force: true });
+              done();
+            });
+          });
         }
       });
     });
     child.on("error", reject);
     child.on("exit", function (code) {
       clearTimeout(timer);
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
       reject(new Error("the web server exited with " + code + ": " + err));
     });
   });

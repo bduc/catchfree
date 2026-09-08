@@ -128,19 +128,20 @@ def build_parser():
                               "returning once the tunnel is up. No effect when the backend "
                               "owns the tunnel (--backend direct): that case blocks regardless.")
     connect.set_defaults(func=cmd_connect)
-    web = sub.add_parser("web", help="serve the web UI on 127.0.0.1 and open a browser")
+    web = sub.add_parser("web", help="serve the web UI on 127.0.0.1, in the "
+                                     "background by default")
     web.add_argument("--no-browser", action="store_true",
-                     help="print the URL and wait, instead of opening a browser "
+                     help="print the URL instead of opening a browser "
                           "(for a headless box, or an SSH-forwarded port)")
     web_mode = web.add_mutually_exclusive_group()
-    web_mode.add_argument("--daemon", action="store_true",
-                          help="detach and keep serving until `catchfree web --stop`, "
-                               "instead of exiting when the last tab closes")
+    web_mode.add_argument("--foreground", action="store_true",
+                          help="stay attached and serve until the last tab "
+                               "closes, or Ctrl-C, instead of backgrounding")
     web_mode.add_argument("--open", action="store_true",
-                          help="open a browser at the already-running --daemon server; "
+                          help="open a browser at the already-running server; "
                                "never starts one")
     web_mode.add_argument("--stop", action="store_true",
-                          help="stop a server started with --daemon")
+                          help="stop the running server")
     # No func=cmd_web here, unlike every subparser above: web is handled by its
     # own branch at the top of main(), before main()'s own shared credential
     # loading and auto-login (see main()'s early `if args.cmd == "web"`), so
@@ -149,11 +150,22 @@ def build_parser():
     # just through its own path rather than main()'s, because it needs a
     # different backend (never DirectBackend) and a different response to a
     # refusal (a login screen, not a parser.error()).
-    gui = sub.add_parser("gui", help="the native desktop front end: a system tray icon")
+    gui = sub.add_parser("gui", help="the native desktop front end: a system "
+                                     "tray icon and fleet window, in the "
+                                     "background by default")
     gui.add_argument("--check", action="store_true",
                      help="report whether the desktop front end can run here "
                           "(the Qt binding, a display, a system tray) and exit, "
                           "without opening anything")
+    gui_mode = gui.add_mutually_exclusive_group()
+    gui_mode.add_argument("--foreground", action="store_true",
+                          help="stay attached until Ctrl-C, instead of "
+                               "backgrounding")
+    gui_mode.add_argument("--open", action="store_true",
+                          help="raise the window of the already-running gui; "
+                               "never starts one")
+    gui_mode.add_argument("--stop", action="store_true",
+                          help="quit the running gui")
     # Same deal as `web` above: handled by main()'s own early branch, no func.
     # It additionally must never import anything from catchfree.desktop at
     # module scope -- see cmd_gui, and the spec's "Missing libraries must fail
@@ -825,11 +837,13 @@ def cmd_web(args):
     credentials still land on that screen -- see web_server.run()'s and
     Bridge.startup_login()'s own docstrings for how it explains itself.
 
-    --daemon/--open/--stop (argparse's own mutually exclusive group; see
-    build_parser) each get their own function below and never reach the rest
-    of this one: this default path is the one that keeps behaving exactly as
-    it always has, foreground, one browser, exits with the last tab or on
-    Ctrl-C.
+    --foreground/--open/--stop (argparse's own mutually exclusive group; see
+    build_parser) each get their own function below. There used to be a
+    fourth, --daemon, and a bare default that ran attached; now the default
+    IS what --daemon used to be (see cmd_web_background) and --foreground is
+    what the bare default used to be. There is no alias for the old flag --
+    nothing outside this machine depends on it, and keeping one would mean
+    two spellings of the same thing forever.
 
     Returns an exit code rather than raising, same as main() itself, so
     every path -- an unreachable service, a browser that will not open --
@@ -839,10 +853,63 @@ def cmd_web(args):
         return cmd_web_stop(args)
     if args.open:
         return cmd_web_open(args)
-    if args.daemon:
-        return cmd_web_daemon(args)
+    if args.foreground:
+        return cmd_web_foreground(args)
+    return cmd_web_background(args)
 
+
+def _register_running(server):
+    """Publish `server` in the URL file and arm SIGTERM to stop it cleanly.
+
+    The one piece of bookkeeping `--open`/`--stop` need in order to find and
+    act on a running server, and it is identical whichever of the two shapes
+    that actually serve called it: `--foreground` (this runs in THIS
+    process, on the terminal that started it) or the default, backgrounded
+    one (this runs in the detached child; see _web_child). That symmetry is
+    the point -- `catchfree web --stop` from another terminal must work the
+    same way against either, and it can only do that if an attached server
+    is just as discoverable, and just as willing to shut down on SIGTERM
+    instead of the default disposition (which terminates the process without
+    ever closing the socket, releasing the backend, or removing this file).
+
+    Passed to web_server.run() as `ready`, so it runs after start() -- the
+    socket is already listening -- and before anything is printed: a caller
+    that finds this file must always be able to reach a server that is
+    genuinely serving.
+    """
+    from .web import urlfile
+
+    urlfile.write({"origin": server.origin, "token": server.token,
+                  "pid": os.getpid()}, urlfile.WEB_FILENAME)
+    signal.signal(signal.SIGTERM, lambda *_a: server.stop())
+
+
+def cmd_web_foreground(args):
+    """`catchfree web --foreground`: stay attached; Ctrl-C or `--stop` ends it.
+
+    Everything `catchfree web` used to do with no flags at all: resolve
+    credentials, log in, serve until the last tab closes or Ctrl-C is hit
+    (web_server.run()'s own idle-exit and KeyboardInterrupt handling, both
+    unchanged -- persistent defaults to False). The one addition is
+    `_register_running`, via web_server.run()'s `ready` hook, which is what
+    makes `catchfree web --stop`/`--open` from another terminal find this
+    process at all -- without it an attached server would answer to Ctrl-C
+    alone, and the spec calls for both commands to obey the same rule
+    ("Ctrl-C stops an attached one; a backgrounded one needs --stop").
+
+    Refused up front, before a socket is even opened, if a server -- attached
+    or backgrounded -- already claims to be running: one URL file, one
+    server, same as --stop and --open already assume.
+    """
     from .web import server as web_server
+    from .web import urlfile
+
+    running = urlfile.find_running()
+    if running is not None:
+        print("error: catchfree web is already running at %s (pid %d).\n"
+              "       stop it first: catchfree web --stop"
+              % (running["origin"], running["pid"]), file=sys.stderr)
+        return 1
 
     backend, account, user, password, error = _resolve_web_backend(args)
     if backend is None:
@@ -851,20 +918,26 @@ def cmd_web(args):
     try:
         return web_server.run(backend, open_browser=not args.no_browser,
                               account=account, user=user, password=password,
-                              sms_code=args.sms_code, send_sms=args.send_sms)
+                              sms_code=args.sms_code, send_sms=args.send_sms,
+                              ready=_register_running)
     finally:
-        # A clean shutdown already released this backend, inside run()
-        # itself: WebServer.close() -> Bridge.close() -> backend.release()
-        # (see bridge.py). This is for the paths that do not get that far --
-        # a socket that cannot be bound, say. Both backends tolerate a second
-        # release() (ServiceBackend.close() and FakeBackend.logout() are each
-        # idempotent), so calling it unconditionally, rather than tracking
-        # whether run() already did, is the simpler and still-safe choice.
+        # Belt and suspenders with _register_running's own SIGTERM path:
+        # WebServer.stop() knows nothing about this file (see that function's
+        # docstring), so this covers a run() that raised before ever calling
+        # `ready`, same as it always has covered the equivalent case for
+        # --daemon (now cmd_web_background). A clean shutdown already
+        # released the backend inside run() itself (WebServer.close() ->
+        # Bridge.close() -> backend.release()); both backends tolerate a
+        # second release(), so calling it unconditionally is the simpler and
+        # still-safe choice.
+        urlfile.remove()
         backend.release()
 
 
-def cmd_web_daemon(args):
-    """`catchfree web --daemon`: fork, detach, keep serving past this call.
+def cmd_web_background(args):
+    """`catchfree web` with no mode flag: fork, detach, keep serving past this
+    call. The default now that there is no separate --daemon flag to ask for
+    it -- see cmd_web's own docstring.
 
     Refuses up front -- before any fork, on the terminal that ran the
     command -- if a server already claims to be running (urlfile.find_running(),
@@ -888,13 +961,15 @@ def cmd_web_daemon(args):
     anything on the way there raised -- and closes its end. This function
     blocks on the other end until that line arrives or the pipe closes with
     nothing on it (the child died first). That is exactly the amount of
-    blocking `catchfree web` with no flags already does before it prints
+    blocking `catchfree web --foreground` already does before it prints
     anything -- see web_server.run()'s own docstring on startup_login running
-    before start() -- --daemon does not change how long the first login
+    before start() -- backgrounding does not change how long the first login
     takes, only what happens to stdin/stdout/stderr once it is done.
     """
     if not hasattr(os, "fork"):
-        print("error: --daemon needs fork(), which this platform does not provide.",
+        print("error: catchfree web needs fork() to run in the background, "
+              "which this platform does not provide.\n"
+              "       run it attached instead: catchfree web --foreground",
               file=sys.stderr)
         return 1
 
@@ -916,8 +991,8 @@ def cmd_web_daemon(args):
     pid = os.fork()
     if pid == 0:
         os.close(read_fd)
-        _daemon_child(write_fd, backend, account, user, password,
-                     args.sms_code, args.send_sms)
+        _web_child(write_fd, backend, account, user, password,
+                  args.sms_code, args.send_sms)
         os._exit(0)
 
     os.close(write_fd)
@@ -946,16 +1021,17 @@ def cmd_web_daemon(args):
     return 0
 
 
-def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms):
-    """The detached process itself: the child side of cmd_web_daemon's fork.
+def _web_child(write_fd, backend, account, user, password, sms_code, send_sms):
+    """The detached process itself: the child side of cmd_web_background's fork.
 
     Runs as the sole thread of a brand new process -- signal.signal() below
-    is only legal on a process's main thread, and immediately after a fork
-    this thread is that. cmd_web_daemon calls this and then unconditionally
-    os._exit()s, so nothing here ever returns to a caller that could use a
-    return value: every outcome is reported through `write_fd`, once, as one
-    JSON line -- never through stdout/stderr, which by the time web_server.run
-    is called point at /dev/null, not the terminal that ran --daemon.
+    (inside _register_running) is only legal on a process's main thread, and
+    immediately after a fork this thread is that. cmd_web_background calls
+    this and then unconditionally os._exit()s, so nothing here ever returns
+    to a caller that could use a return value: every outcome is reported
+    through `write_fd`, once, as one JSON line -- never through
+    stdout/stderr, which by the time web_server.run is called point at
+    /dev/null, not the terminal that started this.
     """
     from .web import server as web_server
     from .web import urlfile
@@ -990,11 +1066,10 @@ def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms
             pass
 
     def ready(server):
-        # Publish, then arm the clean stop, then -- and only then -- tell the
+        # Publish and arm the clean stop, then -- and only then -- tell the
         # parent it can stop waiting: a caller acting on "ok" must find both
         # already true.
-        urlfile.write(server.origin, server.token, os.getpid())
-        signal.signal(signal.SIGTERM, lambda *_a: server.stop())
+        _register_running(server)
         _report({"ok": True})
 
     try:
@@ -1005,7 +1080,7 @@ def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms
     except Exception as exc:
         _report({"ok": False, "message": str(exc)})
     finally:
-        # Belt and suspenders with run()'s own finally (GuiServer.close() ->
+        # Belt and suspenders with run()'s own finally (WebServer.close() ->
         # Bridge.close() -> backend.release(), same as the foreground path):
         # this covers the file even when run() raised before ever building a
         # server to close, and covers the pipe when neither ready() nor the
@@ -1018,16 +1093,16 @@ def _daemon_child(write_fd, backend, account, user, password, sms_code, send_sms
 
 def cmd_web_open(args):
     """`catchfree web --open`: reopen a browser at an already-running
-    --daemon server. Never starts one: starting a server involves
-    credentials and a Talk2M login, which must not happen as a side effect
-    of "open a window" -- see build_parser's help text for this flag.
+    server. Never starts one: starting a server involves credentials and a
+    Talk2M login, which must not happen as a side effect of "open a window"
+    -- see build_parser's help text for this flag.
     """
     from .web import urlfile
 
     running = urlfile.find_running()
     if running is None:
         print("no catchfree web is running.\n"
-              "       start one: catchfree web --daemon", file=sys.stderr)
+              "       start one: catchfree web", file=sys.stderr)
         return 1
     target = urlfile.url(running)
     if not args.no_browser:
@@ -1040,14 +1115,18 @@ def cmd_web_open(args):
 
 
 def cmd_web_stop(args):
-    """`catchfree web --stop`: SIGTERM the --daemon process, then confirm.
+    """`catchfree web --stop`: SIGTERM the running process, then confirm.
+
+    Works the same whether that process is backgrounded or was started with
+    --foreground: both register themselves the same way (_register_running)
+    and both arm the same SIGTERM handler.
 
     Politely, not --stop-and-forget: this waits (briefly) for the pid to
     actually go away before saying so, and removes the URL file itself as a
-    backstop -- the child's own shutdown already does (see _daemon_child's
-    finally), but a --stop that raced a slower shutdown, or one aimed at a
-    process that died some other way first, must not leave a stale file
-    behind either.
+    backstop -- the process's own shutdown already does (see _web_child's
+    finally, and cmd_web_foreground's), but a --stop that raced a slower
+    shutdown, or one aimed at a process that died some other way first, must
+    not leave a stale file behind either.
     """
     from .web import urlfile
 
@@ -1080,25 +1159,46 @@ def cmd_web_stop(args):
 def cmd_gui(args):
     """`catchfree gui`: the native desktop front end. -> an exit code.
 
-    Shaped like cmd_web, and for the same reasons -- its own credential
-    resolution, its own backend, its own login, none of main()'s -- with one
-    addition: everything it needs from `catchfree.desktop` is imported HERE,
-    inside the function, never at module scope. `import catchfree.cli` has to
-    keep working on a bare server with no Qt installed, and `catchfree --help`
-    has to keep listing this command there (see the spec's "Missing libraries
-    must fail softly"). catchfree.desktop.qt itself is standard-library only
-    for exactly that reason: importing it proves nothing about whether PyQt6
-    is there, which is what makes it safe to import before finding out.
+    Same four-shape vocabulary as `catchfree web` -- a default that
+    backgrounds, --foreground, --open, --stop -- dispatched the same way, with
+    one difference forced by what each front end actually is. --stop and
+    --open are handled FIRST, before anything from `catchfree.desktop` is
+    imported: stopping a process or asking it to raise its own window needs
+    no toolkit, and the spec is explicit that these two must keep working on
+    a box with no PyQt6 installed at all (see qt.py's own module docstring,
+    "Missing libraries must fail softly"). --check and the two shapes that
+    actually start something (--foreground, and the background default) come
+    after, and only they ever import `catchfree.desktop.qt` -- inside this
+    function, never at module scope, for the same reason.
+
+    THE FORK, for the background default, happens inside cmd_gui_background,
+    and specifically BEFORE front_end.run() is ever called there -- that call
+    is what builds the QApplication (inside tray.run(), via
+    qt_module.application()), and a QApplication holds a live connection to
+    the display server that a fork must not duplicate (see
+    cmd_gui_background's own docstring for the detail). Importing PyQt6 itself
+    -- which `desktop_qt.front_end()` below does, to prove the binding and a
+    display are both there -- builds nothing and opens no connection, so it is
+    safe on either side of that fork, and it has to happen HERE, in this
+    (still single) process, so `Unavailable` (missing binding, no display) is
+    reported on the terminal that ran the command rather than lost inside a
+    child whose stderr is about to point at /dev/null.
 
     The backend is never DirectBackend: a desktop application must not run as
     root, so `--backend direct` is refused outright rather than quietly
     downgraded (same shared refusal `web` uses -- see _resolve_web_backend).
 
-    The order below is deliberate. The Qt check comes BEFORE the backend, so
-    someone over SSH on a box with no daemon and no PyQt6 is told about the
-    missing front end -- which is what they asked for -- rather than about a
-    service that would not have helped them.
+    The order below is deliberate past the stop/open split, too: the Qt check
+    comes before the "already running" check, which comes before the backend,
+    so someone over SSH on a box with no daemon and no PyQt6 is told about the
+    missing front end -- what they asked for -- rather than about a gui
+    already running, or a service that would not have helped them.
     """
+    if args.stop:
+        return cmd_gui_stop(args)
+    if args.open:
+        return cmd_gui_open(args)
+
     from .desktop import qt as desktop_qt
 
     if args.check:
@@ -1110,23 +1210,303 @@ def cmd_gui(args):
         print("error: %s" % exc, file=sys.stderr)
         return desktop_qt.EXIT_UNAVAILABLE
 
+    from .web import urlfile
+
+    running = urlfile.find_running_gui()
+    if running is not None:
+        print("error: catchfree gui is already running (pid %d).\n"
+              "       stop it first: catchfree gui --stop"
+              % running["pid"], file=sys.stderr)
+        return 1
+
     backend, account, user, password, error = _resolve_web_backend(args, label="gui")
     if backend is None:
         print("error: %s" % error, file=sys.stderr)
         return 1
+
+    if args.foreground:
+        return cmd_gui_foreground(args, front_end, backend, account, user, password)
+    return cmd_gui_background(args, front_end, backend, account, user, password)
+
+
+def _register_gui_running(tray):
+    """Publish this gui in the URL-file directory, as `gui.json`.
+
+    Shared by --foreground (called in this very process, on the terminal
+    that ran it) and the background default (called in the detached child;
+    see _gui_child) -- same shape as web's own _register_running, and the
+    same reason: `--stop`/`--open` must work identically against either.
+    Only a pid is written -- there is no URL, and no capability token to keep
+    out of `ps`: signalling a process is already scoped to processes this uid
+    owns, by the kernel's own kill(2) check, so a second, application-level
+    secret would defend against nothing this file's 0600 mode does not
+    already cover. See urlfile.py's module docstring ("Two front ends, one
+    mechanism") for why that reasoning does not extend to the web server,
+    which is reachable over a socket any local process can open.
+
+    Unlike web's _register_running, this installs no signal handler: SIGTERM
+    and SIGUSR1 are wired unconditionally by tray.run() itself, the same way
+    it has always wired SIGINT (see tray.py's _wire_signals) -- there is
+    nothing here for this function to arm.
+    """
+    from .web import urlfile
+
+    urlfile.write_gui(os.getpid())
+
+
+def cmd_gui_foreground(args, front_end, backend, account, user, password):
+    """`catchfree gui --foreground`: stay attached; Ctrl-C or `--stop` ends it.
+
+    Shaped like cmd_web_foreground: publish the pid (_register_gui_running,
+    via tray.run()'s own `ready` hook) so another terminal can find and
+    signal this one, then run in THIS process -- no fork, and none needed,
+    because nothing has built a QApplication yet at the point this is called
+    (see cmd_gui's own docstring).
+    """
+    from .desktop import qt as desktop_qt
+    from .web import urlfile
+
     try:
         return front_end.run(backend, account=account, user=user, password=password,
                              sms_code=args.sms_code, send_sms=args.send_sms,
-                             verbose=args.verbose,
-                             web_argv=_web_argv(args))
+                             verbose=args.verbose, web_argv=_web_argv(args),
+                             ready=_register_gui_running)
     except desktop_qt.Unavailable as exc:
+        # The one failure mode qt.application() can still raise at this
+        # point -- see tray.run()'s own docstring -- same handling cmd_gui
+        # used to give it before this shape split in two.
         print("error: %s" % exc, file=sys.stderr)
         return desktop_qt.EXIT_UNAVAILABLE
     finally:
-        # Same belt-and-braces as cmd_web's: a clean shutdown already released
-        # this backend through Tray.shutdown() -> Bridge.close(), and both
-        # backends tolerate a second release().
+        urlfile.remove_gui()
         backend.release()
+
+
+def cmd_gui_background(args, front_end, backend, account, user, password):
+    """`catchfree gui` with no mode flag: fork, detach, keep running past this
+    call. The default now that there is no separate flag to ask for it -- see
+    cmd_gui's own docstring, which is also where the "fork before
+    QApplication" rule is spelled out in full.
+
+    THE FORK HAPPENS HERE, and nothing below it touches Qt beyond what has
+    already run in this (still single) process: `front_end` (the `tray`
+    module) was imported by cmd_gui before this was ever called, and
+    importing it builds no QApplication. `front_end.run()` -- the call that
+    does -- is only ever made from the CHILD, inside _gui_child, strictly
+    after os.fork() has returned there.
+
+    Otherwise identical in shape to cmd_web_background: a pipe carries one
+    JSON line of readiness back from the child (written once the icon/window
+    are up and the pid is published -- see _gui_child's `ready`), this
+    function blocks on it, and every message matches web's own wording with
+    "web" swapped for "gui".
+    """
+    if not hasattr(os, "fork"):
+        print("error: catchfree gui needs fork() to run in the background, "
+              "which this platform does not provide.\n"
+              "       run it attached instead: catchfree gui --foreground",
+              file=sys.stderr)
+        return 1
+
+    from .web import urlfile
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        _gui_child(write_fd, front_end, backend, account, user, password,
+                  args.sms_code, args.send_sms, args.verbose, _web_argv(args))
+        os._exit(0)
+
+    os.close(write_fd)
+    with os.fdopen(read_fd, "r", encoding="utf-8") as reader:
+        line = reader.readline()
+    if not line.strip():
+        # Deliberately terse: the child kept stderr until it was up (see
+        # _gui_child), so if it had anything to say -- a missing plugin, no
+        # display -- it has already said it, on this same terminal, just
+        # above. Repeating "it failed" underneath that is noise; the one fact
+        # worth adding is that nothing was left running.
+        print("error: catchfree gui did not start; nothing is running.",
+              file=sys.stderr)
+        return 1
+    try:
+        status = json.loads(line)
+    except ValueError:
+        print("error: catchfree gui sent an unreadable status while starting.",
+              file=sys.stderr)
+        return 1
+    if not status.get("ok"):
+        print("error: %s" % status.get("message", "failed to start"), file=sys.stderr)
+        return 1
+    published = urlfile.find_running_gui()
+    if published is None:
+        print("error: catchfree gui started but did not publish where it is.",
+              file=sys.stderr)
+        return 1
+    print("catchfree gui: running as pid %d" % published["pid"])
+    print("  raise the window: catchfree gui --open")
+    print("  stop it: catchfree gui --stop")
+    return 0
+
+
+def _gui_child(write_fd, front_end, backend, account, user, password,
+               sms_code, send_sms, verbose, web_argv):
+    """The detached process itself: the child side of cmd_gui_background's
+    fork. Shaped like _web_child -- see that function for what each setup
+    step (setsid, the /dev/null redirects, the single-line pipe protocol) is
+    for. The one thing genuinely different is where the QApplication gets
+    built: `front_end.run()` below is that call, and it happens ONLY here, in
+    the child, never in the parent -- see cmd_gui's own docstring.
+    """
+    from .web import urlfile
+
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    # stdin and stdout go now; STDERR STAYS until the front end has actually
+    # started. Qt's answer to an unusable platform plugin is qFatal(), which
+    # ABORTS the process -- it does not raise, so the `except` below never runs
+    # and nothing is ever written to the pipe. The only thing that can still
+    # say what happened is the fatal guard's own line on stderr (see
+    # desktop/qt.py), and silencing fd 2 here threw that away: the command
+    # reported "exited before it finished starting" while the sentence naming
+    # the missing piece went to /dev/null. Detaching a process must not cost
+    # the reason it failed to detach.
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        if devnull > 2:
+            os.close(devnull)
+    except OSError:
+        pass
+
+    def _silence_stderr():
+        """Once it is running, a background process has no business on a terminal."""
+        try:
+            quiet = os.open(os.devnull, os.O_RDWR)
+            os.dup2(quiet, 2)
+            if quiet > 2:
+                os.close(quiet)
+        except OSError:
+            pass
+
+    reported = []
+
+    def _report(payload):
+        if reported:
+            return
+        reported.append(True)
+        try:
+            os.write(write_fd, (json.dumps(payload) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
+
+    def ready(tray):
+        _register_gui_running(tray)
+        _report({"ok": True})
+        _silence_stderr()
+
+    try:
+        front_end.run(backend, account=account, user=user, password=password,
+                      sms_code=sms_code, send_sms=send_sms, verbose=verbose,
+                      web_argv=web_argv, ready=ready)
+    except Exception as exc:
+        _report({"ok": False, "message": str(exc)})
+    finally:
+        urlfile.remove_gui()
+        backend.release()
+        _report({"ok": False, "message": "exited before starting"})
+
+
+def cmd_gui_open(args):
+    """`catchfree gui --open`: ask an already-running gui to raise its window.
+
+    Never starts one -- same rule as `web --open`. NEEDS NO QT, and imports
+    none: raising a window that belongs to another process cannot be done by
+    reaching into it and calling activateWindow() from here -- a second
+    process holds no reference to the first one's QWindow at all, and even if
+    it somehow did, Wayland restricts activation requests to a window's own
+    process (see window.py's raise_window() docstring: activateWindow() is
+    already only a REQUEST for a window raising itself). So this asks the
+    process that owns the window to do it: SIGUSR1, which tray.run() wires,
+    unconditionally, straight to Tray.show_window() -- the same call a left
+    click on the icon already makes (see tray.py's _wire_signals).
+
+    THE HONEST LIMIT: what happens next is still bounded by the same Wayland
+    rule. On Plasma the window comes up and, if it cannot take focus outright,
+    its taskbar entry is marked as demanding attention -- which is what
+    raise_window() already documents for the ordinary, same-process case.
+    Under a compositor that requires a fresh, input-driven activation token
+    before ANY window may take focus (GNOME's mutter is the strict example),
+    a request with no such token attached -- which is exactly what a signal
+    handler firing outside of any user input produces -- can be silently
+    downgraded further, to "raised but not focused", or ignored outright.
+    There is no stronger guarantee available from outside the process that
+    owns the window, and this function does not claim one.
+    """
+    from .web import urlfile
+
+    if not hasattr(signal, "SIGUSR1"):
+        print("error: catchfree gui --open needs SIGUSR1, which this platform "
+              "does not provide.", file=sys.stderr)
+        return 1
+    running = urlfile.find_running_gui()
+    if running is None:
+        print("no catchfree gui is running.\n"
+              "       start one: catchfree gui", file=sys.stderr)
+        return 1
+    try:
+        os.kill(running["pid"], signal.SIGUSR1)
+    except ProcessLookupError:
+        urlfile.remove_gui()
+        print("no catchfree gui is running.\n"
+              "       start one: catchfree gui", file=sys.stderr)
+        return 1
+    print("catchfree gui: asked pid %d to raise its window." % running["pid"])
+    return 0
+
+
+def cmd_gui_stop(args):
+    """`catchfree gui --stop`: SIGTERM the running gui, then confirm.
+
+    Shaped exactly like cmd_web_stop -- see that function for why this waits
+    (briefly) for the pid to actually go away, and removes the file itself as
+    a backstop even though the process's own shutdown already does (see
+    _gui_child's finally, and cmd_gui_foreground's).
+    """
+    from .web import urlfile
+
+    running = urlfile.find_running_gui()
+    if running is None:
+        print("no catchfree gui is running.", file=sys.stderr)
+        return 0
+    pid = running["pid"]
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        urlfile.remove_gui()
+        print("no catchfree gui is running.", file=sys.stderr)
+        return 0
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        print("warning: catchfree gui (pid %d) did not stop within 5s" % pid,
+              file=sys.stderr)
+    urlfile.remove_gui()
+    print("catchfree gui stopped.")
+    return 0
 
 
 def _web_argv(args):

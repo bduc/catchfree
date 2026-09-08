@@ -121,7 +121,7 @@ Verified the hard way; do not re-derive:
 | `catchfree.py` | executable entry point; the CLI lives in `catchfree/cli.py` |
 | `catchfree/bridge.py` | all front-end logic, stdlib-only, no transport in it, shared by every front end; also settings persistence (`~/.config/catchfree/config.json`) |
 | `catchfree/web/server.py` | the loopback HTTP server that exposes `Bridge` to the browser, and the security model around it |
-| `catchfree/web/urlfile.py` | where a running `catchfree web --daemon` publishes itself |
+| `catchfree/web/urlfile.py` | where a backgrounded (or `--foreground`, self-registered) `catchfree web`/`catchfree gui` publishes itself -- `web.json`/`gui.json`, one shared module |
 | `catchfree/web/assets/` | `index.html`, `style.css`, `app.js` — no build step, no npm |
 | `catchfree/desktop/qt.py` | the ONLY door into the Qt front end: the three soft-failure modes, `--check`. Stdlib-only at module scope — every PyQt6 import is inside a function |
 | `catchfree/desktop/menu.py` | what the tray's menu *says*, decided without Qt: the five icon states, the headline, uptime/throughput, the recent list. Stdlib only |
@@ -163,8 +163,19 @@ from a Windows eCatcher install.
   without opening anything.
 - **The web UI installs nothing.** `catchfree web` binds a loopback port, prints a URL carrying a
   one-time token, and opens the user's browser at it. No venv, no system package, no `--check`.
-  `--no-browser` prints the URL and waits, which is also how you drive it over an SSH-forwarded port
-  and the only way to run it from a script without putting a window on someone's screen.
+- **`web` and `gui` share one vocabulary**: no flags backgrounds (prints the URL / shows the window
+  and tray, then returns the prompt), `--foreground` stays attached with Ctrl-C as the way out,
+  `--open` reaches an already-running one (a browser for `web`, `SIGUSR1` asking the process to raise
+  its own window for `gui` -- a second process cannot call `activateWindow()` on the first one's
+  window, and Wayland restricts even self-raising to a best-effort request) and never starts one,
+  `--stop` (`SIGTERM`) ends it either way it was started. `--no-browser` (web only) prints the URL
+  instead of opening one. Only `--foreground` exits when the last web tab closes; backgrounded, both
+  run until `--stop`. There is no `--daemon` flag any more -- backgrounding is the default, clean
+  break, no alias. Both publish themselves the same way, via `catchfree/web/urlfile.py`
+  (`web.json`/`gui.json`) so a later `--open`/`--stop` invocation -- a separate process with no memory
+  of the first one's argv -- can find them; `gui.json` carries only a pid (no capability token: a
+  `kill(2)` is already scoped to this uid by the kernel, unlike the web server's loopback socket,
+  which any local process can open).
 - `%`-formatting and plain `subprocess`, matching what is there.
 - Platform-dependent behaviour goes behind `IS_WINDOWS` (`is_admin`, `find_openvpn`, `route`,
   the openvpn log regexes). Linux is the target; Windows support exists for testing next to eCatcher.
@@ -213,8 +224,9 @@ Reviewing the web UI in a browser is just the program (`--no-browser` so nothing
 screen, a fresh profile so nothing is served from cache — trap 7):
 
 ```bash
-python3 -m catchfree --backend fake web --no-browser        # prints http://127.0.0.1:PORT/?t=...
+python3 -m catchfree --backend fake web --no-browser        # backgrounds; prints http://127.0.0.1:PORT/?t=...
 chromium --headless=new --user-data-dir=$(mktemp -d) --dump-dom "$URL"
+python3 -m catchfree web --stop                              # when done -- it keeps running otherwise
 ```
 
 Reviewing the tray means running it — and running it means it appears on the user's real panel, so
