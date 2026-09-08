@@ -130,6 +130,7 @@ Verified the hard way; do not re-derive:
 | `catchfree/desktop/tray.py` | `QSystemTrayIcon`, its menu, and the two thread crossings (`EventRelay`, `Worker`). Owns the Bridge, the poller and the window |
 | `catchfree/desktop/model.py` | `FleetModel` (`QAbstractTableModel`) + `FleetProxy` (`QSortFilterProxyModel`). Decides nothing; `fleet.py` does |
 | `catchfree/desktop/window.py` | the fleet window. Holds no session: it renders what the tray hands it and emits intents back |
+| `catchfree/desktop/note.py` | the disconnect-note dialog (`NoteDialog`). Holds no session either: emits `save_requested`/`skip_requested`/`quit_requested`, tray.py does the one write |
 | `tools/fleetdemo.py` | dev-only: the window against a generated 280-site fleet, for measuring and screenshotting offscreen |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
 | `tests/` | the suite; see `tests/README.md` |

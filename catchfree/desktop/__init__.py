@@ -11,12 +11,13 @@ module (PyQt6), and the boundary is drawn deliberately:
   SAYS and what the fleet window SHOWS, both decided without a toolkit, so the
   wording, the state rules, the columns, the filters and the sort orders are
   all testable bare. Anything that is a decision belongs in one of these two.
-- `icon.py`, `tray.py`, `model.py` and `window.py` import PyQt6 at module
-  scope, because a QObject subclass cannot be declared without it. Nothing
-  imports them directly; `qt.front_end()` does, after `qt.load()` has already
-  proved Qt is there. `tray.py` is the only entry point among them -- it owns
-  the Bridge and builds the window; the window owns no session and asks for
-  things by emitting signals at the tray.
+- `icon.py`, `tray.py`, `model.py`, `window.py` and `note.py` import PyQt6 at
+  module scope, because a QObject subclass cannot be declared without it.
+  Nothing imports them directly; `qt.front_end()` does, after `qt.load()` has
+  already proved Qt is there. `tray.py` is the only entry point among them --
+  it owns the Bridge and builds the window and the disconnect-note dialog;
+  neither the window nor the dialog owns a session, and both ask for things
+  by emitting signals at the tray.
 
 Shared display helpers -- byte counts, LAN networks, holder structure -- live
 in `catchfree/display.py`, not in `cli.py`. The dependency arrow points from
