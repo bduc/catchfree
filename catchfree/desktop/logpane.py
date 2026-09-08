@@ -301,8 +301,23 @@ class LogPanel(QWidget):
         # setPlainText and not the cursor dance the history pane does: this
         # runs ten times a second while openvpn is talking, and one string is
         # what makes that free.
+        #
+        # KEEP THE READER'S PLACE. This used to jump to the top on every
+        # render, so during a connect -- the one time anyone reads this pane --
+        # scrolling back to an earlier line lasted until the next openvpn line
+        # arrived, about a tenth of a second. The browser pane settled this
+        # rule already: follow the newest only for someone who is already
+        # there, and never yank the view from someone who is not.
+        #
+        # Anchored on the BOTTOM, not the top. The newest line is first here,
+        # so an arriving line is prepended and every absolute position above it
+        # shifts by one; the distance to the end does not move, because the
+        # old lines are the ones that stay put.
+        bar = self._session.verticalScrollBar()
+        following = bar.value() <= 0
+        from_bottom = bar.maximum() - bar.value()
         self._session.setPlainText("\n".join(lines))
-        self._session.verticalScrollBar().setValue(0)
+        bar.setValue(0 if following else max(0, bar.maximum() - from_bottom))
         self._session_note.setText(
             logs_module.session_log_note(self._events, self._source))
 

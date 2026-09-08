@@ -1607,3 +1607,62 @@ class LogPaneLayoutTests(LogPaneTestCase):
         path = os.path.join(directory, "logs.png")
         self.assertTrue(pixmap.save(path))
         self.assertGreater(os.path.getsize(path), 1000)
+
+
+class SessionLogKeepsTheReadersPlaceTests(WindowTestCase):
+    """New lines must not yank the view from someone reading scrollback.
+
+    This pane re-renders on every event, which during a connect is about ten
+    times a second while openvpn talks -- the one time anyone actually reads
+    it. It used to jump to the top on each render, so scrolling back to an
+    earlier line lasted about a tenth of a second. The browser pane settled
+    the rule already: follow the newest only for someone already there.
+
+    Anchored on the BOTTOM, because the newest line is first here: an arriving
+    line is prepended and shifts every absolute position above it, while the
+    distance to the end does not move.
+    """
+
+    def open_session_log(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.window._on_logs_toggled(True)
+        pane = self.window._logs
+        pane._tabs.setCurrentIndex(1)
+        return pane
+
+    def push(self, count, first=0):
+        for index in range(first, first + count):
+            self.tray._bridge._push(
+                Event("log", "", "openvpn line %d" % index, ""))
+        self.pump_until(lambda: True, timeout=0.4)
+        APP.processEvents()
+
+    def test_a_reader_scrolled_back_stays_where_they_were(self):
+        pane = self.open_session_log()
+        self.push(80)
+        bar = pane._session.verticalScrollBar()
+        bar.setValue(bar.maximum())                 # scrolled to the oldest
+        from_end = bar.maximum() - bar.value()
+        self.push(40, first=80)
+        self.assertEqual(bar.maximum() - bar.value(), from_end,
+                         "new lines moved the reader")
+
+    def test_someone_at_the_newest_end_keeps_following(self):
+        pane = self.open_session_log()
+        self.push(80)
+        bar = pane._session.verticalScrollBar()
+        bar.setValue(0)                             # newest is the top here
+        self.push(40, first=80)
+        self.assertEqual(bar.value(), 0, "stopped following the newest")
+
+    def test_a_reader_part_way_up_is_not_dragged_to_either_end(self):
+        pane = self.open_session_log()
+        self.push(120)
+        bar = pane._session.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2)
+        from_end = bar.maximum() - bar.value()
+        self.push(30, first=120)
+        self.assertEqual(bar.maximum() - bar.value(), from_end)
+        self.assertNotEqual(bar.value(), 0)
