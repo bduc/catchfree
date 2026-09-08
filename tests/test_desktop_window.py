@@ -24,13 +24,17 @@ import time
 import unittest
 from unittest import mock
 
-from catchfree.backend import FAKE_DEVICES, FakeBackend
+from catchfree.backend import (FAKE_DEVICE_LOG, FAKE_DEVICES, FakeBackend,
+                               log_block)
+from catchfree.errors import Fault, Talk2MError
 from catchfree.session import Event, State
 
 APP = None
 Qt = None
 QSystemTrayIcon = None
 fleet_module = None
+logpane_module = None
+logs_module = None
 model_module = None
 qt_module = None
 tray_module = None
@@ -50,7 +54,8 @@ from catchfree.session import STEPS as SESSION_STEPS
 
 def setUpModule():
     global APP, Qt, QSystemTrayIcon
-    global fleet_module, model_module, qt_module, tray_module, window_module
+    global fleet_module, logpane_module, logs_module, model_module
+    global qt_module, tray_module, window_module
     global CONFIG_HOME, PREVIOUS_CONFIG_HOME
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -61,6 +66,8 @@ def setUpModule():
         raise unittest.SkipTest("PyQt6 is not installed")
 
     from catchfree.desktop import fleet as fleet_mod
+    from catchfree.desktop import logpane as logpane_mod
+    from catchfree.desktop import logs as logs_mod
     from catchfree.desktop import model as model_mod
     from catchfree.desktop import qt as qt_mod
     from catchfree.desktop import tray as tray_mod
@@ -69,6 +76,8 @@ def setUpModule():
     Qt = QtNamespace
     QSystemTrayIcon = QtTrayIcon
     fleet_module = fleet_mod
+    logpane_module = logpane_mod
+    logs_module = logs_mod
     model_module = model_mod
     qt_module = qt_mod
     tray_module = tray_mod
@@ -606,11 +615,16 @@ class HeldConnectBackend(FakeBackend):
     def __init__(self, *args, **kwargs):
         FakeBackend.__init__(self, *args, **kwargs)
         self.entered = threading.Event()
-        self.release = threading.Event()
+        # NOT called `release`: Backend.release() is a method every backend
+        # has, and bridge.close() calls it on the way out. An attribute of
+        # that name would shadow it with a threading.Event, and the failure
+        # is silent -- _diagnostic turns "'Event' object is not callable"
+        # into one line on stderr and the release never happens.
+        self.proceed = threading.Event()
 
     def connect(self, device_id):
         self.entered.set()
-        self.release.wait(10.0)
+        self.proceed.wait(10.0)
         return FakeBackend.connect(self, device_id)
 
 
@@ -628,7 +642,7 @@ class ConnectThroughTheWindowTests(WindowTestCase):
         # The worker is now inside connect() and stays there, so the session
         # is genuinely mid-connect while the event below is delivered.
         self.assertTrue(backend.entered.wait(10.0), "connect never started")
-        self.addCleanup(backend.release.set)
+        self.addCleanup(backend.proceed.set)
         # Exactly what the daemon pushes, through the real Bridge pump and the
         # real queued signal.
         self.tray._bridge._push(Event("endpoint", "start", "choosing an endpoint", ""))
@@ -1057,3 +1071,539 @@ class StatusDotTests(WindowTestCase):
         first = self.decoration(model, 0)
         model.set_rows(self.rows_of_every_status())
         self.assertIs(self.decoration(model, 0), first)
+
+
+# -- history and logs ------------------------------------------------------
+#
+# The Qt-free half of this -- newest first, the three outcomes, the two
+# sources, what a line says -- is tests/test_desktop_logs.py. What is here is
+# what only Qt can answer: that selecting a row fetches once rather than 280
+# times, that markup in a line comes out as characters, and that a refused log
+# leaves everything else on screen alone.
+
+class LogBackend(FakeBackend):
+    """A FakeBackend whose device_log can be counted, faulted, or scripted.
+
+    Counting is the point of most of it: "arrowing down a 280-row table must
+    not become 280 daemon RPCs" is not a thing you can see in a screenshot.
+    """
+
+    def __init__(self, *args, **kwargs):
+        FakeBackend.__init__(self, *args, **kwargs)
+        # Appended from the tray's worker thread and read from the test's;
+        # list.append is atomic, and every read here happens after a settle().
+        self.log_calls = []
+        self.log_fault = None
+        self.log_lines = None
+        self.log_gate = None
+
+    def device_log(self, device_id, limit=50):
+        self.log_calls.append(device_id)
+        if self.log_gate is not None:
+            self.log_gate.wait(10.0)
+        if self.log_fault is not None:
+            raise Talk2MError(self.log_fault,
+                              fault=Fault(None, "AccessDenied", self.log_fault,
+                                          "ask an account administrator", ""))
+        if self.log_lines is not None:
+            return log_block(device_id, {"lines": list(self.log_lines), "code": 0,
+                                         "message": "", "startIndex": "0",
+                                         "endIndex": str(len(self.log_lines))})
+        return FakeBackend.device_log(self, device_id, limit=limit)
+
+
+class LogPaneTestCase(WindowTestCase):
+    """A window over a LogBackend, with the fleet already loaded."""
+
+    def build_logs(self, devices=None, **kwargs):
+        backend = LogBackend(delay=0,
+                             devices=devices if devices is not None else big_fleet())
+        tray, window = self.build(backend, **kwargs)
+        self.tray.request_snapshot()
+        self.settle()
+        return tray, window
+
+    def select_device(self, device_id):
+        """Put the cursor on one device, wherever the current sort put it."""
+        row = self.window._proxy.proxy_row_of(device_id)
+        self.assertGreaterEqual(row, 0, "device %r is not in the view" % (device_id,))
+        self.window._table.selectRow(row)
+        APP.processEvents()
+
+    def wait_for_log(self, timeout=10.0):
+        self.assertTrue(
+            self.pump_until(
+                lambda: self.window._logs.outcome() not in (
+                    logs_module.DEVICE_LOG_LOADING, logs_module.DEVICE_LOG_NONE),
+                timeout=timeout),
+            "the history pane never left its loading state")
+
+
+class DeviceLogFetchTests(LogPaneTestCase):
+    def test_selecting_a_row_fetches_that_devices_log_once_and_shows_it(self):
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.settle()
+        self.assertEqual(self.backend.log_calls, [1])
+        self.assertEqual(self.window._logs.outcome(), logs_module.DEVICE_LOG_OK)
+        text = self.window._logs.history_text()
+        # Every canned line for MACHINE-042, decoded, and the newest one first.
+        for line in FAKE_DEVICE_LOG[1]:
+            self.assertIn(line.split(":")[-1][:40], text)
+        self.assertTrue(text.startswith(FAKE_DEVICE_LOG[1][-1]),
+                        "the pane did not open on the most recent entry")
+        # And the pane says which of 280 sites this is.
+        self.assertEqual(self.window._logs._subject.text(), "MACHINE-042")
+
+    def test_a_second_row_is_one_more_call_and_never_the_whole_fleet(self):
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.settle()
+        self.select_device(2)
+        self.wait_for_log()
+        self.settle()
+        self.assertEqual(self.backend.log_calls, [1, 2])
+        self.assertEqual(self.window._logs.device_id(), 2)
+
+    def test_a_poll_that_re_renders_the_fleet_asks_for_nothing(self):
+        # render() -> _on_selection() runs once a second while the window is
+        # open. A fetch from there would be an RPC per second, forever.
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.settle()
+        for _ in range(5):
+            self.window.update_state(dict(self.tray._snapshot))
+            APP.processEvents()
+        self.settle()
+        self.assertEqual(self.backend.log_calls, [1])
+
+    def test_arrowing_across_sixty_rows_issues_one_fetch_for_the_row_it_stopped_on(self):
+        self.build_logs()
+        self.window._table.sortByColumn(fleet_module.COL_NAME,
+                                        Qt.SortOrder.AscendingOrder)
+        APP.processEvents()
+        # No event loop between them, which is what a held arrow key looks
+        # like: selectionChanged is emitted directly, so _on_selection runs
+        # sixty times and the debounce timer is restarted sixty times.
+        start = time.perf_counter()
+        for row in range(60):
+            self.window._table.selectRow(row)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(self.backend.log_calls, [],
+                         "a fetch went out before the selection settled")
+        self.wait_for_log()
+        self.settle()
+        self.assertEqual(len(self.backend.log_calls), 1,
+                         "sixty rows became %d fetches" % len(self.backend.log_calls))
+        self.assertEqual(self.backend.log_calls[0], self.window._proxy.device_id_at(59))
+        # Not a benchmark with a number to beat -- a guard against the shape of
+        # the cost changing. Sixty selection changes are sixty renders of a
+        # status line and one timer restart each; if one of them ever grows a
+        # round trip, this stops being milliseconds.
+        self.assertLess(elapsed, 1.0,
+                        "sixty selection changes took %.0f ms" % (elapsed * 1000))
+
+    def test_nothing_is_fetched_while_the_panel_is_closed(self):
+        self.build_logs()
+        self.window._logs_button.setChecked(False)
+        APP.processEvents()
+        self.select_device(1)
+        self.select_device(2)
+        self.assertFalse(self.pump_until(lambda: bool(self.backend.log_calls),
+                                        timeout=1.0),
+                         "a hidden pane asked the daemon for a log")
+        # And opening it asks for the row that was selected all along.
+        self.window._logs_button.setChecked(True)
+        APP.processEvents()
+        self.wait_for_log()
+        self.settle()
+        self.assertEqual(self.backend.log_calls, [2])
+
+    def test_nothing_is_fetched_while_the_session_log_is_the_tab_on_screen(self):
+        self.build_logs()
+        self.window._logs.show_tab(logpane_module.SESSION_TAB)
+        APP.processEvents()
+        self.select_device(1)
+        self.assertFalse(self.pump_until(lambda: bool(self.backend.log_calls),
+                                        timeout=1.0))
+        self.window._logs.show_tab(logpane_module.HISTORY_TAB)
+        APP.processEvents()
+        self.wait_for_log()
+        self.settle()
+        self.assertEqual(self.backend.log_calls, [1])
+        # Back and forth costs nothing more: the device was already asked for.
+        self.window._logs.show_tab(logpane_module.SESSION_TAB)
+        self.window._logs.show_tab(logpane_module.HISTORY_TAB)
+        self.settle()
+        self.assertEqual(self.backend.log_calls, [1])
+
+    def test_an_answer_for_a_row_nobody_is_on_any_more_is_dropped(self):
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.settle()
+        before = self.window._logs.history_text()
+        stale = {"ok": True, "result": log_block(
+            999, {"lines": ["2020-01-01T00:00:00 STALE:DEV999:from another site"],
+                  "code": 0, "message": "", "startIndex": "0", "endIndex": "1"})}
+        self.assertFalse(self.window.apply_device_log(999, stale))
+        self.assertEqual(self.window._logs.history_text(), before)
+        self.assertNotIn("STALE", self.window._logs.history_text())
+
+    def test_the_device_id_survives_the_round_trip_through_the_worker(self):
+        # It has to: a refusal comes back as an error envelope with no deviceId
+        # in it, so the tag is the only thing that says which site it was for.
+        self.build_logs()
+        seen = []
+        self.window.apply_device_log = lambda device_id, result: seen.append(device_id)
+        self.tray.request_device_log(4)
+        self.settle()
+        self.assertEqual([str(value) for value in seen], ["4"])
+
+
+class DeviceLogOutcomesOnScreenTests(LogPaneTestCase):
+    """Entries, no entries, and a refusal, and they must not look alike."""
+
+    def test_entries(self):
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.assertEqual(self.window._logs.outcome(), logs_module.DEVICE_LOG_OK)
+        self.assertTrue(self.window._logs._history.isVisible())
+        self.assertFalse(self.window._logs._history_filler.isVisible())
+        self.assertNotEqual(self.window._logs.history_text(), "")
+        self.assertEqual(self.window._logs.history_note(), "")
+
+    def test_no_entries(self):
+        self.build_logs()
+        self.select_device(5)           # canned, and with no logbook of its own
+        self.wait_for_log()
+        self.assertEqual(self.window._logs.outcome(), logs_module.DEVICE_LOG_EMPTY)
+        self.assertFalse(self.window._logs._history.isVisible())
+        self.assertEqual(self.window._logs.history_note(),
+                         logs_module.DEVICE_LOG_EMPTY_TEXT)
+        # And the sentence sits under the site name rather than floating in
+        # the middle of a blank pane -- see the filler's own comment.
+        self.assertTrue(self.window._logs._history_filler.isVisible())
+
+    def test_a_refusal(self):
+        self.build_logs()
+        self.backend.log_fault = "You are not allowed to read this device's log."
+        self.select_device(1)
+        self.wait_for_log()
+        self.assertEqual(self.window._logs.outcome(), logs_module.DEVICE_LOG_REFUSED)
+        self.assertFalse(self.window._logs._history.isVisible())
+        note = self.window._logs.history_note()
+        self.assertIn("not allowed", note)
+        self.assertIn("ask an account administrator", note)
+
+    def test_the_three_are_told_apart_by_words_and_not_only_by_colour(self):
+        from catchfree.desktop import icon as icon_module
+        from catchfree.desktop import menu as menu_module
+        self.build_logs()
+        seen = {}
+        self.select_device(1)
+        self.wait_for_log()
+        seen["ok"] = (self.window._logs.outcome(), self.window._logs.history_note())
+        self.select_device(5)
+        self.wait_for_log()
+        seen["empty"] = (self.window._logs.outcome(), self.window._logs.history_note())
+        empty_colour = self.window._logs._history_note.palette().windowText().color().name()
+        self.backend.log_fault = "Access denied."
+        self.select_device(1)
+        self.assertTrue(self.pump_until(
+            lambda: self.window._logs.outcome() == logs_module.DEVICE_LOG_REFUSED))
+        seen["refused"] = (self.window._logs.outcome(), self.window._logs.history_note())
+        refused_colour = self.window._logs._history_note.palette().windowText().color().name()
+
+        outcomes = [outcome for outcome, _note in seen.values()]
+        self.assertEqual(len(set(outcomes)), 3, seen)
+        notes = [note for _outcome, note in seen.values()]
+        self.assertEqual(len(set(notes)), 3, seen)
+        # Colour on top of the words, never instead of them, and out of the
+        # shared state palette rather than a new one.
+        self.assertNotEqual(refused_colour, empty_colour)
+        self.assertEqual(
+            refused_colour,
+            icon_module.state_color(menu_module.FAILED, self.window._dark).name())
+
+    def test_a_refusal_leaves_the_table_the_card_and_the_tunnel_alone(self):
+        self.build_logs()
+        self.backend.connect("LINE-3")
+        self.tray.request_snapshot()
+        self.settle()
+        headline = self.window._headline.text()
+        rows = self.window._model.rowCount()
+        self.assertEqual(headline, "LINE-3")
+
+        self.backend.log_fault = "Access denied."
+        self.select_device(1)
+        self.assertTrue(self.pump_until(
+            lambda: self.window._logs.outcome() == logs_module.DEVICE_LOG_REFUSED))
+        self.settle()
+        self.assertEqual(self.window._headline.text(), headline)
+        self.assertEqual(self.window._model.rowCount(), rows)
+        self.assertEqual(self.window._selected_id, 1)
+        self.assertFalse(self.window._error.isVisible(),
+                         "a refused log was reported as a failed action")
+        self.assertTrue(self.window._disconnect_button.isVisible())
+        self.assertEqual(self.backend.status()["state"], State.CONNECTED)
+
+
+class LogLinesAreCharactersTests(LogPaneTestCase):
+    """A log line is free text written by other people and by Talk2M.
+
+    Qt's AutoText hands a string that "might be rich text" to the HTML engine
+    on its own, so this is the Qt analogue of the innerHTML rule the browser
+    UI holds -- and tests/js/markup.test.js already feeds that one the same
+    hostile line.
+    """
+
+    HOSTILE = ("2026-08-19T07:41:02 USERLOG:DEV1:USR77:LOG><script>window.pwned = "
+               "true;</script><b>bold</b><img src=x onerror=\"pwned()\">")
+
+    def test_markup_in_a_log_line_renders_as_the_characters_it_is(self):
+        self.build_logs()
+        self.backend.log_lines = [self.HOSTILE]
+        self.select_device(1)
+        self.wait_for_log()
+        text = self.window._logs.history_text()
+        self.assertIn("<script>window.pwned = true;</script>", text)
+        self.assertIn("<b>bold</b>", text)
+        self.assertIn("<img src=x onerror=\"pwned()\">", text)
+
+    def test_a_device_name_full_of_markup_stays_a_name(self):
+        devices = [dict(device) for device in FAKE_DEVICES]
+        devices[0] = dict(devices[0], name="<b>MACHINE</b>-042")
+        self.build_logs(devices=devices)
+        self.select_device(1)
+        APP.processEvents()
+        self.assertEqual(self.window._logs._subject.text(), "<b>MACHINE</b>-042")
+        self.assertEqual(self.window._headline.text(), "Not connected")
+
+    def test_every_label_that_carries_someone_elses_text_is_plain(self):
+        # The flag, not the rendering: PlainText is what turns Qt's guessing
+        # off for good, and a label that lost it would only misbehave for the
+        # one string that happens to look like markup.
+        self.build_logs()
+        panel = self.window._logs
+        for label in (panel._subject, panel._history_note, panel._session_note,
+                      self.window._headline, self.window._detail,
+                      self.window._status, self.window._error,
+                      self.window._conflict):
+            self.assertEqual(label.textFormat(), Qt.TextFormat.PlainText,
+                             label.objectName() or label.text())
+
+    def test_no_markup_path_exists_anywhere_in_the_desktop_package(self):
+        # setHtml/insertHtml/appendHtml are the three ways a QTextDocument can
+        # be handed markup. None of them appears; the panes are built with
+        # QTextCursor.insertText, which inserts characters.
+        import ast
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        package = os.path.join(root, "catchfree", "desktop")
+        offenders = []
+        for name in sorted(os.listdir(package)):
+            if not name.endswith(".py"):
+                continue
+            with open(os.path.join(package, name), "r", encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr in (
+                        "setHtml", "insertHtml", "appendHtml", "toHtml"):
+                    offenders.append("%s:%s" % (name, node.attr))
+        self.assertEqual(offenders, [])
+
+    def test_the_log_pane_has_no_stylesheet_either(self):
+        # window.py's rule, for window.py's reason: the point of a native front
+        # end is that it is not the web UI in a different box. The one thing
+        # here that carries state goes through a QPalette instead.
+        import ast
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "catchfree", "desktop", "logpane.py"),
+                  "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        calls = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Attribute) and node.attr == "setStyleSheet"]
+        self.assertEqual(calls, [])
+
+
+class SessionLogTests(LogPaneTestCase):
+    def show_session(self):
+        self.window._logs.show_tab(logpane_module.SESSION_TAB)
+        APP.processEvents()
+
+    def push_openvpn_line(self, text="TUN/TAP device tap0 opened"):
+        """Exactly what the daemon forwards from openvpn's stdout, through the
+        real Bridge pump and the real queued signal."""
+        self.tray._bridge._push(Event("log", "ok", text, ""))
+        self.assertTrue(self.pump_until(
+            lambda: any(event.get("message") == text
+                        for event in self.window._events)),
+            "the openvpn line never reached the window")
+
+    def test_it_shows_the_connect_steps_and_openvpns_own_lines(self):
+        self.build_logs()
+        self.tray.connect_device(1, "MACHINE-042")
+        self.settle(rounds=3)
+        self.push_openvpn_line()
+        self.show_session()
+        text = self.window._logs.session_text()
+        self.assertIn("endpoint", text)
+        self.assertIn("TUN/TAP device tap0 opened", text)
+        # Newest first: the line that just arrived is the one already on screen.
+        self.assertTrue(text.startswith("TUN/TAP device tap0 opened"), text[:120])
+
+    def test_each_filter_selects_the_right_subset(self):
+        self.build_logs()
+        self.tray.connect_device(1, "MACHINE-042")
+        self.settle(rounds=3)
+        self.push_openvpn_line()
+        self.show_session()
+        panel = self.window._logs
+
+        panel.select_source(logs_module.SOURCE_ALL)
+        every = panel.session_text().splitlines()
+        panel.select_source(logs_module.SOURCE_SESSION)
+        session = panel.session_text().splitlines()
+        panel.select_source(logs_module.SOURCE_OPENVPN)
+        openvpn = panel.session_text().splitlines()
+
+        self.assertEqual(openvpn, ["TUN/TAP device tap0 opened"])
+        self.assertNotIn("TUN/TAP device tap0 opened", session)
+        self.assertTrue(any(line.startswith("endpoint") for line in session))
+        self.assertEqual(len(session) + len(openvpn), len(every))
+        panel.select_source(logs_module.SOURCE_ALL)
+        self.assertEqual(panel.session_text().splitlines(), every)
+
+    def test_an_empty_filter_says_which_kind_of_empty_it_is(self):
+        self.build_logs()
+        self.show_session()
+        panel = self.window._logs
+        self.assertEqual(panel.session_note(), logs_module.SESSION_LOG_EMPTY_TEXT)
+        self.tray.connect_device(1, "MACHINE-042")
+        self.settle(rounds=3)
+        self.assertTrue(self.pump_until(lambda: panel.session_text() != ""))
+        panel.select_source(logs_module.SOURCE_OPENVPN)
+        self.assertEqual(panel.session_note(), logs_module.SESSION_LOG_FILTERED_TEXT)
+
+    def test_a_window_built_after_the_connect_still_has_the_backlog(self):
+        # Bridge.logs() replays what this client already did into a window that
+        # did not exist at the time. Without it the pane would be blank until
+        # the next thing happened -- for a tunnel up since morning, all day.
+        backend = LogBackend(delay=0, devices=big_fleet())
+        backend.login("acme", "ann", "secret")
+        backend.connect("MACHINE-042")
+        self.build(backend)
+        self.settle(rounds=2)
+        self.show_session()
+        text = self.window._logs.session_text()
+        self.assertIn("endpoint", text)
+        self.assertIn("route", text)
+
+    def test_the_pane_is_not_rebuilt_while_nobody_is_reading_it(self):
+        # It is fed from openvpn's stdout, which writes about ten lines a
+        # second. Rebuilding a document per line for a tab that is not on
+        # screen is work nobody asked for.
+        self.build_logs()
+        panel = self.window._logs
+        panel.show_tab(logpane_module.HISTORY_TAB)
+        APP.processEvents()
+        rebuilds = []
+        original = panel._render_session
+        panel._render_session = lambda: (rebuilds.append(True), original())[1]
+        for index in range(50):
+            self.tray._bridge._push(Event("log", "ok", "line %d" % index, ""))
+        self.assertTrue(self.pump_until(
+            lambda: any(event.get("message") == "line 49"
+                        for event in self.window._events)))
+        self.assertEqual(rebuilds, [])
+        self.show_session()
+        self.assertEqual(len(rebuilds), 1)
+        self.assertIn("line 49", panel.session_text())
+
+
+class LogPaneLayoutTests(LogPaneTestCase):
+    def test_the_table_keeps_the_height_and_the_log_keeps_its_own(self):
+        self.build_logs()
+        self.window.resize(1180, 760)
+        APP.processEvents()
+        table, panel = self.window._splitter.sizes()
+        self.assertEqual(panel, window_module.LOG_PANEL_HEIGHT)
+        self.assertGreater(table, panel, "the log pane outgrew the fleet table")
+        # A taller window is more fleet, not a taller log.
+        self.window.resize(1180, 1000)
+        APP.processEvents()
+        taller, panel_again = self.window._splitter.sizes()
+        self.assertGreater(taller, table)
+        self.assertEqual(panel_again, window_module.LOG_PANEL_HEIGHT)
+
+    def test_neither_half_can_be_dragged_shut(self):
+        # One switch, one answer: the Logs button hides the panel and the
+        # splitter only ever resizes it, so the two cannot disagree.
+        self.build_logs()
+        self.assertFalse(self.window._splitter.childrenCollapsible())
+
+    def test_the_button_and_ctrl_l_are_the_same_switch(self):
+        self.build_logs()
+        self.assertTrue(self.window._logs_button.isChecked())
+        self.window._logs_button.setChecked(False)
+        APP.processEvents()
+        self.assertFalse(self.window._logs.isVisible())
+        self.assertFalse(self.window._logs_shown)
+        shortcut = next(action for action in self.window.actions()
+                        if action.text() == "Show logs")
+        shortcut.trigger()
+        APP.processEvents()
+        self.assertTrue(self.window._logs_button.isChecked())
+        self.assertTrue(self.window._logs.isVisible())
+
+    def test_closing_the_panel_gives_the_window_its_old_minimum_back(self):
+        # The window has to stay usable at its minimum size, and a pane nobody
+        # wants must not be a floor under how small the window can get.
+        self.build_logs()
+        with_logs = self.window.minimumSizeHint().height()
+        self.window._logs_button.setChecked(False)
+        APP.processEvents()
+        without = self.window.minimumSizeHint().height()
+        self.assertLess(without, with_logs)
+
+    def test_a_customer_with_a_very_long_site_name_cannot_widen_the_minimum(self):
+        # A QLabel with word wrap off reports its whole text as its minimum
+        # width. One sixty-character site name would otherwise be a floor under
+        # how narrow this window can be made, forever.
+        self.build_logs()
+        before = self.window.minimumSizeHint()
+        self.window._logs.set_device(1, "Boulangerie Lambert, four a sole, "
+                                        "hall nord, ligne 4, atelier B" * 3)
+        APP.processEvents()
+        self.assertEqual(self.window.minimumSizeHint(), before)
+
+    def test_it_is_still_usable_at_the_windows_minimum_size(self):
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.window.resize(self.window.minimumSizeHint())
+        APP.processEvents()
+        # Every part of it is still on screen and still says something.
+        self.assertTrue(self.window._logs._history.isVisible())
+        self.assertTrue(self.window._table.isVisible())
+        self.assertTrue(self.window._connect_button.isVisible())
+        self.assertGreater(self.window._splitter.sizes()[0], 0)
+        self.assertGreater(self.window._logs._history.height(), 0)
+
+    def test_the_window_grabs_to_a_picture_with_the_log_in_it(self):
+        self.build_logs()
+        self.select_device(1)
+        self.wait_for_log()
+        self.window.resize(1180, 760)
+        APP.processEvents()
+        pixmap = self.window.grab()
+        self.assertFalse(pixmap.isNull())
+        directory = tempfile.mkdtemp(prefix="catchfree-logshot-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "logs.png")
+        self.assertTrue(pixmap.save(path))
+        self.assertGreater(os.path.getsize(path), 1000)

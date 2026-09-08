@@ -7,17 +7,19 @@ module (PyQt6), and the boundary is drawn deliberately:
   inside the function that needs it, so it can be imported -- and its three
   failure messages tested -- on a box with no Qt at all. It is what `cli.py`
   reaches for, and the only door into the rest of this package.
-- `menu.py` and `fleet.py` are stdlib-only, full stop: what the tray's menu
-  SAYS and what the fleet window SHOWS, both decided without a toolkit, so the
-  wording, the state rules, the columns, the filters and the sort orders are
-  all testable bare. Anything that is a decision belongs in one of these two.
-- `icon.py`, `tray.py`, `model.py`, `window.py` and `note.py` import PyQt6 at
-  module scope, because a QObject subclass cannot be declared without it.
-  Nothing imports them directly; `qt.front_end()` does, after `qt.load()` has
-  already proved Qt is there. `tray.py` is the only entry point among them --
-  it owns the Bridge and builds the window and the disconnect-note dialog;
-  neither the window nor the dialog owns a session, and both ask for things
-  by emitting signals at the tray.
+- `menu.py`, `fleet.py` and `logs.py` are stdlib-only, full stop: what the
+  tray's menu SAYS, what the fleet window SHOWS, and what the two log panes
+  show -- all decided without a toolkit, so the wording, the state rules, the
+  columns, the filters, the sort orders, the log line's grammar and the three
+  outcomes of a device-log fetch are testable bare. Anything that is a
+  decision belongs in one of these three.
+- `icon.py`, `tray.py`, `model.py`, `window.py`, `logpane.py` and `note.py`
+  import PyQt6 at module scope, because a QObject subclass cannot be declared
+  without it. Nothing imports them directly; `qt.front_end()` does, after
+  `qt.load()` has already proved Qt is there. `tray.py` is the only entry
+  point among them -- it owns the Bridge and builds the window and the
+  disconnect-note dialog; neither the window nor the dialog owns a session,
+  and both ask for things by emitting signals at the tray.
 
 Shared display helpers -- byte counts, LAN networks, holder structure -- live
 in `catchfree/display.py`, not in `cli.py`. The dependency arrow points from

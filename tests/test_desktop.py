@@ -659,10 +659,11 @@ class NoThirdPartyImportTests(unittest.TestCase):
 
     def test_the_stdlib_only_desktop_modules_import_too(self):
         done = self._run(
-            "from catchfree.desktop import qt, menu, fleet\n"
+            "from catchfree.desktop import qt, menu, fleet, logs\n"
             "from catchfree import display\n"
             "assert 'PyQt6' not in sys.modules\n"
             "assert fleet.cell_text({'name': 'X'}, fleet.COL_NAME) == 'X'\n"
+            "assert logs.split_log_line('no stamp') == ('', 'no stamp')\n"
             "assert display.format_bytes(None) == '-'\n"
             "print(qt.binding_version())\n")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -716,9 +717,9 @@ class NoThirdPartyImportTests(unittest.TestCase):
     def test_the_only_pyqt_imports_at_module_scope_are_the_widget_modules(self):
         # qt.py is the door everything else goes through, so it must stay
         # importable with no Qt: its own PyQt6 imports live inside functions.
-        # menu.py and fleet.py hold DECISIONS, and a decision that needs a
-        # toolkit to be tested is a decision nobody will test.
-        for name in ("__init__.py", "qt.py", "menu.py", "fleet.py"):
+        # menu.py, fleet.py and logs.py hold DECISIONS, and a decision that
+        # needs a toolkit to be tested is a decision nobody will test.
+        for name in ("__init__.py", "qt.py", "menu.py", "fleet.py", "logs.py"):
             path = os.path.join(REPO_ROOT, "catchfree", "desktop", name)
             with open(path, "r", encoding="utf-8") as handle:
                 for line in handle:

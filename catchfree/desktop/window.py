@@ -52,17 +52,30 @@ five checklist markers -- and it does not come from here either. It comes from
 `icon.py`'s palette, which is the tray's, which is the web UI's, and which
 already follows the session's light/dark scheme. Colouring a state indicator is
 what every native application does; restyling a QPushButton is not.
+
+WHAT IS UNDER THE TABLE
+------------------------------------------------------------------------
+A splitter, and in its lower half `logpane.LogPanel`: the selected site's own
+Talk2M logbook, and this client's session log. See that module for what they
+say and `_build_body` for why they are there rather than in a tab, a dock or a
+second window. The one part of it that belongs to THIS file is the selection,
+because the history pane follows the selection and a fetch costs a daemon RPC:
+`_sync_device_log` is the debounce that keeps arrowing down 280 rows to one
+call, and `device_log_requested` is how it asks -- an intent at the tray, like
+every other thing this window wants, because this window still never touches
+the Bridge.
 """
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QGuiApplication, QKeySequence
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
                              QFormLayout, QFrame, QHBoxLayout, QHeaderView,
                              QLabel, QLineEdit, QPushButton, QSizePolicy,
-                             QTableView, QVBoxLayout, QWidget)
+                             QSplitter, QTableView, QVBoxLayout, QWidget)
 
 from . import fleet as fleet_module
 from . import icon as icon_module
+from . import logpane as logpane_module
 from . import menu as menu_module
 from .model import FleetModel, FleetProxy
 
@@ -93,6 +106,31 @@ DEFAULT_WIDTHS = {
     fleet_module.COL_FIRMWARE: 120,   # a version, plus room for the marker
 }
 
+# How tall the log panel starts, in pixels, and the only number that decides
+# how the window's height is shared.
+#
+# A HEIGHT AND NOT A RATIO, because a ratio is wrong at both ends. The log
+# panel wants about eight lines: fewer is a slot, more is a waste of a pane
+# nobody scrolls in (the browser UI is where a whole connect gets read end to
+# end). The fleet table wants every pixel that is left -- it holds 280 rows and
+# a bigger window should mean more of them on screen, not a taller log. So the
+# panel keeps this height and the table takes all the growth AND all the
+# shrink, which is exactly what QSplitter does with stretch factors of 1 and 0.
+# Drag the handle to change it; the drag wins for the rest of the session.
+LOG_PANEL_HEIGHT = 200
+
+# How long the window waits, after the selection stops moving, before asking
+# the daemon for a device's log.
+#
+# THIS IS THE WHOLE REASON ARROWING DOWN A 280-ROW TABLE IS NOT 280 RPCs. A
+# device_log goes through the tray's single worker thread to a root daemon that
+# serves one request per connection at a time, so a fetch per selection would
+# not merely be wasteful -- it would queue the snapshot poll, and the next
+# Connect click, behind a stack of logs for rows nobody stopped on. Long enough
+# that held arrow keys (which repeat every 30-40 ms) issue nothing at all,
+# short enough that a deliberate click feels answered.
+LOG_FETCH_DEBOUNCE_MS = 250
+
 
 def _dim(widget):
     """Mark a label as secondary text, using the palette rather than a colour.
@@ -105,6 +143,24 @@ def _dim(widget):
     palette.setColor(widget.foregroundRole(), palette.placeholderText().color())
     widget.setPalette(palette)
     return widget
+
+
+def _plain(label):
+    """A QLabel that will never be talked into rendering markup.
+
+    Qt's default text format is AutoText: it looks at the string, decides for
+    itself whether it might be HTML, and switches to the rich-text engine if it
+    thinks so. Almost every label in this window carries text this process did
+    not write -- a device name, a site description, a fault message, whatever
+    openvpn said -- so a site called "<b>Acme</b>" would come out bold and a
+    line ending in an unclosed tag would come out mangled or empty.
+
+    PlainText turns the guessing off. Same rule the browser UI holds with
+    textContent (tests/js/markup.test.js), and the same rule logpane.py holds
+    for the two log panes.
+    """
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    return label
 
 
 class _Facts(QWidget):
@@ -133,7 +189,7 @@ class _Facts(QWidget):
             wanted[label] = value
             if label not in self._rows:
                 caption = _dim(QLabel(label))
-                value_label = QLabel("")
+                value_label = _plain(QLabel(""))
                 value_label.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse)
                 self._form.addRow(caption, value_label)
@@ -178,7 +234,7 @@ class _Checklist(QWidget):
             marker.setAlignment(Qt.AlignmentFlag.AlignCenter)
             caption = QLabel(fleet_module.step_label(step))
             caption.setMinimumWidth(190)
-            message = _dim(QLabel(""))
+            message = _dim(_plain(QLabel("")))
             message.setSizePolicy(QSizePolicy.Policy.Ignored,
                                   QSizePolicy.Policy.Preferred)
             row_layout.addWidget(marker)
@@ -239,6 +295,10 @@ class FleetWindow(QWidget):
     # id is whatever Talk2M sent -- an int through the daemon's JSON, a string
     # out of the settings file -- and PyQt would coerce a typed one.
     connect_requested = pyqtSignal(object, object)
+    # One device's Talk2M logbook, please. Emitted by the debounce timer and
+    # by nothing else -- see _sync_device_log. `object` for the same reason as
+    # above. The answer comes back through apply_device_log().
+    device_log_requested = pyqtSignal(object)
     disconnect_requested = pyqtSignal()
     browser_requested = pyqtSignal()
     quit_requested = pyqtSignal()
@@ -262,6 +322,17 @@ class FleetWindow(QWidget):
         self._pending = None
         self._dark = False
         self._selected_id = None
+        # The device the log panel is ABOUT, and the device a fetch has already
+        # gone out for. Two fields and not one: the pane is switched to a new
+        # site the instant the cursor lands on it, but the fetch waits out
+        # LOG_FETCH_DEBOUNCE_MS first, and a tab switch back to a site already
+        # asked for must not ask again. See _sync_device_log.
+        self._log_device = None
+        self._log_fetched = None
+        # Never isVisible() -- that answers "is this on screen", so it reads
+        # False for every child of a window sitting in the tray. Same trap the
+        # checklist's own comment records, one widget further down.
+        self._logs_shown = True
 
         self.setWindowTitle("catchfree")
         self.resize(DEFAULT_SIZE)
@@ -270,10 +341,15 @@ class FleetWindow(QWidget):
         self._proxy = FleetProxy(self)
         self._proxy.setSourceModel(self._model)
 
+        self._log_timer = QTimer(self)
+        self._log_timer.setSingleShot(True)
+        self._log_timer.setInterval(LOG_FETCH_DEBOUNCE_MS)
+        self._log_timer.timeout.connect(self._request_device_log)
+
         layout = QVBoxLayout(self)
         layout.addWidget(self._build_card())
         layout.addLayout(self._build_filters())
-        layout.addWidget(self._build_table(), 1)
+        layout.addWidget(self._build_body(), 1)
         layout.addLayout(self._build_footer())
 
         self._build_shortcuts()
@@ -295,11 +371,11 @@ class FleetWindow(QWidget):
         self._dot = QLabel("●")
         self._dot.setFixedWidth(18)
         self._dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._headline = QLabel("Not connected")
+        self._headline = _plain(QLabel("Not connected"))
         font = self._headline.font()
         font.setBold(True)
         self._headline.setFont(font)
-        self._detail = _dim(QLabel(""))
+        self._detail = _dim(_plain(QLabel("")))
         head.addWidget(self._dot)
         head.addWidget(self._headline)
         head.addStretch(1)
@@ -309,14 +385,14 @@ class FleetWindow(QWidget):
         # The refusal line: a connect or disconnect the daemon turned down
         # answers with a fault and pushes no event at all, so there is nothing
         # in the checklist to see. Hidden until there is something to say.
-        self._error = QLabel("")
+        self._error = _plain(QLabel(""))
         self._error.setWordWrap(True)
         self._error.setVisible(False)
         outer.addWidget(self._error)
 
         # The route-conflict note. Amber, and the backend's own sentence --
         # vpn.plan_routes made the decision and session.py wrote the words.
-        self._conflict = QLabel("")
+        self._conflict = _plain(QLabel(""))
         self._conflict.setWordWrap(True)
         self._conflict.setVisible(False)
         outer.addWidget(self._conflict)
@@ -366,7 +442,63 @@ class FleetWindow(QWidget):
 
         self._count = _dim(QLabel(""))
         row.addWidget(self._count)
+
+        # The log panel's own switch, here rather than among the footer's
+        # buttons: this row is where the window's VIEW is controlled (what is
+        # searched, which rows are kept, how many there are) and the footer is
+        # where things are DONE (connect, disconnect, quit). Checkable, so it
+        # says which way it is; checked at startup, because a pane nobody can
+        # find is not a feature. Ctrl+L is the same switch -- see
+        # _build_shortcuts.
+        self._logs_button = QPushButton("Logs", self)
+        self._logs_button.setCheckable(True)
+        self._logs_button.setChecked(True)
+        self._logs_button.setToolTip(
+            "Show this device's history and the session log (Ctrl+L).")
+        self._logs_button.toggled.connect(self._on_logs_toggled)
+        row.addWidget(self._logs_button)
         return row
+
+    def _build_body(self):
+        """The fleet table, and under it the two log panes.
+
+        A VERTICAL SPLITTER, and the choice was made against three others:
+
+          * a second window -- two windows to arrange for one fleet, and a log
+            that disappears behind the thing it is about.
+          * a tab beside the table, so the fleet list is what you give up to
+            read a site's history. Backwards: the point of the history is to
+            decide what to do about the row you are looking at.
+          * a QDockWidget, which brings floating, dragging to four edges and a
+            title bar for free -- none of which anyone wants here, and all of
+            which needs a QMainWindow this window deliberately is not.
+
+        A splitter puts the two things in one view, at a ratio the person sets
+        by dragging, and it is the shape every file manager, mail client and
+        IDE on this desktop already uses for "a list, and detail about the
+        selected row". The table gets the stretch, so growing the window grows
+        the fleet list and not the log.
+
+        NEITHER SIDE IS COLLAPSIBLE. Dragging the log shut would be a second
+        way to hide it, disagreeing with the Logs button about which state it
+        is in -- and a collapsed splitter section leaves a handle at the very
+        edge of the window that is genuinely hard to grab back. One switch, one
+        answer: the button hides, the splitter only ever resizes.
+        """
+        splitter = QSplitter(Qt.Orientation.Vertical, self)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_table())
+        self._logs = logpane_module.LogPanel(splitter)
+        self._logs.tab_changed.connect(lambda _index: self._sync_device_log())
+        splitter.addWidget(self._logs)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        # The first number only has to be "more than the window will ever give
+        # this": with stretch 1 against 0, QSplitter takes the whole difference
+        # out of the table and leaves the panel at the height it was asked for.
+        splitter.setSizes([DEFAULT_SIZE.height(), LOG_PANEL_HEIGHT])
+        self._splitter = splitter
+        return splitter
 
     def _build_table(self):
         table = QTableView(self)
@@ -409,7 +541,7 @@ class FleetWindow(QWidget):
         # who would be disconnected, or why this one cannot be connected to at
         # all -- and a fact that expires after five seconds is a fact someone
         # will miss.
-        self._status = _dim(QLabel(""))
+        self._status = _dim(_plain(QLabel("")))
         self._status.setWordWrap(True)
         row.addWidget(self._status, 1)
 
@@ -472,6 +604,12 @@ class FleetWindow(QWidget):
         clear.triggered.connect(self._search.clear)
         self.addAction(clear)
 
+        show_logs = QAction("Show logs", self)
+        show_logs.setShortcut(QKeySequence("Ctrl+L"))
+        show_logs.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        show_logs.triggered.connect(self._logs_button.toggle)
+        self.addAction(show_logs)
+
         close = QAction("Close window", self)
         close.setShortcut(QKeySequence.StandardKey.Close)
         close.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
@@ -511,6 +649,38 @@ class FleetWindow(QWidget):
         """
         self._events.append(payload or {})
         del self._events[:-EVENT_MEMORY]
+
+    def seed_events(self, rows):
+        """Everything Bridge.logs() replayed, put in FRONT of the buffer.
+
+        The daemon keeps the events this client has produced, and the window
+        is usually built long after the interesting ones -- a login, or the
+        connect that is currently up. Without this the session pane would be
+        blank until the next thing happened, which for a tunnel that has been
+        up since morning is "for the rest of the day".
+
+        In front, and only what fits: these are older than anything already
+        buffered, so appending them would put the past at the top of a pane
+        that reads newest first. Called once, by the tray, right after it
+        adopts this window; a live event that raced the reply lands twice at
+        worst, which is one duplicate line in a log pane and not worth a
+        sequence number to prevent.
+        """
+        rows = [row for row in (rows or ()) if isinstance(row, dict)]
+        if not rows:
+            return
+        self._events[:0] = rows
+        del self._events[:-EVENT_MEMORY]
+        self._logs.set_events(self._events)
+
+    def apply_device_log(self, device_id, result):
+        """One device's Talk2M logbook, as answered. ON THE GUI THREAD.
+
+        Handed straight to the panel, which is what drops it when it is stale
+        -- see logpane.apply_device_log. Nothing else in this window moves: a
+        refused or late log must not touch the table, the card or the tunnel.
+        """
+        return self._logs.apply_device_log(device_id, result)
 
     def set_error(self, error):
         """A refusal, straight out of a Bridge error envelope. None clears it."""
@@ -605,6 +775,14 @@ class FleetWindow(QWidget):
         self._update_count()
         self._on_selection()
 
+        # The session pane, from the same buffer the checklist is derived
+        # from. Free when the pane is closed or the history tab is up: the
+        # panel only rebuilds its document when it is actually being read (see
+        # logpane._maybe_render_session), which matters because this line runs
+        # once per openvpn log line during a connect.
+        self._logs.set_dark(self._dark)
+        self._logs.set_events(self._events)
+
     def _refresh_dark(self):
         app = QApplication.instance()
         self._dark = icon_module.is_dark(app) if app is not None else False
@@ -652,6 +830,7 @@ class FleetWindow(QWidget):
     def _on_selection(self):
         row = self._selected_row()
         self._selected_id = None if row is None else row.get("id")
+        self._sync_device_log(row)
         if row is None:
             self._connect_button.setEnabled(False)
             self._connect_button.setToolTip("Select a device.")
@@ -680,6 +859,68 @@ class FleetWindow(QWidget):
         # disconnect the connection on screen reads as a bug.
         connected_id = fleet_module.connected_device_id(self._snapshot)
         self._status.setText(fleet_module.holder_note(row, connected_id) or reason)
+
+    # -- the device log: one fetch per site someone actually stopped on
+
+    def _sync_device_log(self, row=None):
+        """Keep the history pane pointed at the selected row. Asks at most once.
+
+        Called from _on_selection -- which means from every render, which means
+        once a second while the window is open -- and from the two things that
+        can make an already-selected row worth asking about after all: the
+        panel being switched on, and the history tab being brought forward.
+
+        THREE GUARDS, and each stops a different flood:
+
+          * the pane is only switched when the SELECTED ID CHANGES, so a poll
+            that re-renders 280 unchanged rows asks for nothing.
+          * the fetch waits out a single-shot timer that every selection change
+            restarts, so arrowing through fifty rows issues one fetch, for the
+            row the cursor stopped on, and none for the forty-nine it passed.
+          * a device already asked for is not asked for again (_log_fetched),
+            so switching tabs back and forth is free. Selecting away and back
+            DOES ask again -- "what has happened at this site" is worth a fresh
+            answer, which is app.js's rule for a re-expanded row.
+
+        Nothing is fetched at all while the panel is hidden or the session log
+        is the tab on screen. A device_log is a round trip to Talk2M through a
+        root daemon; spending one on a pane nobody is looking at is exactly the
+        kind of politeness this client owes an account it shares with people.
+        """
+        wanted = self._selected_id
+        if wanted != self._log_device:
+            self._log_device = wanted
+            self._log_fetched = None
+            self._log_timer.stop()
+            if row is None and wanted is not None:
+                row = self._selected_row()
+            name = (row or {}).get("name") or ""
+            self._logs.set_device(wanted, name)
+        if wanted is None or not self._logs_wanted():
+            return
+        if self._log_fetched == wanted:
+            return
+        self._log_timer.start()
+
+    def _logs_wanted(self):
+        """Whether the history pane is on screen at all. Never isVisible()."""
+        return self._logs_shown and self._logs.current_tab() == logpane_module.HISTORY_TAB
+
+    def _request_device_log(self):
+        """The debounce expired. The ONLY place device_log_requested is emitted."""
+        device_id = self._log_device
+        if device_id is None or not self._logs_wanted():
+            return
+        if self._log_fetched == device_id:
+            return
+        self._log_fetched = device_id
+        self.device_log_requested.emit(device_id)
+
+    def _on_logs_toggled(self, shown):
+        self._logs_shown = bool(shown)
+        self._logs.setVisible(self._logs_shown)
+        self._logs.set_shown(self._logs_shown)
+        self._sync_device_log()
 
     def _connect_selected(self):
         row = self._selected_row()

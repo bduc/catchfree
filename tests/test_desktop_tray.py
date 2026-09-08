@@ -887,13 +887,32 @@ class QtCannotStartTests(unittest.TestCase):
     ordinary exit status, and the only way to prove it is to let it happen.
     """
 
-    def _run(self, platform):
+    def _env(self, platform):
+        """The child's environment: a broken platform, and NOBODY ELSE'S RUNTIME DIR.
+
+        XDG_RUNTIME_DIR is thrown away and replaced with an empty directory,
+        which matters for the whole-command test below: `catchfree gui` asks
+        urlfile.find_running_gui() whether a gui is already up before it does
+        anything else, and inheriting the real one means the child finds --
+        and reports on -- whatever `catchfree gui` the person running this
+        suite happens to have on their own desktop. It then exits with "already
+        running" and never reaches the Qt failure this class exists to test.
+        The same trap test_desktop.py's setUpModule already avoids, one file
+        over.
+        """
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = platform
+        runtime = tempfile.mkdtemp(prefix="catchfree-qt-fail-tests-")
+        self.addCleanup(shutil.rmtree, runtime, True)
+        env["XDG_RUNTIME_DIR"] = runtime
+        return env
+
+    def _run(self, platform):
         return subprocess.run(
             [sys.executable, "-c",
              "from catchfree.desktop import qt; qt.application(); print('started')"],
-            cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+            cwd=REPO_ROOT, env=self._env(platform), capture_output=True,
+            text=True, timeout=120)
 
     def test_a_missing_platform_plugin_exits_cleanly_with_advice(self):
         done = self._run("no-such-platform")
@@ -922,12 +941,11 @@ class QtCannotStartTests(unittest.TestCase):
         self.assertIn("Qt said:", done.stderr)
 
     def test_the_same_happens_through_the_command_itself(self):
-        env = dict(os.environ)
-        env["QT_QPA_PLATFORM"] = "no-such-platform"
         done = subprocess.run(
             [sys.executable, "-m", "catchfree", "--credentials", "/nonexistent",
              "--backend", "fake", "gui"],
-            cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+            cwd=REPO_ROOT, env=self._env("no-such-platform"),
+            capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 1)
         self.assertIn("catchfree web", done.stderr)
         self.assertNotIn("Traceback", done.stderr)

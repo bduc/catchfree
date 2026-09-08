@@ -212,6 +212,16 @@ the connection itself: the five-step checklist while connecting, then the live g
 routes, throughput and latency, and Disconnect. A left click on the tray icon raises it, and closing
 it leaves the application running in the panel.
 
+Under the table, on a splitter you can drag (and a `Logs` button, or Ctrl+L, that puts it away), are
+two panes that are deliberately two different things:
+
+- **History** — Talk2M's own permanent logbook for the *selected* site, newest first: status changes,
+  who connected and when, and the notes people left after a repair. Fetched only for the row you
+  stop on, never for the fleet. If your Talk2M user is not allowed to read it, the pane says so
+  instead of pretending the site has no history.
+- **Session log** — what this client is doing right now: the connect steps, and every line openvpn
+  writes. `All / Session / OpenVPN` picks which.
+
 Like the web UI it is `ServiceBackend`-only and never runs privileged; unlike it, it needs a desktop.
 
 ```bash
@@ -287,10 +297,9 @@ is in **[PROTOCOL.md](PROTOCOL.md)**. Read it before changing the client.
 - **NAP/stunnel (443) fallback** for sites where both UDP 1194 and TCP are blocked. eCatcher wraps
   OpenVPN in stunnel there; see `Talk2MClientStunnel.ovpn` and `stunnel.conf` in the eCatcher install.
 - **Multi-device access** in one process (needs one Talk2M user per concurrent device).
-- **A device's Talk2M logbook in the fleet window.** `Bridge.device_log`/`add_device_log` are there
-  and the CLI uses them; the window shows neither yet, so leaving a note on disconnect is still
-  `catchfree disconnect --note`.
-- **Remembering the window's own geometry and column widths** across restarts.
+- **Remembering the window's own geometry, column widths and splitter position** across restarts.
+- **Paging further back through a device's logbook.** The History pane shows the most recent entries
+  and says when there are older ones behind them; there is no "load more" yet.
 
 ## Regenerating the decompiled reference
 

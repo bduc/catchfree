@@ -126,10 +126,12 @@ Verified the hard way; do not re-derive:
 | `catchfree/desktop/qt.py` | the ONLY door into the Qt front end: the three soft-failure modes, `--check`. Stdlib-only at module scope — every PyQt6 import is inside a function |
 | `catchfree/desktop/menu.py` | what the tray's menu *says*, decided without Qt: the five icon states, the headline, uptime/throughput, the recent list. Stdlib only |
 | `catchfree/desktop/fleet.py` | what the fleet *window* shows, decided without Qt: the eight columns, the search, the four chips, the sort keys, the checklist, the recent-id codec. Stdlib only |
+| `catchfree/desktop/logs.py` | what the two *log panes* show, decided without Qt: a log line's grammar, newest-first, the device log's three outcomes, the two session sources. Stdlib only |
 | `catchfree/desktop/icon.py` | the tray icon, painted with `QPainter` — no PNGs. Follows the session's colour scheme, so the palette is `style.css`'s two blocks |
 | `catchfree/desktop/tray.py` | `QSystemTrayIcon`, its menu, and the two thread crossings (`EventRelay`, `Worker`). Owns the Bridge, the poller and the window |
 | `catchfree/desktop/model.py` | `FleetModel` (`QAbstractTableModel`) + `FleetProxy` (`QSortFilterProxyModel`). Decides nothing; `fleet.py` does |
-| `catchfree/desktop/window.py` | the fleet window. Holds no session: it renders what the tray hands it and emits intents back |
+| `catchfree/desktop/window.py` | the fleet window. Holds no session: it renders what the tray hands it and emits intents back. Owns the selection, and therefore the debounce that keeps a device-log fetch to one per site someone stopped on |
+| `catchfree/desktop/logpane.py` | the two panes under the table: **History** (Talk2M's own logbook for the selected device) and **Session log** (this client's events, `all/session/openvpn`). `QPlainTextEdit`, so a log line containing markup is characters and not HTML — no `setHtml` anywhere in the package |
 | `catchfree/desktop/note.py` | the disconnect-note dialog (`NoteDialog`). Holds no session either: emits `save_requested`/`skip_requested`/`quit_requested`, tray.py does the one write |
 | `tools/fleetdemo.py` | dev-only: the window against a generated 280-site fleet, for measuring and screenshotting offscreen |
 | `packaging/catchfreed.service` | the systemd unit for `catchfreed` |
@@ -198,15 +200,18 @@ planning, fault translation, the connect state machine, dump redaction — plus 
 security model, endpoint by endpoint (`tests/test_web_server.py`). It never calls Talk2M. Live calls
 are still the only proof the protocol matches, so run `list` after touching transport or login.
 
-The desktop front end is split across four files for the same reason its package is. Two need no Qt
-at all: `tests/test_desktop.py` (the menu's wording and state rules, the three soft-failure
-messages, and the subprocess that blocks `PyQt6` outright) and `tests/test_desktop_fleet.py` (the
-window's columns, search, chips, sort keys, holder wording, checklist and recent-id codec). Two
-drive a real `QApplication` under `offscreen` and skip whole when PyQt6 is absent, so the suite
-still runs on a bare box: `tests/test_desktop_tray.py` — the queued signal proved to run its slot on
-the GUI thread and not the emitter's, a slow or raising slot proved not to reach Bridge's pump
-thread, and Quit proved not to disconnect — and `tests/test_desktop_window.py`, which loads 280 rows,
-counts each filter, connects through the window's own button and watches the checklist advance.
+The desktop front end is split across five files for the same reason its package is. Three need no
+Qt at all: `tests/test_desktop.py` (the menu's wording and state rules, the three soft-failure
+messages, and the subprocess that blocks `PyQt6` outright), `tests/test_desktop_fleet.py` (the
+window's columns, search, chips, sort keys, holder wording, checklist and recent-id codec) and
+`tests/test_desktop_logs.py` (a log line's grammar, newest-first, the device log's three outcomes,
+the two session sources). Two drive a real `QApplication` under `offscreen` and skip whole when
+PyQt6 is absent, so the suite still runs on a bare box: `tests/test_desktop_tray.py` — the queued
+signal proved to run its slot on the GUI thread and not the emitter's, a slow or raising slot proved
+not to reach Bridge's pump thread, and Quit proved not to disconnect — and
+`tests/test_desktop_window.py`, which loads 280 rows, counts each filter, connects through the
+window's own button, watches the checklist advance, and proves that arrowing across sixty rows costs
+exactly one `device_log` call and that a line containing `<script>` comes out as characters.
 
 Anything asserting on a widget's `isVisible()` has to `show()` the window first: Qt answers "is this
 on screen", not "would this be drawn", so every child of a hidden window reports False regardless of

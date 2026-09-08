@@ -87,6 +87,18 @@ WEB_START_TIMEOUT = 120.0
 # carry a paragraph explaining that there was nowhere to put this; there is.
 RECENT_MEMORY = fleet_module.RECENT_MEMORY
 
+# The worker tag a device-log fetch carries, with the device id appended.
+#
+# Worker.done hands every listener (tag, result) and nothing else, and the id
+# has to survive the round trip: a refusal comes back as an error envelope with
+# no deviceId in it, so the answer alone cannot say which site it was for. That
+# matters because the selection moves while a fetch is in flight -- see
+# window.py's _sync_device_log and logpane's apply_device_log, which is where
+# the comparison actually happens. A prefix rather than a second signal because
+# there is ONE tag namespace on Worker.done, deliberately (window.py's header
+# says why), and a self-describing tag keeps it that way.
+DEVICE_LOG_TAG = "device-log:"
+
 _STOP = object()
 
 
@@ -359,6 +371,9 @@ class Tray(QObject):
         window.connect_requested.connect(
             lambda device_id, name: _guard("window-connect", self.connect_device,
                                            device_id, name))
+        window.device_log_requested.connect(
+            lambda device_id: _guard("window-device-log",
+                                     self.request_device_log, device_id))
         window.disconnect_requested.connect(
             lambda: _guard("window-disconnect", self.disconnect_device))
         window.browser_requested.connect(lambda: _guard("window-open", self._open_web))
@@ -366,6 +381,12 @@ class Tray(QObject):
         window.visibility_changed.connect(
             lambda visible: _guard("window-visible", self._window_shown, visible))
         window.update_state(self._snapshot, self._last_fail, self._pending)
+        # The session log's backlog, once. Bridge.logs() replays what this
+        # client has already done -- the login, and the connect that is
+        # currently up -- into a window that was built long after any of it
+        # happened. Live events reach the same buffer through EventRelay from
+        # here on, so this is asked for exactly once and never polled.
+        self._worker.submit("logs", self._bridge.logs)
 
     def show(self, with_icon=True):
         """Start polling, and put the icon on the panel if there is one.
@@ -541,6 +562,23 @@ class Tray(QObject):
             return
         self._snapshot_in_flight = True
         self._worker.submit("snapshot", self._bridge.snapshot)
+
+    def request_device_log(self, device_id):
+        """Ask the daemon for one device's Talk2M logbook. Read-only, like
+        everything else here except the disconnect note.
+
+        NOT guarded against a second one being in flight, unlike
+        request_snapshot: the window has already decided this is worth asking
+        (see its LOG_FETCH_DEBOUNCE_MS), and refusing a second fetch here would
+        mean a person who moved on to another site got the first site's log or
+        nothing at all. Two are serialised by the worker's single thread and
+        the later answer is the one that matches the selection; the earlier one
+        is dropped on arrival rather than drawn.
+        """
+        if self._closed:
+            return
+        self._worker.submit(DEVICE_LOG_TAG + str(device_id),
+                            lambda: self._bridge.device_log(device_id))
 
     def _tick(self):
         # Uptime is recomputed from `since` on every tick with no round trip
@@ -756,6 +794,20 @@ class Tray(QObject):
                 # The state the daemon is in now is worth one call, whichever
                 # way it went.
                 self.request_snapshot()
+            elif tag.startswith(DEVICE_LOG_TAG):
+                # Straight through to the window, which is the only thing that
+                # knows what is selected NOW and therefore the only thing that
+                # can tell a stale answer from a current one. A refusal is
+                # rendered inside the pane and nowhere else -- no notification,
+                # no request_snapshot, nothing that touches the table, the card
+                # or the tunnel: a log this account may not read is not a
+                # failure of anything the person was doing.
+                if self._window is not None:
+                    self._window.apply_device_log(tag[len(DEVICE_LOG_TAG):], result)
+            elif tag == "logs":
+                if isinstance(result, dict) and result.get("ok") \
+                        and self._window is not None:
+                    self._window.seed_events(result.get("rows") or [])
             elif tag == "note-categories":
                 if isinstance(result, dict) and result.get("ok"):
                     self._note_categories = list(result.get("categories") or [])

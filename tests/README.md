@@ -14,7 +14,7 @@ is that check.
 
 ## The desktop front end
 
-Four files, split the way the package is: two that need no Qt, two that drive a real
+Five files, split the way the package is: three that need no Qt, two that drive a real
 `QApplication`.
 
 `test_desktop.py` needs no Qt at all: the menu's wording and state rules (`catchfree/desktop/menu.py`),
@@ -27,6 +27,14 @@ uninstalling anything.
 keys, the holder wording, the security marker, the checklist, the recent-id codec — plus the shared
 formatters in `catchfree/display.py` and a scan proving no front end imports from `cli.py`.
 
+`test_desktop_logs.py` needs no Qt either: the two log panes' decisions
+(`catchfree/desktop/logs.py`) — how much of a log line is ever parsed (the leading timestamp, and
+nothing else), that a line which does not match is rendered whole rather than dropped, newest-first,
+the device log's three outcomes told apart (entries, no entries, a refusal — and a partial block
+counts as a refusal, because eCatcher only trusts `lines` when `code == 0`), and the two session
+sources. There is no third source: `session.Event` has no source field, so an "API" chip would
+filter a list that can never match it.
+
 `test_desktop_tray.py` drives a real `QApplication`. It forces `QT_QPA_PLATFORM=offscreen` in
 `setUpModule` and then asserts the platform actually is offscreen, skipping rather than risking a
 tray icon or a window on the reviewer's desktop; it skips whole when PyQt6 is missing. Offscreen is
@@ -38,7 +46,11 @@ tests worth reading first are the one asserting the queued signal's slot runs on
 `test_desktop_window.py` drives the window under the same rules: 280 rows loaded, every filter
 counted, a connect made through the window's own button with the checklist watched as it advances,
 and Quit proved not to drop a tunnel against a backend whose `owns_tunnel` is False — a plain
-`FakeBackend` owns its tunnel and legitimately ends it on release, which would hide the bug.
+`FakeBackend` owns its tunnel and legitimately ends it on release, which would hide the bug. The log
+panes' Qt half is here too: arrowing across sixty rows proved to cost exactly one `device_log` call
+(the debounce), a poll that re-renders the fleet proved to cost none, an answer for a row nobody is
+on any more proved to be dropped rather than drawn, and a line containing `<script>` proved to come
+out as those nine characters.
 
 Two Qt traps this file exists to remember. **A hidden window's children all report `isVisible()`
 False** whatever their own state is — Qt answers "is this on screen", not "would this be drawn" — so
