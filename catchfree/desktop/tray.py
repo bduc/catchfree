@@ -74,10 +74,10 @@ POLL_OPEN_MS = 1000
 # for it either.
 WORKER_JOIN_TIMEOUT = 2.0
 
-# How long `Open catchfree` waits for a `catchfree web --daemon` it started to
-# come up. That command blocks until the child has bound its socket AND
-# finished its Talk2M login, so this has to cover a real login, not just a
-# fork.
+# How long `Open catchfree` waits for a backgrounded `catchfree web` it
+# started to come up. That command blocks until the child has bound its
+# socket AND finished its Talk2M login, so this has to cover a real login,
+# not just a fork.
 WEB_START_TIMEOUT = 120.0
 
 # How many devices this front end remembers connecting to. Persisted now, in
@@ -606,7 +606,7 @@ class Tray(QObject):
                 self._open_web()
 
     def _open_web(self):
-        """Open the browser UI, starting a `web --daemon` server if there is none.
+        """Open the browser UI, backgrounding a `catchfree web` if there is none.
 
         Submitted to the worker, not run here: finding a server is a file
         read, but starting one blocks for a whole Talk2M login.
@@ -616,9 +616,9 @@ class Tray(QObject):
     def _open_web_blocking(self):
         """CALLED ON THE WORKER THREAD. Touches no widget.
 
-        urlfile.find_running() is the one mechanism for "is a `catchfree web
-        --daemon` up", shared with `web --open`/`--stop`; a second way to
-        answer that question would be a second way to get it wrong.
+        urlfile.find_running() is the one mechanism for "is a `catchfree web`
+        up", shared with `web --open`/`--stop`; a second way to answer that
+        question would be a second way to get it wrong.
         """
         record = urlfile.find_running()
         if record is None:
@@ -724,9 +724,16 @@ class Tray(QObject):
 
 
 def _launch_web_daemon(argv_extra=()):
-    """Start `catchfree web --daemon`, blocking until it is serving.
+    """Background a `catchfree web`, blocking until it is serving.
 
     CALLED ON THE WORKER THREAD.
+
+    No `--daemon` here: that flag is gone (see cli.py's build_parser and
+    cmd_web) -- backgrounding is what `catchfree web` does with no mode flag
+    at all now, and passing the old flag would be an unrecognized argument,
+    which argparse answers with exit(2) and nothing started. `--no-browser`
+    stays: this call wants the pid and the published URL, not a second
+    browser window opened by the child itself.
 
     NO CREDENTIALS ARE PASSED. Not on argv -- argv is world-readable through
     ps and /proc -- and not in the environment either: the child resolves
@@ -746,13 +753,13 @@ def _launch_web_daemon(argv_extra=()):
     root = os.path.dirname(package)
     env["PYTHONPATH"] = root + os.pathsep + existing if existing else root
     command = [sys.executable, "-m", "catchfree"] + list(argv_extra) + \
-              ["web", "--daemon", "--no-browser"]
+              ["web", "--no-browser"]
     try:
         subprocess.run(command, env=env, timeout=WEB_START_TIMEOUT,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        _warn("web --daemon", exc)
+        _warn("web", exc)
 
 
 def build(backend, account=None, user=None, password=None, sms_code=None,

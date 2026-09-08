@@ -740,21 +740,23 @@ def cmd_connect(backend, args):
 
 
 def _resolve_web_backend(args, label="web"):
-    """Credentials, then a backend -- shared by the foreground and --daemon
-    paths of `catchfree web`, and by `catchfree gui`. Returns (backend,
-    account, user, password, error): on success `error` is None; on refusal
-    `backend` is None and `error` is the message (unprefixed, exactly what
-    used to follow "error: " here) describing why.
+    """Credentials, then a backend -- shared by the --foreground and
+    background-default paths of `catchfree web`, and by `catchfree gui`
+    (both its shapes too). Returns (backend, account, user, password,
+    error): on success `error` is None; on refusal `backend` is None and
+    `error` is the message (unprefixed, exactly what used to follow
+    "error: " here) describing why.
 
     `label` only names the subcommand in that refusal. The rule it describes
     is the same one for both front ends and is not negotiable per caller: a
     front end never runs as root.
 
-    Nothing is printed in here, unlike every other refusal in this file:
-    `--daemon` needs to route this same text through a pipe to a process
-    that has not detached yet, instead of to a stderr that is about to point
-    at /dev/null, and printing it here as well as there would show it
-    twice on the one path (the foreground default) that can print directly.
+    Nothing is printed in here, unlike every other refusal in this file: the
+    background default needs to route this same text through a pipe to a
+    process that has not detached yet, instead of to a stderr that is about
+    to point at /dev/null, and printing it here as well as there would show
+    it twice on the attached path (cmd_web_foreground/cmd_gui_foreground)
+    that can print directly.
 
     That backend is never DirectBackend. The web UI must not run as root
     (CLAUDE.md; the GUI design doc) -- it serves HTTP on a loopback socket,
@@ -770,10 +772,11 @@ def _resolve_web_backend(args, label="web"):
     no thread of its own (FakeBackend.login() touches only in-process canned
     data, and ServiceBackend does not open its socket until first used --
     see service.py's _ensure()), which is what makes forking right after
-    this call, in cmd_web_daemon, safe. `fork()` only reliably preserves the
-    calling thread; anything already running on another thread at the
-    moment of the call would vanish in the child, along with any lock it
-    happened to be holding.
+    this call -- in cmd_web_background, or in cmd_gui_background by way of
+    cmd_gui itself -- safe. `fork()` only reliably preserves the calling
+    thread; anything already running on another thread at the moment of the
+    call would vanish in the child, along with any lock it happened to be
+    holding.
     """
     # Exactly what main() does for every other subcommand (same function,
     # same file-permission warning) -- web gets no special treatment here,

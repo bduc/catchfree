@@ -697,6 +697,57 @@ class OpenTheWebUiTests(TrayTestCase):
         self.assertTrue(notified.called)
 
 
+class LaunchWebDaemonTests(unittest.TestCase):
+    """`_launch_web_daemon`'s own argv -- the one thing the tests above
+    cannot see, because TrayTestCase.build() always stubs `launcher`. Real
+    regression: this call used to say `["web", "--daemon", "--no-browser"]`,
+    and once --daemon stopped being a flag at all (backgrounding is the
+    default now -- see cli.py's build_parser/cmd_web) that argv became an
+    unrecognized argument, which argparse answers with exit(2) and nothing
+    started. Clicking "Open catchfree" with no server running would then
+    fail silently (subprocess.run's own check=False swallows the exit code)
+    and land on the "could not start the web UI" notification.
+    """
+
+    def test_the_argv_is_web_with_no_daemon_flag(self):
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured["command"] = command
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(tray_module.subprocess, "run", side_effect=fake_run):
+            tray_module._launch_web_daemon(["--backend", "fake"])
+        command = captured["command"]
+        self.assertNotIn("--daemon", command)
+        self.assertIn("web", command)
+        self.assertIn("--no-browser", command)
+
+    def test_the_argv_actually_parses_against_the_real_cli(self):
+        # The strongest guard against this regression: hand the exact argv
+        # this function builds to the real parser and prove it does not
+        # raise SystemExit, the same way a genuinely unrecognized flag would.
+        from catchfree import cli as cli_module
+
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured["command"] = command
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(tray_module.subprocess, "run", side_effect=fake_run):
+            tray_module._launch_web_daemon(["--backend", "fake"])
+        # Strip the interpreter and "-m catchfree" -- what a real invocation
+        # of this program would see as its own argv.
+        program_args = captured["command"][3:]
+        args = cli_module.build_parser().parse_args(program_args)
+        self.assertEqual(args.cmd, "web")
+        self.assertFalse(args.foreground)
+        self.assertFalse(args.open)
+        self.assertFalse(args.stop)
+        self.assertTrue(args.no_browser)
+
+
 class IconTests(unittest.TestCase):
     def _pixel(self, pixmap, x, y):
         return pixmap.toImage().pixelColor(x, y)
