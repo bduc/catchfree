@@ -495,12 +495,36 @@ function renderSkewBand(s) {
   var stale = !!(skew && skew.stale);
   band.hidden = !stale;
   if (!stale) { band.textContent = ""; return; }
+
+  /* A NEWER service is the one case where "reinstall it" is the wrong advice
+   * -- from an older client that DOWNGRADES the daemon, and drops a tunnel
+   * doing it. The direction is skew.relation, decided in service.py; this
+   * used to say "older" unconditionally and so got this case backwards. */
+  if (skew.relation === "newer") {
+    band.textContent = "The catchfree service is version " + orDash(skew.daemonVersion) +
+      ", NEWER than this client (" + orDash(skew.clientVersion) + "). Update the client" +
+      " -- reinstalling the service from an older checkout would downgrade it.";
+    return;
+  }
+
   var missing = skew.missing || [];
-  var detail = missing.length
-    ? ("does not support: " + missing.join(", ") + ".")
-    : ("is version " + orDash(skew.daemonVersion) + ", this client is " +
-       orDash(skew.clientVersion) + ".");
-  band.textContent = "The catchfree service is older than this client and " + detail +
+  var detail;
+  if (missing.length) {
+    detail = "is older than this client and does not support: " + missing.join(", ") + ".";
+  } else if (skew.relation === "older") {
+    detail = "is older than this client: version " + orDash(skew.daemonVersion) +
+      ", against " + orDash(skew.clientVersion) + ".";
+  } else if (skew.buildDiffers) {
+    /* Same version string, different bytes -- an edit that has not been
+     * deployed. No direction to claim: a digest has no order. */
+    detail = "is running a different build of catchfree than this client, though both" +
+      " call themselves " + orDash(skew.clientVersion) +
+      ". An edit that has not been deployed looks like this.";
+  } else {
+    detail = "is version " + orDash(skew.daemonVersion) + ", this client is " +
+      orDash(skew.clientVersion) + ".";
+  }
+  band.textContent = "The catchfree service " + detail +
     " Reinstall and restart catchfreed to fix this (drops any tunnel it is holding).";
 }
 

@@ -17,7 +17,8 @@ from catchfree import cli, daemon
 from catchfree.backend import FakeBackend
 from catchfree.errors import Talk2MError, describe_fault
 from catchfree.web import server as web_server
-from catchfree.service import ServiceBackend
+from catchfree.service import (REINSTALL_CAVEAT, REINSTALL_COMMAND,
+                               ServiceBackend)
 
 
 class DroppingBackend(FakeBackend):
@@ -518,11 +519,16 @@ class WarnStaleServiceTests(unittest.TestCase):
         # against a daemon that predates the stats method.
         code, _out, err = self._run(["status", "--stats"], methods=("stats",))
         self.assertEqual(code, 0, err)
+        # Composed from REINSTALL_COMMAND rather than repeating it: this test
+        # is about the shape of the warning, and a second hand-typed copy of
+        # the command is exactly how the real one drifted out of step with the
+        # README. What the command itself must contain is pinned once, in
+        # ReinstallCommandTests below.
         self.assertIn(
             "warning: the catchfree service is older than this client and does not\n"
             "         support: stats. Reinstall and restart it:\n"
-            "           sudo cp -r catchfree /usr/lib/catchfree/ && sudo systemctl restart catchfreed\n"
-            "         (restarting drops any tunnel it is currently holding)",
+            "           %s\n"
+            "         (%s)" % (REINSTALL_COMMAND, REINSTALL_CAVEAT),
             err)
 
     def test_a_missing_fleet_key_is_named_on_list(self):
@@ -561,8 +567,8 @@ class WarnStaleServiceTests(unittest.TestCase):
         self.assertIn(
             "warning: the catchfree service is older than this client and does not\n"
             "         support: lastSeen. Reinstall and restart it:\n"
-            "           sudo cp -r catchfree /usr/lib/catchfree/ && sudo systemctl restart catchfreed\n"
-            "         (restarting drops any tunnel it is currently holding)",
+            "           %s\n"
+            "         (%s)" % (REINSTALL_COMMAND, REINSTALL_CAVEAT),
             err)
 
     def test_the_warning_never_appears_twice_in_one_invocation(self):

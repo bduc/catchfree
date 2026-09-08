@@ -708,6 +708,13 @@ class Bridge(object):
             "missing": list(skew.missing),
             "clientVersion": skew.client_version,
             "daemonVersion": skew.daemon_version,
+            # Direction, decided once in service.py rather than re-derived per
+            # medium. app.js writes its own sentence (see renderSkewBand) --
+            # that duplication is deliberate, one wording per medium -- but it
+            # must not also re-decide the FACT, which is how the band came to
+            # say "older" for a daemon that was newer.
+            "relation": skew.relation,
+            "buildDiffers": skew.build_differs,
         }
 
     def _store_fleet(self, rows):

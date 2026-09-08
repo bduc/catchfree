@@ -1,16 +1,21 @@
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
 from catchfree import daemon, stats
+from catchfree import service as service_module
 from catchfree.backend import FakeBackend, idle_status
 from catchfree.errors import Talk2MError
-from catchfree.service import (ServiceBackend, check_skew, describe_skew,
-                              service_available, service_probe)
+from catchfree.service import (PACKAGE_BUILD, REINSTALL_COMMAND, ServiceBackend,
+                               ServiceSkew, _fingerprint_package, check_skew,
+                               compare_versions, describe_skew,
+                               service_available, service_probe)
 
 
 class ServiceBackendTestCase(unittest.TestCase):
@@ -498,6 +503,245 @@ class SkewTests(ServiceBackendTestCase):
         self.assertEqual(skew.missing, ())
         message = describe_skew(skew)
         self.assertIn("0.0.1", message)
+
+    def test_hello_reports_the_daemons_own_build(self):
+        self.backend.login("Acme", "bob", "hunter2")
+        hello = self.backend.hello()
+        # Same process, so it is this build -- which is the point: check_skew
+        # against a daemon running the same code must stay silent.
+        self.assertEqual(hello["build"], PACKAGE_BUILD)
+
+    def test_an_edit_that_was_never_deployed_is_caught_by_the_build_alone(self):
+        # The case every other check is blind to, and the common one: the
+        # daemon is running yesterday's code, its METHODS and fleet schema are
+        # identical, and __version__ has not been touched. Simulated by giving
+        # the daemon a different fingerprint, which is exactly what a daemon
+        # started before an edit reports -- the digest is read at import.
+        with mock.patch.object(daemon, "PACKAGE_BUILD", "0123456789ab"):
+            self.backend.login("Acme", "bob", "hunter2")
+            hello = self.backend.hello()
+            skew = check_skew(hello)
+        self.assertEqual(hello["version"], skew.client_version)
+        self.assertEqual(skew.missing, ())
+        self.assertTrue(skew.build_differs)
+        self.assertTrue(skew.stale, "a deployed-but-not-restarted daemon went unreported")
+        self.assertIn("different build of catchfree", describe_skew(skew))
+
+    def test_a_daemon_that_predates_the_build_field_is_not_called_stale_for_it(self):
+        # hello() without "build" at all: an older daemon, which check_skew
+        # must read as "cannot tell" rather than "differs".
+        self.backend.login("Acme", "bob", "hunter2")
+        hello = dict(self.backend.hello())
+        hello.pop("build")
+        skew = check_skew(hello)
+        self.assertFalse(skew.build_differs)
+        self.assertFalse(skew.stale)
+
+
+def _skew(daemon_version="0.2.0", client_version="0.2.0", missing_methods=(),
+          missing_fleet_keys=(), daemon_build="b", client_build="b"):
+    """A ServiceSkew by keyword, for the cases a real socket cannot produce."""
+    return ServiceSkew(client_version=client_version, daemon_version=daemon_version,
+                       missing_methods=tuple(missing_methods),
+                       missing_fleet_keys=tuple(missing_fleet_keys),
+                       daemon_build=daemon_build, client_build=client_build)
+
+
+class VersionDirectionTests(unittest.TestCase):
+    """Which side is ahead -- and refusing to guess when that is not knowable.
+
+    `stale` used to be true on any version difference while the wording said
+    "older" unconditionally, so a daemon NEWER than the client was announced
+    as older and handed a reinstall command that would have downgraded it.
+    """
+
+    def test_ordinary_dotted_versions_compare_in_both_directions(self):
+        self.assertEqual(compare_versions("0.2.0", "0.2.0"), "same")
+        self.assertEqual(compare_versions("0.1.0", "0.2.0"), "older")
+        self.assertEqual(compare_versions("0.3.0", "0.2.0"), "newer")
+
+    def test_components_compare_as_numbers_not_as_text(self):
+        # The one every hand-rolled version compare gets wrong: "0.10" sorts
+        # before "0.9" as a string and after it as a version.
+        self.assertEqual(compare_versions("0.10.0", "0.9.0"), "newer")
+        self.assertEqual(compare_versions("0.9.0", "0.10.0"), "older")
+
+    def test_a_version_that_is_not_dotted_numbers_is_unknown_not_guessed(self):
+        for daemon_version in ("unknown", "2026-09-08", "v0.2.0", "0.2.0-rc1", "", None):
+            self.assertEqual(compare_versions(daemon_version, "0.2.0"), "unknown",
+                             "guessed a direction for %r" % (daemon_version,))
+
+    def test_a_missing_method_outranks_a_version_claiming_newer(self):
+        # A newer daemon does not lose methods an older client asks for, so
+        # the concrete evidence wins over the string.
+        skew = _skew(daemon_version="9.9.9", client_version="0.2.0",
+                     missing_methods=("stats",))
+        self.assertEqual(skew.relation, "older")
+
+    def test_a_newer_daemon_is_described_as_newer_and_never_offered_the_reinstall(self):
+        skew = _skew(daemon_version="0.3.0", client_version="0.2.0")
+        self.assertEqual(skew.relation, "newer")
+        self.assertTrue(skew.stale)
+        message = describe_skew(skew)
+        self.assertIn("NEWER", message)
+        # The regression this guards: telling someone to reinstall the service
+        # from an older checkout downgrades it, and drops a tunnel doing it.
+        self.assertNotIn(REINSTALL_COMMAND, message)
+        self.assertIn("would downgrade it", message)
+
+    def test_an_older_daemon_still_gets_the_reinstall(self):
+        skew = _skew(daemon_version="0.1.0", client_version="0.2.0")
+        self.assertEqual(skew.relation, "older")
+        message = describe_skew(skew)
+        self.assertIn("is older than this client", message)
+        self.assertIn(REINSTALL_COMMAND, message)
+
+    def test_unorderable_versions_are_reported_without_a_direction(self):
+        skew = _skew(daemon_version="2026-09-08", client_version="0.2.0")
+        self.assertEqual(skew.relation, "different")
+        message = describe_skew(skew)
+        self.assertIn("different versions", message)
+        self.assertNotIn("older than", message)
+        self.assertNotIn("NEWER", message)
+
+
+class BuildFingerprintTests(unittest.TestCase):
+    """The check that catches an edit which changed no method, key or version.
+
+    Every edit between version bumps looks like this, so before it existed the
+    warning was silent for exactly the changes most often deployed.
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="catchfree-fp-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def write(self, name, text):
+        path = os.path.join(self.root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def test_the_real_package_fingerprints_to_something_short_and_stable(self):
+        self.assertTrue(PACKAGE_BUILD)
+        self.assertEqual(len(PACKAGE_BUILD), 12)
+        self.assertEqual(PACKAGE_BUILD, _fingerprint_package())
+
+    def test_one_changed_byte_changes_the_digest(self):
+        self.write("a.py", "x = 1\n")
+        before = _fingerprint_package(self.root)
+        self.write("a.py", "x = 2\n")
+        self.assertNotEqual(_fingerprint_package(self.root), before)
+
+    def test_moving_a_file_changes_the_digest_even_with_identical_bytes(self):
+        self.write("a.py", "x = 1\n")
+        before = _fingerprint_package(self.root)
+        os.remove(os.path.join(self.root, "a.py"))
+        self.write("sub/a.py", "x = 1\n")
+        self.assertNotEqual(_fingerprint_package(self.root), before,
+                            "the path is part of the digest, not just the bytes")
+
+    def test_bytecode_and_non_source_files_are_ignored(self):
+        self.write("a.py", "x = 1\n")
+        before = _fingerprint_package(self.root)
+        self.write("__pycache__/a.cpython-311.pyc", "irrelevant")
+        self.write("assets/app.js", "// served by the web process, not the daemon")
+        self.write("notes.txt", "hello")
+        self.assertEqual(_fingerprint_package(self.root), before)
+
+    def test_an_unreadable_tree_answers_empty_rather_than_raising(self):
+        # A package this process cannot read is not a reason to stop working;
+        # it just means this comparison cannot be made. build_differs then
+        # reads it as "cannot tell" -- see the next test.
+        self.assertEqual(_fingerprint_package(os.path.join(self.root, "nope")), "")
+
+    def test_hashing_nothing_answers_empty_and_not_the_empty_digest(self):
+        # The bug this test was written for: os.walk over a missing or
+        # source-less directory raises nothing and yields nothing, so the
+        # digest of zero bytes came back -- stable, valid-looking, and unequal
+        # to every real fingerprint, i.e. a permanent false "different build".
+        self.assertEqual(_fingerprint_package(self.root), "")     # exists, no .py
+        self.write("notes.txt", "not source")
+        self.assertEqual(_fingerprint_package(self.root), "")
+        self.write("a.py", "x = 1\n")
+        self.assertTrue(_fingerprint_package(self.root))
+
+    def test_a_subdirectory_it_cannot_read_fails_the_whole_fingerprint(self):
+        # Rather than silently hashing the part it could reach and reporting a
+        # digest that looks complete. Skipped as root, which can read anything.
+        self.write("a.py", "x = 1\n")
+        self.write("locked/b.py", "y = 2\n")
+        if os.geteuid() == 0:
+            self.skipTest("root can read a 0o000 directory")
+        os.chmod(os.path.join(self.root, "locked"), 0o000)
+        self.addCleanup(os.chmod, os.path.join(self.root, "locked"), 0o755)
+        self.assertEqual(_fingerprint_package(self.root), "")
+
+    def test_the_constant_is_captured_at_import_and_never_re_read(self):
+        """The property the whole check rests on, proved in a real interpreter.
+
+        `mise run deploy` without a restart leaves a daemon executing the
+        modules it loaded while the new ones sit on disk beside it. If
+        PACKAGE_BUILD were recomputed per call, that daemon would report the
+        NEW files' digest from a process still running the OLD code -- it
+        would look freshly deployed at the exact moment it is most stale, and
+        the warning would be silent when it matters most.
+
+        So: import a copy of the package, add a file to it on disk, and check
+        that the constant did not move while a fresh fingerprint did.
+        """
+        tree = os.path.join(self.root, "tree")
+        package = os.path.dirname(os.path.abspath(service_module.__file__))
+        shutil.copytree(package, os.path.join(tree, "catchfree"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        program = (
+            "from catchfree.service import PACKAGE_BUILD, _fingerprint_package\n"
+            "print(PACKAGE_BUILD)\n"
+            "open('catchfree/zz_added_after_import.py', 'w').write('x = 1\\n')\n"
+            "print(PACKAGE_BUILD)\n"          # the constant, after the tree changed
+            "print(_fingerprint_package())\n"  # the tree as it is now
+        )
+        env = dict(os.environ, PYTHONPATH=tree, PYTHONDONTWRITEBYTECODE="1")
+        done = subprocess.run([sys.executable, "-c", program], cwd=tree, env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        at_import, after_change, recomputed = done.stdout.split()
+        self.assertEqual(at_import, after_change,
+                         "PACKAGE_BUILD moved after import -- a daemon would report "
+                         "code it is not running")
+        self.assertNotEqual(recomputed, at_import,
+                            "the scratch tree did not actually change, so this "
+                            "proved nothing")
+
+    def test_a_differing_build_is_stale_and_named(self):
+        skew = _skew(daemon_build="aaaaaaaaaaaa", client_build="bbbbbbbbbbbb")
+        self.assertTrue(skew.build_differs)
+        self.assertEqual(skew.relation, "different")
+        self.assertTrue(skew.stale)
+        message = describe_skew(skew)
+        self.assertIn("different build of catchfree", message)
+        self.assertIn("has not\n         been deployed", message)
+        self.assertIn(REINSTALL_COMMAND, message)
+
+    def test_a_daemon_too_old_to_report_a_build_raises_no_false_alarm(self):
+        # An empty daemon_build is "predates the field", not "differs". Reading
+        # it as differing would fire this warning permanently against exactly
+        # the old daemons the rest of the check already describes better.
+        skew = _skew(daemon_build="", client_build="bbbbbbbbbbbb")
+        self.assertFalse(skew.build_differs)
+        self.assertFalse(skew.stale)
+        self.assertIsNone(describe_skew(skew))
+
+    def test_a_client_that_could_not_read_its_own_package_raises_no_false_alarm(self):
+        skew = _skew(daemon_build="aaaaaaaaaaaa", client_build="")
+        self.assertFalse(skew.build_differs)
+        self.assertFalse(skew.stale)
+
+    def test_identical_builds_are_silent(self):
+        skew = _skew(daemon_build="aaaaaaaaaaaa", client_build="aaaaaaaaaaaa")
+        self.assertFalse(skew.stale)
+        self.assertIsNone(describe_skew(skew))
 
 
 class DeviceLogOverTheSocketTests(ServiceBackendTestCase):

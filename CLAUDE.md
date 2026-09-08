@@ -86,6 +86,15 @@ Verified the hard way; do not re-derive:
    `service.check_skew`/`describe_skew` — and prints a `warning:` naming what is missing and the fix
    rather than the raw symptom; the web UI shows the same fact as a band under its topbar. Trust that
    warning before re-deriving the theory this trap records.
+   **It also compares a build fingerprint** (`service.PACKAGE_BUILD`, in `hello()`'s `build`): a
+   digest of the `.py` files each side imported. Methods and versions only diverge when the *shape*
+   changes, which almost no edit does — a behaviour fix leaves all three identical while the two run
+   different code, so the warning was silent for exactly the changes most often deployed. The digest
+   is read once at import and never re-read, so a daemon whose files were replaced without a restart
+   reports what it is *running*, not what is on disk. An absent `build` (an older daemon) and an
+   unreadable package both mean "cannot tell", never "differs" — do not "simplify" either into a
+   truthy check. Since `mise run link`, `catchfree` follows the checkout, so this skew is now the
+   normal state between an edit and a deploy rather than an occasional one.
 10. **A Qt platform-plugin failure does not raise — it aborts.** `QApplication([])` with no usable
     plugin calls `qFatal()`: a four-line diagnostic naming nothing actionable, then `abort()` —
     SIGABRT, exit 134, a core dump, and **no Python exception to catch**. Verified here with

@@ -14,7 +14,9 @@ client of this socket expect" is a property of the client end of the seam,
 which is exactly what this file is.
 """
 
+import hashlib
 import itertools
+import os
 import socket
 import sys
 import threading
@@ -43,8 +45,113 @@ METHODS = ("hello", "login", "fleet", "connect", "disconnect",
 # UnknownMethod refusal (the error a command actually gets when it reaches
 # for something this old) -- both are the same underlying cause, so both
 # hand the person the same command.
-REINSTALL_COMMAND = "sudo cp -r catchfree /usr/lib/catchfree/ && sudo systemctl restart catchfreed"
+#
+# The `rm -rf` first is not tidiness, and leaving it out was a real bug in
+# this string: `cp -r` only ever ADDS. A module deleted from the checkout
+# stays behind in the installed tree forever, and a stale one there is worse
+# than a missing one because it still imports -- renaming catchfree/gui to
+# catchfree/web left exactly that behind. So the command that tells someone
+# how to fix a stale daemon has to not leave a differently-stale one. It is
+# safe while catchfreed is running: the process holds its files by inode, not
+# by path, and the same command line restarts it immediately after.
+REINSTALL_COMMAND = ("sudo rm -rf /usr/lib/catchfree/catchfree"
+                     " && sudo cp -r catchfree /usr/lib/catchfree/"
+                     " && sudo systemctl restart catchfreed")
 REINSTALL_CAVEAT = "restarting drops any tunnel it is currently holding"
+
+# The other direction's fix. A daemon NEWER than this client is not something
+# reinstalling from this checkout would repair -- that would downgrade the
+# service to match the older client, which is backwards and drops a tunnel to
+# do it. The client is the one to move.
+UPDATE_CLIENT_HINT = ("update this checkout instead -- reinstalling the service from here "
+                      "would downgrade it")
+
+
+def _fingerprint_package(root=None):
+    """A short digest of this package's own source, as it was at import.
+
+    `root` defaults to this package's own directory, which is the only value
+    the shipped code ever passes. It is a parameter so the rules below --
+    what counts, what is skipped, what an unreadable tree answers -- can be
+    tested against a scratch tree instead of against catchfree itself, which
+    cannot be edited from a test.
+
+    __version__ is a hand-maintained string. It answers "which release is
+    this", and it is the wrong instrument for "is the daemon running the same
+    code as me", because the overwhelmingly common case in this project is two
+    builds that are genuinely different and both call themselves 0.2.0 --
+    every edit between version bumps. Nothing about METHODS or the fleet-row
+    schema has to change for a behaviour fix to matter, so the pre-existing
+    checks were silent for exactly the changes most often deployed.
+
+    Read at import and never again, deliberately. This must describe the code
+    the process actually LOADED, not the files on disk right now, and those
+    two part company at the moment that matters most: `mise run deploy`
+    without a restart leaves a running daemon executing the old modules while
+    the new ones sit on disk beside it. Re-reading would report the new digest
+    from a process still running the old code -- confidently wrong, and worse
+    than saying nothing.
+
+    Only .py files, because only those are what a daemon runs. The web UI's
+    assets are served by whichever unprivileged process runs `catchfree web`,
+    out of that process's own tree, so an installed copy having stale CSS says
+    nothing about the daemon and should not be reported as if it did.
+
+    A digest, not a timestamp: mtimes differ after any `cp -r` whether or not
+    the bytes did, so they would cry stale on every deploy of identical code.
+    Truncated because this is shown to people, and 48 bits is far past what
+    telling two builds apart needs -- it is not a security boundary. Failure
+    to read the tree at all answers "" rather than raising: an unreadable
+    package is not a reason to stop the client from working, it just means
+    this particular comparison cannot be made.
+    """
+    if root is None:
+        root = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isdir(root):
+        return ""
+    digest = hashlib.sha256()
+    hashed = 0
+
+    def _reraise(error):
+        # os.walk swallows every OSError it hits by default, so an unreadable
+        # subdirectory would silently contribute nothing and yield a digest
+        # that looks perfectly valid while describing only part of the tree.
+        # Better to fail the whole fingerprint and answer "cannot tell".
+        raise error
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_reraise):
+            # Sorted, and pruned of __pycache__: the walk order is part of the
+            # digest, and bytecode is derived from the sources already hashed.
+            dirnames[:] = sorted(name for name in dirnames if name != "__pycache__")
+            for name in sorted(filenames):
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(dirpath, name)
+                # The path goes in too, so that moving a file between modules
+                # registers even when its bytes are untouched.
+                digest.update(os.path.relpath(path, root).encode("utf-8", "replace"))
+                digest.update(b"\0")
+                with open(path, "rb") as handle:
+                    digest.update(handle.read())
+                digest.update(b"\0")
+                hashed += 1
+    except OSError:
+        return ""
+    # Hashing nothing at all must NOT answer the digest of the empty string.
+    # os.walk over a directory that is missing, empty, or holds no sources
+    # raises nothing and simply yields no files, so that path produced a
+    # stable, entirely valid-looking fingerprint that could never match a real
+    # one -- a permanent "different build" warning for a client that had in
+    # fact learned nothing. "" is the honest answer, and build_differs already
+    # reads it as "cannot tell".
+    return digest.hexdigest()[:12] if hashed else ""
+
+
+# Computed once, at import. daemon.py reports this in do_hello()'s "build" and
+# check_skew() compares it against the importing client's own -- see
+# _fingerprint_package() for why it is read exactly here and no later.
+PACKAGE_BUILD = _fingerprint_package()
 
 
 def _service_error(message, hint):
@@ -101,6 +208,32 @@ def service_available(socket_path=DEFAULT_SOCKET):
 # field or a method is added.
 
 
+def _version_key(text):
+    """`"0.10.2"` -> `(0, 10, 2)`, or None when it is not that shape.
+
+    None means "not comparable", which is a real answer and not a failure:
+    a version can be a git describe, a date, or anything else a packager
+    chose, and guessing an order for two strings that do not share a shape is
+    how you end up confidently telling someone the wrong direction.
+    """
+    if not isinstance(text, str):
+        return None
+    parts = text.strip().split(".")
+    if not parts or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def compare_versions(daemon_version, client_version):
+    """"older" / "newer" / "same" / "unknown", from the DAEMON's point of view."""
+    if daemon_version == client_version:
+        return "same"
+    daemon_key, client_key = _version_key(daemon_version), _version_key(client_version)
+    if daemon_key is None or client_key is None:
+        return "unknown"
+    return "older" if daemon_key < client_key else "newer"
+
+
 class ServiceSkew(NamedTuple):
     """What a daemon (from its own hello()) offers, next to what this client expects.
 
@@ -111,27 +244,77 @@ class ServiceSkew(NamedTuple):
     on an otherwise-working call. `missing` is the two run together, in that
     order, because that is the order the warning lists them in: a method
     gone entirely reads first, a thinner row second.
+
+    `daemon_build`/`client_build` are _fingerprint_package() digests. They
+    catch what the other two cannot: two builds that differ in behaviour
+    while agreeing on every method, every fleet key and the version string --
+    which is what every edit between version bumps looks like. Empty means
+    the daemon did not report one (it predates the field), which is "cannot
+    tell", not "the same".
     """
     client_version: str
     daemon_version: str
     missing_methods: Tuple[str, ...]
     missing_fleet_keys: Tuple[str, ...]
+    daemon_build: str = ""
+    client_build: str = ""
 
     @property
     def missing(self):
         return self.missing_methods + self.missing_fleet_keys
 
     @property
+    def build_differs(self):
+        """Whether both ends reported a build fingerprint and they disagree.
+
+        Both halves have to be present. An empty daemon_build is a daemon too
+        old to send one, and an empty client_build is a package this process
+        could not read; neither is evidence of anything, and reading either as
+        "differs" would fire this warning permanently against exactly the old
+        daemons the rest of the check already describes better.
+        """
+        return bool(self.daemon_build) and bool(self.client_build) \
+            and self.daemon_build != self.client_build
+
+    @property
+    def relation(self):
+        """Where the daemon sits relative to this client: the one place direction is decided.
+
+        Ordered by how much the evidence actually supports:
+
+        - a missing method or fleet key is proof of "older". A newer daemon
+          does not lose the methods an older client asks for, so this outranks
+          any version string, including one that claims otherwise.
+        - failing that, the version strings, when both parse as dotted
+          numbers. This is the arm that used to be missing: `stale` was true
+          on ANY difference but the wording said "older" unconditionally, so a
+          NEWER daemon was announced as older, with a fix that would have
+          downgraded it.
+        - failing that, "different": same version or unorderable ones, but a
+          build fingerprint that disagrees, or version strings that differ
+          without a shape to compare. Direction genuinely unknown, and saying
+          so is better than picking one.
+        """
+        if self.missing:
+            return "older"
+        order = compare_versions(self.daemon_version, self.client_version)
+        if order in ("older", "newer"):
+            return order
+        if order == "unknown" or self.build_differs:
+            return "different"
+        return "same"
+
+    @property
     def stale(self):
         """Whether there is anything here worth telling a person about.
 
-        True for a missing method or fleet key, obviously -- but also for a
-        bare version difference with neither: two builds can disagree on
-        `__version__` before any method or fleet-row shape has actually
-        diverged, and the reinstall is the same fix either way, so there is
-        no reason to wait for a concrete symptom before saying so.
+        Anything but "same". A bare version difference counts with no missing
+        method behind it -- two builds can disagree on `__version__` before any
+        method or fleet-row shape has diverged -- and so does a bare build
+        difference with the version strings agreeing, which is the ordinary
+        shape of an un-deployed edit.
         """
-        return bool(self.missing) or self.daemon_version != self.client_version
+        return self.relation != "same"
 
 
 def _expected_fleet_keys():
@@ -183,6 +366,10 @@ def check_skew(hello, rows=None, client_methods=METHODS):
         daemon_version=hello.get("version") or "unknown",
         missing_methods=missing_methods,
         missing_fleet_keys=fleet_key_skew(rows) if rows is not None else (),
+        # "" for a daemon that predates the field -- build_differs treats that
+        # as "cannot tell", which is what it is.
+        daemon_build=hello.get("build") or "",
+        client_build=PACKAGE_BUILD,
     )
 
 
@@ -197,11 +384,35 @@ def describe_skew(skew):
     if not skew.stale:
         return None
     missing = skew.missing
+    relation = skew.relation
+
+    # A newer daemon is the one case where the fix is not "reinstall the
+    # service": doing that from an older checkout would downgrade it, and drop
+    # a tunnel on the way. Say so instead of handing over a command that makes
+    # things worse.
+    if relation == "newer":
+        return (
+            "warning: the catchfree service (%s) is NEWER than this client (%s).\n"
+            "         %s" % (skew.daemon_version, skew.client_version, UPDATE_CLIENT_HINT)
+        )
+
     if missing:
         headline = ("the catchfree service is older than this client and does not\n"
                     "         support: %s." % ", ".join(missing))
-    else:
+    elif relation == "older":
         headline = ("the catchfree service (%s) is older than this client (%s)."
+                    % (skew.daemon_version, skew.client_version))
+    elif skew.build_differs:
+        # Same version string, different bytes: an edit that has not been
+        # deployed, which is the ordinary case here and the one no other check
+        # can see. Which side is ahead is genuinely unknown -- the digest is a
+        # digest, it has no order -- so this does not guess, it just says they
+        # are not the same code and names the usual cause.
+        headline = ("the catchfree service is running a different build of catchfree\n"
+                    "         than this client (both call themselves %s -- an edit that has not\n"
+                    "         been deployed looks exactly like this)." % skew.client_version)
+    else:
+        headline = ("the catchfree service (%s) and this client (%s) are different versions."
                     % (skew.daemon_version, skew.client_version))
     return (
         "warning: %s Reinstall and restart it:\n"

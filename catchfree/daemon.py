@@ -25,7 +25,7 @@ from . import rpc
 from . import __version__
 from .backend import DEVICE_LOG_LINES, DirectBackend, idle_status
 from .errors import Fault, Talk2MError
-from .service import DEFAULT_SOCKET, METHODS
+from .service import DEFAULT_SOCKET, METHODS, PACKAGE_BUILD
 from .session import State
 
 IDLE_TIMEOUT = 1800          # 30 minutes with no tunnel and no activity
@@ -239,6 +239,13 @@ class Service:
         return {
             "version": __version__,
             "methods": list(METHODS),
+            # The digest of the package THIS process imported, which is the
+            # only thing here that can tell a client "you edited catchfree and
+            # did not deploy it" -- version and methods are both identical
+            # across exactly those edits. Read at import, not now: see
+            # service._fingerprint_package() for why a re-read would report
+            # the new files from a daemon still running the old ones.
+            "build": PACKAGE_BUILD,
             "owner": owner.uid if owner else None,
             "state": (backend.status() if backend else idle_status())["state"],
         }

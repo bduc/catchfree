@@ -300,10 +300,15 @@ test("the marker survives a re-render", async function () {
 
 /* bridge.snapshot()'s own "skew": null when there is nothing to compare
  * (see bridge.py's _skew()), otherwise {stale, message, missing,
- * clientVersion, daemonVersion}. Only "stale" and "missing" (plus the two
- * versions for the no-missing-methods case) drive the band -- "message" is
- * cli.py's own terminal-formatted text and is never shown verbatim on the
- * page, so it is deliberately not asserted on here. */
+ * clientVersion, daemonVersion, relation, buildDiffers}. "stale", "missing",
+ * "relation" and "buildDiffers" drive the band -- "message" is cli.py's own
+ * terminal-formatted text and is never shown verbatim on the page, so it is
+ * deliberately not asserted on here.
+ *
+ * "relation" is the direction, and the band must not re-derive it: service.py
+ * decides it once for every front end. The band used to say "older than this
+ * client" unconditionally, which was simply false for a NEWER daemon, and the
+ * fix it then offered would have downgraded the service. */
 
 function skewApp(skew) {
   var snap = harness.snapshot({ account: "a", user: "u" });
@@ -349,12 +354,46 @@ test("a missing method and a missing fleet key are both named", async function (
 test("a bare version difference with nothing missing still shows the band",
   async function () {
     var app = await skewApp({
-      stale: true, missing: [], clientVersion: "0.2.0", daemonVersion: "0.1.0"
+      stale: true, missing: [], clientVersion: "0.2.0", daemonVersion: "0.1.0",
+      relation: "older"
     });
     var band = app.el("skew-band");
     assert.strictEqual(band.hidden, false);
+    assert.match(band.textContent, /older than this client/i);
     assert.match(band.textContent, /0\.1\.0/);
     assert.match(band.textContent, /0\.2\.0/);
+  });
+
+test("a NEWER service is not called older, and is not told to reinstall",
+  async function () {
+    var app = await skewApp({
+      stale: true, missing: [], clientVersion: "0.2.0", daemonVersion: "0.3.0",
+      relation: "newer"
+    });
+    var band = app.el("skew-band");
+    assert.strictEqual(band.hidden, false);
+    assert.match(band.textContent, /NEWER than this client/);
+    assert.doesNotMatch(band.textContent, /older than this client/i);
+    // Reinstalling from an older checkout downgrades the daemon and drops a
+    // tunnel doing it, so the band must not ask for that here.
+    assert.doesNotMatch(band.textContent, /Reinstall and restart/i);
+    assert.match(band.textContent, /Update the client/i);
+  });
+
+test("a build difference with matching versions is named, without a direction",
+  async function () {
+    // The un-deployed edit: same version string, different bytes. A digest
+    // has no order, so the band must not claim one.
+    var app = await skewApp({
+      stale: true, missing: [], clientVersion: "0.2.0", daemonVersion: "0.2.0",
+      relation: "different", buildDiffers: true
+    });
+    var band = app.el("skew-band");
+    assert.strictEqual(band.hidden, false);
+    assert.match(band.textContent, /different build of catchfree/);
+    assert.doesNotMatch(band.textContent, /older than this client/i);
+    assert.doesNotMatch(band.textContent, /NEWER/);
+    assert.match(band.textContent, /Reinstall and restart/i);
   });
 
 test("the band never disables anything below it", async function () {

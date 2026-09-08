@@ -176,6 +176,20 @@ the daemon's own `hello()` for a method or a fleet-row field this client knows a
 does not, and a bare version mismatch between them — and prints a `warning:` naming what is missing and
 the fix above, without refusing the command. The web UI shows the same thing as a band under its topbar.
 
+Methods and versions only catch a daemon that is behind in *shape*, though, and most edits are not.
+A behaviour fix adds no method, changes no fleet key and does not touch `__version__`, so all three
+checks agree while the two are running different code — which described nearly every deploy. So
+`hello()` also reports a **build fingerprint**: a digest of the `.py` files the daemon actually
+imported, compared against the client's own. Different digest, same version ⇒ an edit that has not
+been deployed, named as such. It is read once at import and never re-read, deliberately, so that a
+daemon whose files were replaced underneath it without a restart reports the code it is *running*
+rather than the code on disk — the moment that distinction matters most.
+
+Two cases it deliberately stays quiet for, because neither is evidence: a daemon too old to report a
+fingerprint at all, and a package the client could not read. And a service *newer* than the client is
+now said to be newer — that used to be reported as "older", with a reinstall command that would have
+downgraded it.
+
 ## Connection statistics
 
 `catchfree status --stats` adds traffic, rates and latency to the plain `status` output: bytes and
