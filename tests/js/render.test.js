@@ -283,6 +283,57 @@ test("the log pane keeps every event and filters by source", async function () {
   assert.deepStrictEqual(lines, ["OpenVPN 2.6.9 x86_64-pc-linux-gnu"]);
 });
 
+test("the log pane reads newest first, like the device log and the Qt window",
+  async function () {
+    // One set of lines had two shapes depending on which front end you
+    // opened: oldest-first here, newest-first there. The device log above it
+    // was already newest-first in both.
+    var app = await idleApp();
+    app.emit(harness.event("endpoint", "ok", "first thing that happened"));
+    app.emit(harness.event("tunnel", "ok", "second thing that happened"));
+    app.emit(harness.event("log", "info", "third thing that happened"));
+    await app.flush();
+    var lines = app.all("#log-body .log-line").map(function (n) {
+      return n.textContent;
+    });
+    assert.strictEqual(lines.length, 3);
+    assert.match(lines[0], /third/, "the newest line is not first");
+    assert.match(lines[2], /first/, "the oldest line is not last");
+  });
+
+test("a reader scrolled away from the newest line is left where they are",
+  async function () {
+    // This pane re-renders on every event -- about ten times a second while
+    // openvpn talks, which is exactly when someone reads it. Anchored on the
+    // BOTTOM because newest-first means an arriving line is prepended: every
+    // offset below it shifts, the distance to the end does not.
+    var app = await idleApp();
+    for (var i = 0; i < 40; i++) {
+      app.emit(harness.event("log", "info", "openvpn line " + i));
+    }
+    await app.flush();
+    var body = app.el("log-body");
+    body.scrollHeight = 800;
+    body.clientHeight = 200;
+    body.scrollTop = 500;                 // reading something older
+    var fromBottom = body.scrollHeight - body.scrollTop;
+    app.emit(harness.event("log", "info", "one more line"));
+    await app.flush();
+    assert.strictEqual(body.scrollHeight - body.scrollTop, fromBottom,
+      "an arriving line moved the reader");
+  });
+
+test("a reader at the newest line keeps following it", async function () {
+    var app = await idleApp();
+    app.emit(harness.event("log", "info", "first"));
+    await app.flush();
+    var body = app.el("log-body");
+    body.scrollTop = 0;                   // newest is the top now
+    app.emit(harness.event("log", "info", "second"));
+    await app.flush();
+    assert.strictEqual(body.scrollTop, 0, "stopped following the newest");
+  });
+
 test("the copy report is built from state, never from the login form", async function () {
   var app = await idleApp();
   app.el("login-form").elements.password.value = "hunter2-should-never-leave-this-page";

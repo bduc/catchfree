@@ -2395,12 +2395,24 @@ function sourceOf(step) {
 
 function renderLogs() {
   var body = el("log-body");
-  // Follow the tail only if the reader is already at it. Yanking someone back
-  // down mid-connect, while they are reading the line that just scrolled past,
-  // is the one thing a log pane must not do.
-  var atTail = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+  /* NEWEST FIRST, the same order the device log above uses and the same order
+   * the Qt window uses for this very data. It read oldest-first here and
+   * newest-first there, which is one set of lines with two shapes depending on
+   * which front end you opened.
+   *
+   * Follow the newest only for a reader who is already at it. Yanking someone
+   * back mid-connect, while they are reading the line that just scrolled past,
+   * is the one thing a log pane must not do -- and this pane re-renders on
+   * every event, which is about ten times a second while openvpn is talking.
+   *
+   * Anchored on the BOTTOM, not the top: newest-first means an arriving line
+   * is PREPENDED, so every offset below it shifts by a line's height while the
+   * distance to the end does not move. The old lines are the ones that stay
+   * put, so they are what a scroll position should be measured against. */
+  var following = body.scrollTop < 24;
+  var fromBottom = body.scrollHeight - body.scrollTop;
   var frag = document.createDocumentFragment();
-  for (var i = 0; i < ui.logs.length; i++) {
+  for (var i = ui.logs.length - 1; i >= 0; i--) {
     var evt = ui.logs[i];
     if (ui.logSource !== "all" && sourceOf(evt.step) !== ui.logSource) { continue; }
     var line = node("span", "log-line", logLine(evt));
@@ -2410,7 +2422,7 @@ function renderLogs() {
   }
   body.textContent = "";
   body.appendChild(frag);
-  if (atTail) { body.scrollTop = body.scrollHeight; }
+  body.scrollTop = following ? 0 : Math.max(0, body.scrollHeight - fromBottom);
 }
 
 function logLine(evt) {
