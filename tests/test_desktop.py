@@ -629,6 +629,92 @@ class CommandWiringTests(unittest.TestCase):
         self.assertNotIn("acme", " ".join(argv))
 
 
+class BrandingIconPathTests(unittest.TestCase):
+    """Where the optional window icon is looked for -- decided without Qt.
+
+    The icon itself is the user's own file (eCatcher's, in practice), never
+    something this repository ships: see qt.py's branding-icon comment. This
+    is only the lookup, which is why it is here rather than in the Qt-gated
+    modules -- it must keep working, and keep being tested, on a box with no
+    PyQt6 at all.
+    """
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="catchfree-icon-tests-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.icons = os.path.join(self.home, "catchfree", "icons")
+        os.makedirs(self.icons)
+        # Every test in this class runs against a scratch XDG_CONFIG_HOME, and
+        # with no override set: without this an ecatcher.png in the developer's
+        # own ~/.config would decide the result.
+        patcher = mock.patch.dict(os.environ,
+                                  {"XDG_CONFIG_HOME": self.home},
+                                  clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(qt.ICON_ENV, None)
+
+    def write(self, path, text="not really an image, but a readable file"):
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def test_nothing_configured_is_none_and_not_an_error(self):
+        self.assertIsNone(qt.branding_icon_path())
+
+    def test_a_file_in_the_config_directory_is_found(self):
+        wanted = self.write(os.path.join(self.icons, "ecatcher.png"))
+        self.assertEqual(qt.branding_icon_path(), wanted)
+
+    def test_png_wins_over_ico_which_wins_over_svg(self):
+        svg = self.write(os.path.join(self.icons, "ecatcher.svg"))
+        self.assertEqual(qt.branding_icon_path(), svg)
+        ico = self.write(os.path.join(self.icons, "ecatcher.ico"))
+        self.assertEqual(qt.branding_icon_path(), ico)
+        png = self.write(os.path.join(self.icons, "ecatcher.png"))
+        self.assertEqual(qt.branding_icon_path(), png)
+
+    def test_the_environment_override_outranks_the_config_directory(self):
+        self.write(os.path.join(self.icons, "ecatcher.png"))
+        elsewhere = self.write(os.path.join(self.home, "mine.png"))
+        with mock.patch.dict(os.environ, {qt.ICON_ENV: elsewhere}):
+            self.assertEqual(qt.branding_icon_path(), elsewhere)
+
+    def test_an_override_pointing_at_nothing_falls_through_rather_than_raising(self):
+        # --check reports this case in words; the lookup itself must not turn a
+        # typo in an env var into a front end that will not start.
+        fallback = self.write(os.path.join(self.icons, "ecatcher.png"))
+        with mock.patch.dict(os.environ,
+                             {qt.ICON_ENV: os.path.join(self.home, "absent.png")}):
+            self.assertEqual(qt.branding_icon_path(), fallback)
+
+    def test_a_directory_with_the_right_name_is_not_an_icon(self):
+        os.makedirs(os.path.join(self.icons, "ecatcher.png"))
+        self.assertIsNone(qt.branding_icon_path())
+
+    def test_a_file_it_cannot_read_is_skipped(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read a 0o000 file")
+        locked = self.write(os.path.join(self.icons, "ecatcher.png"))
+        os.chmod(locked, 0o000)
+        self.addCleanup(os.chmod, locked, 0o644)
+        readable = self.write(os.path.join(self.icons, "ecatcher.ico"))
+        self.assertEqual(qt.branding_icon_path(), readable)
+
+    def test_the_candidate_list_is_what_check_shows_and_follows_the_override(self):
+        # --check prints these when nothing was found, so they have to be the
+        # real paths rather than a prettified description of them.
+        self.assertEqual(qt.branding_icon_candidates(),
+                         [os.path.join(self.icons, name) for name in qt.ICON_NAMES])
+        with mock.patch.dict(os.environ, {qt.ICON_ENV: "/tmp/x.png"}):
+            self.assertEqual(qt.branding_icon_candidates()[0], "/tmp/x.png")
+
+    def test_the_lookup_needs_no_qt(self):
+        # qt.py's whole contract is that it imports on a bare box; this
+        # function is new to it and must not have quietly broken that.
+        self.assertNotIn("PyQt6", sys.modules.get("catchfree.desktop.qt").__dict__)
+
+
 class NoThirdPartyImportTests(unittest.TestCase):
     """`import catchfree.cli` must succeed with no Qt installed anywhere."""
 

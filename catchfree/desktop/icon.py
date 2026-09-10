@@ -191,6 +191,34 @@ def icon(state, dark):
     return result
 
 
+def window_icon():
+    """The user's own branding icon for the WINDOW, or None if they have none.
+
+    This is the one image in the front end that is not painted, and it is
+    deliberately not the tray's -- see qt.py's branding-icon comment for all
+    three reasons, the load-bearing one being that the tray icon carries state
+    in its shape and a logo cannot.
+
+    None when no file is configured, and also when a file IS configured but Qt
+    could not decode it. That second case has to be checked explicitly:
+    QIcon(path) does not raise or return None for a corrupt file, an empty
+    file, or an SVG on a system with no SVG plugin -- it hands back a
+    perfectly ordinary QIcon that happens to draw nothing. Setting that on a
+    window is worse than setting nothing, because the window then has an icon
+    the desktop renders as blank space and there is no error anywhere saying
+    why.
+    """
+    from . import qt
+
+    path = qt.branding_icon_path()
+    if not path:
+        return None
+    candidate = QIcon(path)
+    if candidate.isNull() or not candidate.availableSizes():
+        return None
+    return candidate
+
+
 # The fleet table's status dot, per DEVICE status -- a different vocabulary
 # from the five SESSION states above, and deliberately so: those describe what
 # this client is doing, these describe what Talk2M last said about a machine at

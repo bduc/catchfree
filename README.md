@@ -291,8 +291,35 @@ command that fixes it. `--check` is what to run, and paste, when it will not sta
 ```
 PyQt6         6.9.1 (Qt 6.9.2)
 display       wayland
+window icon   none (painted tray icon unaffected)
+              optional; to use one, put a file at:
+              /home/you/.config/catchfree/icons/ecatcher.png
+              /home/you/.config/catchfree/icons/ecatcher.ico
+              /home/you/.config/catchfree/icons/ecatcher.svg
 system tray   available
 ```
+
+### A window icon of your own
+
+The fleet window, the disconnect-note dialog and the taskbar entry will wear any icon you put at
+`~/.config/catchfree/icons/ecatcher.png` (`.ico` and `.svg` also work, tried in that order, and
+`$CATCHFREE_ICON` overrides the lot). Most people who want this want eCatcher's own icon, so the
+thing on the panel looks like the thing it replaces. It is not shipped and never will be — that
+artwork is HMS's, and this project keeps HMS material local and out of git, the same as `src/`. Lift
+it out of your own eCatcher install:
+
+```bash
+unzip -o eCatcher.jar 'biz/ewon/talk2m/ecatcherPro/Localization/*' -d /tmp/ec
+grep -i '^main' /tmp/ec/biz/ewon/talk2m/ecatcherPro/Localization/icons.properties  # which file is it
+mkdir -p ~/.config/catchfree/icons && cp /tmp/ec/<that file> ~/.config/catchfree/icons/ecatcher.png
+catchfree gui --check      # names the file it found, or says why it did not
+```
+
+**The tray icon is deliberately not configurable.** It carries five session states in shape as well
+as colour — 22 pixels in the corner of a screen is unreadable to anyone who cannot separate green
+from red — so a static image there would trade a working indicator for a logo. A title bar has no
+state to carry, which is why that is where a picture goes. Configure nothing and nothing changes:
+no icon is set at all, exactly as before, and `--check` says so without failing.
 
 A session with no system tray at all — a bare window manager, or a Plasma session with the tray
 widget removed — is not an error: the window opens anyway, one line says there is no icon, and Quit

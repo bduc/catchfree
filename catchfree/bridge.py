@@ -173,17 +173,27 @@ _CONFIG_DIR_NAME = "catchfree"
 _CONFIG_FILE_NAME = "config.json"
 
 
-def _default_settings_path():
-    """~/.config/catchfree/config.json, honouring XDG_CONFIG_HOME.
+def config_dir():
+    """~/.config/catchfree, honouring XDG_CONFIG_HOME.
 
-    Called from Bridge.__init__, not cached at import time: a caller (a test,
-    or a real desktop session with XDG_CONFIG_HOME set) that sets the env var
-    before constructing a Bridge must get the answer that reflects it, which
-    a module-level constant computed once at import could not.
+    Public because it is not only settings any more: the desktop front end
+    looks for an optional branding icon under the same directory (see
+    qt.branding_icon_path). One function so the XDG rule is written once --
+    a second copy in the desktop package would be free to drift from this one,
+    and would then disagree about where a person's own files are.
+
+    Not cached at import time: a caller (a test, or a real desktop session
+    with XDG_CONFIG_HOME set) that sets the env var before asking must get the
+    answer that reflects it, which a module-level constant could not.
     """
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
         os.path.expanduser("~"), ".config")
-    return os.path.join(base, _CONFIG_DIR_NAME, _CONFIG_FILE_NAME)
+    return os.path.join(base, _CONFIG_DIR_NAME)
+
+
+def _default_settings_path():
+    """~/.config/catchfree/config.json. See config_dir()."""
+    return os.path.join(config_dir(), _CONFIG_FILE_NAME)
 
 
 def _valid_setting(key, value):

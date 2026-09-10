@@ -109,6 +109,77 @@ HEADLESS_PLATFORMS = ("offscreen", "minimal", "vnc", "linuxfb", "eglfs",
 # builds once its caller stops holding it.
 _APP = None
 
+# -- the optional branding icon --------------------------------------------
+#
+# The fleet window and its taskbar entry can wear an icon of the user's
+# choosing -- in practice eCatcher's own, so the thing on the panel looks like
+# the thing it replaces. Three deliberate constraints:
+#
+# 1. It is OPTIONAL and absent by default. Nothing ships in this repository:
+#    eCatcher's icon is HMS's artwork, and this project already keeps HMS
+#    material local and out of git (see CLAUDE.md on src/). A file the user
+#    put in their own config directory is theirs, not something catchfree
+#    redistributes.
+# 2. It is the WINDOW's, never the tray's. The tray icon carries five session
+#    states in shape as well as colour -- deliberately, because 22 pixels in a
+#    screen corner is unreadable to anyone who cannot separate green from red
+#    (see icon.py). A static image there would trade a working indicator for a
+#    logo. A window title bar has no state to carry, so a static image is
+#    exactly right there and costs nothing.
+# 3. Absent means ABSENT -- no icon is set at all, which is what this program
+#    did before there was one. It deliberately does not fall back to the
+#    painted tray icon: that shape means "idle" two centimetres away on the
+#    panel, and reusing it as a static brand mark would invent a state claim
+#    the window is not making.
+ICON_ENV = "CATCHFREE_ICON"
+
+# Under config_dir(). A directory rather than a bare file so a later addition
+# (a second size, a light/dark pair) needs no new rule about where things live.
+ICON_DIR_NAME = "icons"
+
+# Tried in order, first one that exists wins. PNG first because that is what
+# comes out of eCatcher's jar; .ico because that is what comes out of the
+# Windows executable; .svg last because it needs Qt's SVG plugin, which is a
+# separate package on some distributions and so is the one most likely to load
+# as nothing.
+ICON_NAMES = ("ecatcher.png", "ecatcher.ico", "ecatcher.svg")
+
+
+def branding_icon_candidates():
+    """Every path branding_icon_path() will try, in order, whether or not it exists.
+
+    Separate from the lookup so --check can show a person the whole list when
+    nothing was found -- "put a file at one of these" is actionable where "no
+    icon" is not.
+    """
+    from ..bridge import config_dir
+
+    override = os.environ.get(ICON_ENV)
+    paths = [override] if override else []
+    icons = os.path.join(config_dir(), ICON_DIR_NAME)
+    paths.extend(os.path.join(icons, name) for name in ICON_NAMES)
+    return paths
+
+
+def branding_icon_path():
+    """The first candidate that is a readable file, or None.
+
+    None is an ordinary answer, not a failure: no icon configured is the
+    default state of every installation. An override in $CATCHFREE_ICON that
+    does not exist falls through to the rest of the list rather than raising
+    -- but --check reports it, because a path someone typed that resolves to
+    nothing is worth being told about rather than silently ignoring.
+    """
+    for path in branding_icon_candidates():
+        try:
+            if os.path.isfile(path) and os.access(path, os.R_OK):
+                return path
+        except OSError:
+            # A path long enough or odd enough to upset the OS is simply not
+            # the icon; it is not a reason to fail to start a GUI.
+            continue
+    return None
+
 
 class Unavailable(Exception):
     """The desktop front end cannot run, and this says why in words.
@@ -278,6 +349,20 @@ def application(argv=None, verbose=False):
     # window landing next would otherwise make Quit happen by accident the
     # first time someone closes it.
     app.setQuitOnLastWindowClosed(False)
+    # Set on the APPLICATION rather than on the fleet window, so that the
+    # window, the disconnect-note dialog and the taskbar entry all wear it
+    # from one line -- Qt hands an unset window its application's icon. Left
+    # entirely alone when there is none, which is what this did before the
+    # branding icon existed: see ICON_ENV above for why there is no fallback.
+    #
+    # Imported here, not at module scope: icon.py imports PyQt6 at ITS module
+    # scope, and this file's whole contract is that it stays importable
+    # without Qt (see the module docstring). By this line Qt is loaded.
+    from .icon import window_icon
+
+    branding = window_icon()
+    if branding is not None:
+        app.setWindowIcon(branding)
     _APP = app
     return app
 
@@ -352,9 +437,42 @@ def check(out=None, verbose=False):
         return EXIT_UNAVAILABLE
     line("display", app.platformName() or "unknown")
 
+    _report_branding_icon(line, advice)
+
     if not tray_available():
         line("system tray", "not available (the window still opens)")
         advice("no icon on the panel; quit from the window itself, or Ctrl+Q")
         return 0
     line("system tray", "available")
     return 0
+
+
+def _report_branding_icon(line, advice):
+    """The window-icon line of --check. Never changes the exit code.
+
+    Having no branding icon is the default and is completely fine, so this
+    reports and moves on. It exists because the two ways this silently does
+    nothing are both worth being told about: a path typed into $CATCHFREE_ICON
+    that resolves to no file, and a file Qt cannot decode. Neither produces an
+    error anywhere else -- the window simply comes up without an icon, which
+    looks identical to not having configured one.
+    """
+    from .icon import window_icon
+
+    path = branding_icon_path()
+    override = os.environ.get(ICON_ENV)
+    if path is None:
+        line("window icon", "none (painted tray icon unaffected)")
+        if override:
+            advice("%s is set to %s, which is not a readable file"
+                   % (ICON_ENV, override))
+        advice("optional; to use one, put a file at:")
+        for candidate in branding_icon_candidates():
+            advice("  %s" % candidate)
+        return
+    if window_icon() is None:
+        line("window icon", "%s -- Qt could not decode it" % path)
+        advice("wrong format, a truncated file, or an .svg with no Qt SVG "
+               "plugin installed")
+        return
+    line("window icon", path)

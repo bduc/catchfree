@@ -76,20 +76,28 @@ def setUpModule():
     note_module = note_mod
     qt_module = qt_mod
     tray_module = tray_mod
-    APP = qt_mod.application(argv=["catchfree-tests"])
-    if APP.platformName() != "offscreen":
-        raise unittest.SkipTest(
-            "a QApplication already exists on the %r platform; refusing to draw "
-            "on a real desktop" % APP.platformName())
 
     # tray.build() reads the recent-device list out of the settings file, and
     # a connect writes it back. That file is ~/.config/catchfree/config.json,
     # so the whole module is pointed at a temporary directory instead -- no
     # test in this project reads or writes a real home directory.
+    #
+    # BEFORE application(), not after. That call now looks under config_dir()
+    # for a branding icon, so leaving the redirect until afterwards would let
+    # a real ~/.config/catchfree/icons/ecatcher.png on the developer's machine
+    # decide what this module's QApplication is wearing -- a test reading live
+    # state outside the repository, which has produced a mystery failure here
+    # before.
     global CONFIG_HOME, PREVIOUS_CONFIG_HOME
     CONFIG_HOME = tempfile.mkdtemp(prefix="catchfree-desktop-tests-")
     PREVIOUS_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")
     os.environ["XDG_CONFIG_HOME"] = CONFIG_HOME
+
+    APP = qt_mod.application(argv=["catchfree-tests"])
+    if APP.platformName() != "offscreen":
+        raise unittest.SkipTest(
+            "a QApplication already exists on the %r platform; refusing to draw "
+            "on a real desktop" % APP.platformName())
 
 
 def tearDownModule():
@@ -756,6 +764,99 @@ class LaunchWebDaemonTests(unittest.TestCase):
         self.assertFalse(args.open)
         self.assertFalse(args.stop)
         self.assertTrue(args.no_browser)
+
+
+class WindowIconTests(unittest.TestCase):
+    """The optional branding icon: the window's, never the tray's.
+
+    The user's own file (eCatcher's, in practice) -- nothing here ships an
+    image, so the fixtures are painted by Qt and saved, which also means the
+    "valid PNG" case is a real PNG rather than a blob someone has to trust.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="catchfree-window-icon-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        # setUpModule already points XDG_CONFIG_HOME at a scratch directory,
+        # so nothing here can see a real ~/.config/catchfree/icons.
+        os.environ.pop(qt_module.ICON_ENV, None)
+
+    def _png(self, name="good.png"):
+        from PyQt6.QtGui import QPixmap
+        path = os.path.join(self.dir, name)
+        pixmap = QPixmap(64, 64)
+        pixmap.fill(Qt.GlobalColor.red)
+        self.assertTrue(pixmap.save(path, "PNG"))
+        return path
+
+    def test_no_file_configured_is_none(self):
+        self.assertIsNone(icon_module.window_icon())
+
+    def test_a_real_png_loads(self):
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: self._png()}):
+            loaded = icon_module.window_icon()
+        self.assertIsNotNone(loaded)
+        self.assertFalse(loaded.isNull())
+        self.assertTrue(loaded.availableSizes())
+
+    def test_a_file_qt_cannot_decode_is_refused_rather_than_set_blank(self):
+        # QIcon does not raise or return None for a corrupt file -- it hands
+        # back an ordinary QIcon that draws nothing. Setting that on a window
+        # is worse than setting none: the icon is blank and nothing anywhere
+        # says why.
+        broken = os.path.join(self.dir, "broken.png")
+        with open(broken, "w") as handle:
+            handle.write("this is not a PNG")
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: broken}):
+            self.assertIsNone(icon_module.window_icon())
+
+    def test_an_empty_file_is_refused_too(self):
+        empty = os.path.join(self.dir, "empty.png")
+        open(empty, "w").close()
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: empty}):
+            self.assertIsNone(icon_module.window_icon())
+
+    def test_the_tray_icon_is_still_painted_and_still_carries_state(self):
+        # The point of the whole design: a branding icon changes the window,
+        # and must not reach the tray, whose shape and colour ARE the state.
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: self._png()}):
+            connected = icon_module.icon("connected", dark=True)
+            idle = icon_module.icon("idle", dark=True)
+            branding = icon_module.window_icon()
+        self.assertIsNotNone(branding)
+        for state_icon in (connected, idle):
+            self.assertFalse(state_icon.isNull())
+        # Painted, so the two states still differ pixel for pixel -- a shared
+        # branding image would make them identical.
+        self.assertNotEqual(
+            icon_module.paint("connected", 32, True).toImage(),
+            icon_module.paint("idle", 32, True).toImage())
+
+    def test_check_names_the_file_it_found(self):
+        stream = StringIO()
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: self._png()}):
+            code = qt_module.check(out=stream)
+        self.assertEqual(code, 0)
+        self.assertIn("window icon", stream.getvalue())
+        self.assertIn("good.png", stream.getvalue())
+
+    def test_check_says_so_when_an_override_resolves_to_nothing(self):
+        stream = StringIO()
+        missing = os.path.join(self.dir, "not-there.png")
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: missing}):
+            code = qt_module.check(out=stream)
+        self.assertEqual(code, 0, "a missing icon must never be a blocker")
+        self.assertIn("not a readable file", stream.getvalue())
+
+    def test_check_says_so_when_the_file_cannot_be_decoded(self):
+        stream = StringIO()
+        broken = os.path.join(self.dir, "broken.png")
+        with open(broken, "w") as handle:
+            handle.write("nope")
+        with mock.patch.dict(os.environ, {qt_module.ICON_ENV: broken}):
+            code = qt_module.check(out=stream)
+        self.assertEqual(code, 0)
+        self.assertIn("could not decode it", stream.getvalue())
 
 
 class IconTests(unittest.TestCase):
