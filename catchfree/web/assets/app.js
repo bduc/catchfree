@@ -145,6 +145,65 @@ function factList(label, values) {
   return wrap;
 }
 
+/* Four dotted decimal octets, and nothing else. Anchored, so a string with
+ * anything before or after it -- a scheme, a prefix length, a trailing
+ * command -- fails here rather than downstream. */
+var IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+/* http://<the Ewon's VPN address>, or "" when there is nothing to open.
+ *
+ * The other copy of this rule is gateway_url() in catchfree/desktop/fleet.py,
+ * which gets it from ipaddress.IPv4Address; this is the same judgement written
+ * out, because the two front ends cannot import each other and the standing
+ * risk of having two is that they drift. The leading-zero rejection below is
+ * not pedantry: ipaddress refuses "010.0.0.1" and a bare regex would not, and
+ * an agreement that only holds for the easy inputs is not an agreement.
+ *
+ * Everything that is not an address answers "" -- a hostname, an IPv6
+ * literal, javascript:..., a string with a space in it, a non-string. The
+ * result goes to a browser, so "no link" is the right answer whenever we
+ * cannot be sure, and it is the default rather than the exception.
+ *
+ * Port 80 is implicit. That is eCatcher's own default; it reads the device's
+ * real HTTP port only when firewall filtering is level 3 or higher, which
+ * would cost an API call this client does not make.
+ */
+function gatewayUrl(status) {
+  var gateway = status && status.gateway;
+  if (typeof gateway !== "string") { return ""; }
+  var octets = IPV4.exec(gateway);
+  if (!octets) { return ""; }
+  for (var i = 1; i <= 4; i++) {
+    if (octets[i].length > 1 && octets[i].charAt(0) === "0") { return ""; }
+    if (Number(octets[i]) > 255) { return ""; }
+  }
+  return "http://" + gateway;
+}
+
+/* A fact whose value opens something. createElement + textContent +
+ * setAttribute, never innerHTML -- the rule tests/js/markup.test.js enforces.
+ *
+ * target=_blank so the device opens beside this UI rather than navigating away
+ * from it, and rel="noopener noreferrer" because the page on the other end is
+ * a box on a customer's site: noopener keeps it off window.opener, noreferrer
+ * stops a Referer naming this loopback server reaching it. server.py already
+ * sends Referrer-Policy: no-referrer and this file already strips ?t= out of
+ * the address bar on load, so this is the third layer rather than the first --
+ * which is the point. That surface does not get a second thing to get wrong.
+ */
+function factLink(label, value, url) {
+  var wrap = document.createElement("div");
+  wrap.appendChild(node("dt", null, label));
+  var dd = node("dd", null, null);
+  var link = node("a", null, value);
+  link.setAttribute("href", url);
+  link.setAttribute("target", "_blank");
+  link.setAttribute("rel", "noopener noreferrer");
+  dd.appendChild(link);
+  wrap.appendChild(dd);
+  return wrap;
+}
+
 /* The one way a refusal is written down, shared by the login panel and the
  * connection card. error is {code, message, hint}, any of which can be missing.
  * The sentence is the primary text; the fault code (if any) trails it in small
@@ -727,7 +786,11 @@ function renderConnectedCard(shell, status, conflicted) {
  * "none") rather than translated: it is a field, and fields read as data. */
 function connectionFacts(status, conflicted) {
   var facts = node("dl", "facts");
-  facts.appendChild(fact("Gateway", status.gateway));
+  // The Ewon's own web interface, when the address is one we can vouch for.
+  // Plain text otherwise -- see gatewayUrl.
+  var page = gatewayUrl(status);
+  facts.appendChild(page ? factLink("Gateway", status.gateway, page)
+                         : fact("Gateway", status.gateway));
   facts.appendChild(fact("Interface", status.ifname));
   facts.appendChild(fact("VPN address", status.vpnIp));
   facts.appendChild(factList("Routes", status.routes));

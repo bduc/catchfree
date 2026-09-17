@@ -190,6 +190,73 @@ test("the connected card names the device and reads its facts", async function (
   assert.match(facts, /192\.168\.120\.0\/24/);
 });
 
+test("the Gateway fact opens the Ewon's own web page", async function () {
+  var app = await idleApp({
+    state: "connected",
+    fleet: [harness.device({ vpnIp: "10.219.12.44" })],
+    status: {
+      state: "connected",
+      device: { id: "1001", name: "Boulangerie Lambert" },
+      gateway: "10.219.12.30", ifname: "tap0", vpnIp: "10.219.12.44",
+      routes: ["192.168.120.0/24"], routeMode: "subnet", conflict: null,
+      since: Math.floor(Date.now() / 1000)
+    }
+  });
+  var links = app.all("#card .facts a");
+  assert.strictEqual(links.length, 1, "exactly one fact is a link");
+  var link = links[0];
+  assert.strictEqual(link.getAttribute("href"), "http://10.219.12.30");
+  // The address is still the text, so it can still be read and copied.
+  assert.strictEqual(link.textContent, "10.219.12.30");
+  // Beside this UI, not instead of it.
+  assert.strictEqual(link.getAttribute("target"), "_blank");
+  // noopener keeps the device's page off window.opener; noreferrer stops a
+  // Referer naming this loopback server reaching a customer's site.
+  assert.strictEqual(link.getAttribute("rel"), "noopener noreferrer");
+});
+
+test("a gateway that is not a bare IPv4 address is characters, never a link",
+  async function () {
+    var app = await idleApp({
+      state: "connected",
+      fleet: [harness.device()],
+      status: {
+        state: "connected",
+        device: { id: "1001", name: "Boulangerie Lambert" },
+        gateway: "ewon.example.com", ifname: "tap0", vpnIp: "10.219.12.44",
+        routes: [], routeMode: "subnet", conflict: null,
+        since: Math.floor(Date.now() / 1000)
+      }
+    });
+    assert.strictEqual(app.all("#card .facts a").length, 0);
+    assert.match(app.one("#card .facts").textContent, /ewon\.example\.com/);
+  });
+
+test("gatewayUrl answers the same way fleet.py's gateway_url does",
+  async function () {
+    // The two copies of this rule live in different languages and cannot
+    // import each other, so the cases are asserted on both sides -- including
+    // the leading-zero one, which Python's ipaddress rejects and a naive
+    // regex would wave through. The Python half is
+    // tests/test_desktop_fleet.py's GatewayUrlTests.
+    //
+    // app.win IS the vm context app.js ran in, so every top-level `function`
+    // in that file is a property of it -- see harness.js's own header.
+    var app = await idleApp();
+    var gatewayUrl = app.win.gatewayUrl;
+    assert.strictEqual(typeof gatewayUrl, "function");
+    assert.strictEqual(gatewayUrl({ gateway: "10.219.12.30" }),
+                       "http://10.219.12.30");
+    ["ewon.example.com", "fd00::1", "javascript:alert(1)", "10.0.0.1 ; rm -rf /",
+     "10.0.0.1/24", "http://10.0.0.1", "10.0.0.256", "010.0.0.1", " 10.0.0.1",
+     "", null, undefined, 10, true].forEach(function (value) {
+      assert.strictEqual(gatewayUrl({ gateway: value }), "",
+                         JSON.stringify(value) + " must not become a link");
+    });
+    assert.strictEqual(gatewayUrl({}), "");
+    assert.strictEqual(gatewayUrl(null), "");
+  });
+
 test("a route conflict is amber, not red, and keeps the tunnel's own words", async function () {
   var app = await idleApp({
     state: "connected",

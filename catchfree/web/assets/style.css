@@ -822,6 +822,14 @@ body[data-surface="main"] #main {
 .facts dd { font-family: var(--mono); font-size: var(--fs-small);
             font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
+/* The one link in the readout: the Ewon's own web page, on the Gateway row.
+   Underlined rather than coloured. Colour carries state in this UI -- --state
+   is the connection's own -- and a link is not a state, so the affordance is
+   the underline and the text stays the colour of the fact it is. The global
+   :focus-visible rule gives it a ring for free. */
+.facts a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.facts a:hover { text-decoration-thickness: 2px; }
+
 /* -- fleet ------------------------------------------------------------- */
 
 .fleet {
