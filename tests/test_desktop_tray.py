@@ -714,6 +714,16 @@ class OpenTheWebUiTests(TrayTestCase):
         self.assertEqual(self.opened, [])
         self.assertTrue(notified.called)
 
+    def test_the_windows_gateway_link_reaches_the_browser_opener(self):
+        # The device's own web page, not this client's. It goes straight to
+        # the opener: _open_web would find or start a catchfree web server
+        # first, which has nothing to do with opening an Ewon.
+        self.build(with_window=True)
+        self.window.device_page_requested.emit("http://10.219.12.30")
+        APP.processEvents()
+        self.assertEqual(self.opened, ["http://10.219.12.30"])
+        self.assertEqual(self.launched, [])
+
 
 class LaunchWebDaemonTests(unittest.TestCase):
     """`_launch_web_daemon`'s own argv -- the one thing the tests above

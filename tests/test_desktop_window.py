@@ -806,8 +806,11 @@ class GatewayLinkTests(WindowTestCase):
         value.linkActivated.emit("http://10.219.12.30")
         APP.processEvents()
         self.assertEqual(asked, ["http://10.219.12.30"])
-        # And it went nowhere near a real browser on the way.
-        self.assertEqual(self.opened, [])
+        # And end to end: this case builds a real tray, so the same click also
+        # came out of the INJECTED opener. Which is the whole point of routing
+        # it that way -- with openExternalLinks above, the assertion below
+        # would have been a browser window on the desktop of whoever ran this.
+        self.assertEqual(self.opened, ["http://10.219.12.30"])
 
     def test_an_idle_card_has_no_link_left_behind(self):
         self.build()

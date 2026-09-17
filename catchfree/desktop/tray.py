@@ -377,6 +377,12 @@ class Tray(QObject):
         window.disconnect_requested.connect(
             lambda: _guard("window-disconnect", self.disconnect_device))
         window.browser_requested.connect(lambda: _guard("window-open", self._open_web))
+        # The device's own web page, not this client's -- so it goes straight
+        # to the opener and never through _open_web, which would find or
+        # start a catchfree web server first. The URL was already validated
+        # by fleet.gateway_url before any of it became a link.
+        window.device_page_requested.connect(
+            lambda url: _guard("window-device-page", self._opener, url))
         window.quit_requested.connect(lambda: _guard("window-quit", self.quit))
         window.visibility_changed.connect(
             lambda visible: _guard("window-visible", self._window_shown, visible))
