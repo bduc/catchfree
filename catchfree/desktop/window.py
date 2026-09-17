@@ -66,6 +66,8 @@ every other thing this window wants, because this window still never touches
 the Bridge.
 """
 
+import html
+
 from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QAction, QGuiApplication, QKeySequence, QPainter,
                          QPen, QPolygonF)
@@ -186,7 +188,32 @@ class _Facts(QWidget):
     Rows are created on first sight of a label and then only ever hidden, so
     this needs no list of labels declared up front and cannot fall out of step
     with the functions in fleet.py that produce the pairs.
+
+    THE ONE PLACE IN THIS WINDOW THAT RENDERS MARKUP, and it is worth saying
+    why that is safe here and nowhere else. `_plain` exists because almost
+    every label in this window carries text this process did not write -- a
+    device name, a site description, whatever openvpn said -- and Qt's AutoText
+    would render a site called "<b>Acme</b>" in bold. A link needs the
+    rich-text engine, so exactly one row gets it, under three conditions:
+
+      * `links` only ever names a label whose value `fleet.gateway_url` has
+        already accepted as a bare IPv4 literal (see `fleet.connection_links`);
+      * both halves of the anchor still go through `html.escape`, so a future
+        caller that skips that validation gets an unclickable, correctly
+        displayed string rather than a hole;
+      * a row with no link is set back to PlainText, every time, so
+        disconnecting cannot leave an anchor pointing at the site you left.
+
+    The click leaves as a signal. `setOpenExternalLinks(True)` would be one
+    line and would have Qt launch the browser straight from the widget -- which
+    this window has no business doing (it holds no session and emits intents),
+    and which a test driving the window could not intercept: it would open a
+    real browser on the desktop of whoever ran the suite.
     """
+
+    # The URL a click asked for. `object` rather than a typed signal, matching
+    # every other intent in this file.
+    link_activated = pyqtSignal(object)
 
     def __init__(self, parent=None):
         QWidget.__init__(self, parent)
@@ -195,25 +222,52 @@ class _Facts(QWidget):
         self._form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self._rows = {}
 
-    def set_pairs(self, pairs):
+    def set_pairs(self, pairs, links=None):
+        links = links or {}
         wanted = {}
         for label, value in pairs:
             wanted[label] = value
             if label not in self._rows:
                 caption = _dim(QLabel(label))
-                value_label = _plain(QLabel(""))
+                value_label = QLabel("")
                 value_label.setTextInteractionFlags(
-                    Qt.TextInteractionFlag.TextSelectableByMouse)
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                    | Qt.TextInteractionFlag.LinksAccessibleByMouse)
+                # Never True. See the class docstring.
+                value_label.setOpenExternalLinks(False)
+                value_label.linkActivated.connect(self.link_activated.emit)
                 self._form.addRow(caption, value_label)
                 self._rows[label] = (caption, value_label)
             caption, value_label = self._rows[label]
-            value_label.setText(value)
+            url = links.get(label)
+            if url:
+                value_label.setTextFormat(Qt.TextFormat.RichText)
+                value_label.setText('<a href="%s">%s</a>'
+                                    % (html.escape(url, quote=True),
+                                       html.escape(value)))
+            else:
+                _plain(value_label)
+                value_label.setText(value)
             caption.setVisible(True)
             value_label.setVisible(True)
         for label, (caption, value_label) in self._rows.items():
             if label not in wanted:
                 caption.setVisible(False)
                 value_label.setVisible(False)
+
+    def clear(self):
+        """Drop every row back to plain, empty text.
+
+        Called the moment the tunnel is not up, for the same reason the traffic
+        graph empties itself there: what this readout holds belongs to ONE
+        session at ONE customer's site, and the Gateway row in particular holds
+        a live link to that site's Ewon. Hiding the widget is not emptying it
+        -- a hidden anchor is still an anchor, and nothing that makes this
+        visible again should be able to show the last site's.
+        """
+        for _caption, value_label in self._rows.values():
+            _plain(value_label)
+            value_label.setText("")
 
 
 class _Spark(QWidget):
@@ -514,6 +568,12 @@ class FleetWindow(QWidget):
     device_log_requested = pyqtSignal(object)
     disconnect_requested = pyqtSignal()
     browser_requested = pyqtSignal()
+    # The connected Ewon's own web page, asked for by clicking the Gateway
+    # row. Distinct from browser_requested just above, which opens THIS
+    # client's web UI: this one opens the device's. `object` for the same
+    # reason as the rest -- it is a plain str and a typed signal would coerce
+    # it. The tray does the opening; this window never does.
+    device_page_requested = pyqtSignal(object)
     quit_requested = pyqtSignal()
     # True when the window becomes visible, False when it is hidden or closed.
     # The tray polls faster while someone is looking at this.
@@ -619,6 +679,8 @@ class FleetWindow(QWidget):
 
         facts_row = QHBoxLayout()
         self._facts = _Facts(card)
+        # Straight through as an intent. The window opens nothing itself.
+        self._facts.link_activated.connect(self.device_page_requested)
         self._stats = _Facts(card)
         facts_row.addWidget(self._facts, 1)
         facts_row.addWidget(self._stats, 1)
@@ -991,7 +1053,8 @@ class FleetWindow(QWidget):
         self._stats.setVisible(live)
         self._graph.setVisible(live)
         if live:
-            self._facts.set_pairs(fleet_module.connection_rows(status))
+            self._facts.set_pairs(fleet_module.connection_rows(status),
+                                  fleet_module.connection_links(status))
             self._stats.set_pairs(fleet_module.statistics_rows(snapshot.get("stats")))
             self._graph.set_dark(self._dark)
         else:
@@ -999,7 +1062,10 @@ class FleetWindow(QWidget):
             # connection to another customer's site must never open onto the
             # shape of the last one's traffic, and a failed attempt must not
             # leave the minute before it on screen. Free when it is already
-            # empty, which is every render of an idle window.
+            # empty, which is every render of an idle window. The readout goes
+            # with it, and for the same reason: its Gateway row carries a link
+            # to the site this session has just left.
+            self._facts.clear()
             self._graph.clear()
 
         said = fleet_module.route_message(self._events, self._steps)

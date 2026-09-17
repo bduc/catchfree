@@ -764,6 +764,85 @@ class ConnectThroughTheWindowTests(WindowTestCase):
         self.assertEqual(self.backend.status()["state"], State.IDLE)
 
 
+class GatewayLinkTests(WindowTestCase):
+    """The Gateway row opens the Ewon's own web page.
+
+    The Qt-free half -- which addresses become a URL at all -- is
+    tests/test_desktop_fleet.py's GatewayUrlTests. What is here is what only
+    Qt can answer: that the anchor is really rendered, that the address is
+    still readable and selectable, that nothing but a validated address ever
+    reaches the rich-text engine, and that the click leaves as an intent
+    rather than launching a browser on the desktop of whoever runs this.
+    """
+
+    def _gateway_label(self):
+        return self.window._facts._rows[fleet_module.GATEWAY_LABEL][1]
+
+    def test_the_gateway_row_opens_the_ewons_own_page(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.backend.connect("MACHINE-042")
+        self.tray.request_snapshot()
+        self.settle(rounds=3)
+
+        value = self._gateway_label()
+        self.assertEqual(value.text(),
+                         '<a href="http://10.219.12.30">10.219.12.30</a>')
+        self.assertEqual(value.textFormat(), Qt.TextFormat.RichText)
+        # The address is still the text of the row, and still selectable, so
+        # "paste it into a VNC client" costs nothing for the link's sake.
+        flags = value.textInteractionFlags()
+        self.assertTrue(flags & Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.assertTrue(flags & Qt.TextInteractionFlag.LinksAccessibleByMouse)
+
+        # THE IMPORTANT ONE. Qt must not be the thing that launches a browser:
+        # this assertion is what stops this very test from opening one on the
+        # desktop of whoever runs the suite.
+        self.assertFalse(value.openExternalLinks())
+
+        asked = []
+        self.window.device_page_requested.connect(asked.append)
+        value.linkActivated.emit("http://10.219.12.30")
+        APP.processEvents()
+        self.assertEqual(asked, ["http://10.219.12.30"])
+        # And it went nowhere near a real browser on the way.
+        self.assertEqual(self.opened, [])
+
+    def test_an_idle_card_has_no_link_left_behind(self):
+        self.build()
+        self.tray.request_snapshot()
+        self.settle()
+        self.backend.connect("MACHINE-042")
+        self.tray.request_snapshot()
+        self.settle(rounds=3)
+        self.assertEqual(self._gateway_label().textFormat(), Qt.TextFormat.RichText)
+
+        self.backend.disconnect()
+        self.tray.request_snapshot()
+        self.settle(rounds=3)
+
+        value = self._gateway_label()
+        # The row reverts all the way to plain text: a stale anchor pointing at
+        # the site you just left is worse than no anchor, and PlainText is what
+        # keeps every other value in this card from being read as markup.
+        self.assertEqual(value.textFormat(), Qt.TextFormat.PlainText)
+        self.assertNotIn("<a", value.text())
+
+    def test_a_gateway_that_is_not_an_address_stays_characters(self):
+        # The rich-text engine never sees anything gateway_url() did not vouch
+        # for. Driven through set_pairs directly: no backend produces this,
+        # and that is exactly why it is worth pinning.
+        self.build()
+        hostile = {"gateway": "<b>10.0.0.1</b>", "ifname": "tap0",
+                   "vpnIp": "10.0.0.9", "routes": [], "conflict": None}
+        self.window._facts.set_pairs(fleet_module.connection_rows(hostile),
+                                     fleet_module.connection_links(hostile))
+        value = self._gateway_label()
+        self.assertEqual(value.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(value.text(), "<b>10.0.0.1</b>")
+
+
 class WindowAndTrayShareStateTests(WindowTestCase):
     def test_the_window_never_touches_the_bridge_itself(self):
         # The rule that keeps the two threads apart: everything the window
