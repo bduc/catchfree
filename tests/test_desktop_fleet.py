@@ -398,6 +398,46 @@ class ReadoutTests(unittest.TestCase):
         self.assertEqual(pairs["Routes"], "-")
 
 
+class GatewayUrlTests(unittest.TestCase):
+    """What the Gateway row links to, and -- mostly -- when it does not.
+
+    The answer is handed to a browser, and in the Qt window to the rich-text
+    engine, so "no link" is the correct outcome for everything that is not
+    unmistakably an address. Port 80 is implicit, which is eCatcher's own
+    default (ActiveConnectionTreeModel.rootHttpPort = 80).
+    """
+
+    def test_a_connected_gateway_becomes_an_http_url(self):
+        self.assertEqual(fleet.gateway_url({"gateway": "10.219.12.30"}),
+                         "http://10.219.12.30")
+
+    def test_nothing_connected_means_nothing_to_open(self):
+        self.assertIsNone(fleet.gateway_url({}))
+        self.assertIsNone(fleet.gateway_url(None))
+        self.assertIsNone(fleet.gateway_url({"gateway": None}))
+
+    def test_only_a_bare_ipv4_literal_ever_becomes_a_link(self):
+        for value in ("ewon.example.com", "fd00::1", "javascript:alert(1)",
+                      "10.0.0.1 ; rm -rf /", "10.0.0.1/24", "http://10.0.0.1",
+                      "10.0.0.256", "010.0.0.1", " 10.0.0.1", "", 10, True):
+            self.assertIsNone(fleet.gateway_url({"gateway": value}),
+                              "%r must not become a link" % (value,))
+
+    def test_the_link_map_names_the_row_it_belongs_to(self):
+        self.assertEqual(fleet.connection_links({"gateway": "10.219.12.30"}),
+                         {"Gateway": "http://10.219.12.30"})
+        # And the label really is the one connection_rows() produces, so the
+        # two cannot drift apart into a link nothing renders.
+        rows = dict(fleet.connection_rows({"gateway": "10.219.12.30"}))
+        self.assertIn(fleet.GATEWAY_LABEL, rows)
+
+    def test_a_session_with_no_link_gets_an_empty_map_not_a_none(self):
+        # set_pairs()' caller does `links or {}`, but an empty dict here is
+        # the honest answer and keeps that a belt rather than the braces.
+        self.assertEqual(fleet.connection_links({}), {})
+        self.assertEqual(fleet.connection_links({"gateway": "nope"}), {})
+
+
 class FakeDataMarkTests(unittest.TestCase):
     def test_only_the_two_real_backends_count_as_real(self):
         self.assertTrue(fleet.is_real_data({"backendKind": "ServiceBackend"}))

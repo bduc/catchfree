@@ -35,6 +35,8 @@ difference is deliberate and the docstring says so. In particular:
     Amber, not green, and never red.
 """
 
+import ipaddress
+
 from ..display import (DASH, format_bytes, format_lan, format_last_seen,
                        format_rate, headline_holder, holders_of, security_flag)
 from ..session import State
@@ -577,6 +579,64 @@ def statistics_rows(stats):
     )
 
 
+# The Gateway row's label, named once because two things need to agree on it:
+# connection_rows() below, which produces the row, and connection_links(),
+# which says that row is a link. A string literal in both is a drift waiting
+# to happen -- a link keyed to a label nothing renders is silent.
+GATEWAY_LABEL = "Gateway"
+
+
+def gateway_url(status):
+    """`http://<the Ewon's VPN address>`, or None when there is nothing to open.
+
+    An Ewon serves its own web interface on the address Talk2M hands back from
+    connectDevice -- `status["gateway"]`, the very value the Gateway row shows.
+    Port 80 is implicit, which is eCatcher's own default: see
+    `ActiveConnectionTreeModel.rootHttpPort = 80`, which only reads the device's
+    real HTTP port when firewall filtering is level 3 or higher. Reading that
+    would cost an API call this client deliberately does not make, and the
+    consequence -- a link to a port nothing answers on -- is a browser error
+    page, never a wrong action.
+
+    None for everything that is not a bare IPv4 literal: an idle session, a
+    missing field, a hostname, an IPv6 address, `javascript:...`, anything with
+    a space in it, anything that is not a string at all. That is not
+    defensiveness for its own sake. This answer is handed to a browser, and in
+    the Qt window it is also the one string in that card allowed near the
+    rich-text engine (see window.py's `_Facts`). "No link" is a correct,
+    complete outcome for every one of those inputs, so it is the default.
+
+    The same rule exists a second time, in `web/assets/app.js`'s `gatewayUrl`,
+    for the browser front end -- which cannot import this. The two are kept
+    honest by testing the same cases on both sides, including the leading-zero
+    one that `ipaddress` rejects and a naive regex would not.
+    """
+    gateway = (status or {}).get("gateway")
+    # bool is an int, and neither is an address. isinstance first, so a
+    # non-string never reaches IPv4Address at all.
+    if not isinstance(gateway, str):
+        return None
+    try:
+        ipaddress.IPv4Address(gateway)
+    except ValueError:
+        # AddressValueError, which is a ValueError. Surrounding whitespace,
+        # a leading zero, a prefix length and five octets all land here.
+        return None
+    return "http://%s" % gateway
+
+
+def connection_links(status):
+    """Which of connection_rows()' labels are links, and to what.
+
+    A dict rather than a fourth element on each row: the rows are (label,
+    value) pairs that three call sites and a pile of tests already read that
+    way, and all but one row will never be a link. Empty for most sessions,
+    which is the shape `_Facts.set_pairs` expects.
+    """
+    url = gateway_url(status)
+    return {GATEWAY_LABEL: url} if url else {}
+
+
 def connection_rows(status):
     """The facts about the tunnel in hand, as (label, value) pairs.
 
@@ -587,7 +647,7 @@ def connection_rows(status):
     as data.
     """
     status = status or {}
-    rows = [("Gateway", status.get("gateway") or DASH),
+    rows = [(GATEWAY_LABEL, status.get("gateway") or DASH),
             ("Interface", status.get("ifname") or DASH),
             ("VPN address", status.get("vpnIp") or DASH),
             ("Routes", ", ".join(status.get("routes") or []) or DASH)]
