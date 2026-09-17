@@ -1,7 +1,7 @@
 # The Gateway row becomes a link to the Ewon's web page
 
 Date: 2026-09-17
-Status: approved, not yet implemented
+Status: implemented 2026-09-17
 Touches: `catchfree/desktop/fleet.py`, `catchfree/desktop/window.py`, `catchfree/desktop/tray.py`,
 `catchfree/web/assets/app.js`, and the four test files listed under "Testing"
 
@@ -99,6 +99,12 @@ what disconnecting does.
   selects the address to copy and the cursor still becomes a hand over the link.
 - The colour is the palette's `Link` role, so it follows the colour scheme like everything else in
   this window. No hex value: it would be wrong on one of the two schemes.
+
+Reverting to plain needed one thing this design did not anticipate: on an idle session the card's
+readout is **hidden, not re-rendered**, so `set_pairs` never runs and the anchor would outlive the
+tunnel. `_Facts` therefore gained a `clear()`, called where `_TrafficGraph.clear()` already is and
+for the same stated reason — a hidden anchor is still an anchor, and nothing that makes the readout
+visible again should be able to show the last customer's site.
 
 `openExternalLinks` stays **False**. `linkActivated` is wired to a new window signal, and `tray.py`
 routes it to `self._opener`:
