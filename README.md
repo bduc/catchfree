@@ -5,47 +5,29 @@ CLI, a privileged service that holds the tunnel, a browser UI and a KDE tray/fle
 of stock OpenVPN.
 
 ```mermaid
-flowchart LR
-    you([🧑‍🔧 You / a script])
+%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"nodeSpacing": 40, "rankSpacing": 55}}}%%
+flowchart TB
+    front["FRONT ENDS — run as you<br/>CLI · Web UI · KDE tray"]
+    daemon["CATCHFREED — root<br/>holds the session and the VPN key"]
+    api["TALK2M API<br/>client.api.talk2m.com"]
+    ovpn["OPENVPN<br/>tap0 on this machine"]
+    vpn["TALK2M VPN SERVER<br/>client.vpnNN.talk2m.com"]
+    site["EWON → MACHINE LAN<br/>PLCs · HMIs · drives"]
 
-    subgraph user["Your user — unprivileged"]
-        direction TB
-        cli["⌨️ catchfree CLI"]
-        web["🌐 Web UI<br/>loopback HTTP + your browser"]
-        gui["🖥️ KDE tray + fleet window<br/>PyQt6"]
-    end
+    front -->|"Unix socket"| daemon
+    daemon -->|"login · connect"| api
+    daemon -->|"starts"| ovpn
+    ovpn ==>|"encrypted tunnel"| vpn
+    vpn ==> site
 
-    subgraph root["root — standard library only"]
-        daemon["🛡️ catchfreed<br/>session · tunnel · idle reaper"]
-        ovpn["🔒 openvpn<br/>dev tap"]
-    end
-
-    subgraph talk2m["Talk2M cloud"]
-        api["☁️ client.api.talk2m.com<br/>XML-RPC over HTTPS"]
-        vpn["🔀 client.vpnNN.talk2m.com<br/>OpenVPN server"]
-    end
-
-    subgraph site["Customer site"]
-        ewon["📟 Ewon"]
-        lan["🏭 Machine LAN<br/>PLCs · HMIs · drives"]
-    end
-
-    you --> cli & web & gui
-    cli & web & gui -- "JSON over a Unix socket<br/>password & key never leave" --> daemon
-    daemon -- "login · fleet · connectDevice" --> api
-    daemon -- "spawns, watches" --> ovpn
-    ovpn == "UDP 1194 / TCP" ==> vpn
-    vpn == "VPN" ==> ewon
-    ewon --- lan
-
-    classDef front fill:#e8f1fb,stroke:#3b7dd8,color:#0b2545
-    classDef priv fill:#fdecea,stroke:#c0392b,color:#4a0e0e
-    classDef cloud fill:#eef7ee,stroke:#2e8b57,color:#0f3d24
-    classDef field fill:#fff6e0,stroke:#d4a017,color:#4a3600
-    class cli,web,gui front
+    classDef you fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#0b1f4d
+    classDef priv fill:#fee2e2,stroke:#b91c1c,stroke-width:2px,color:#450a0a
+    classDef cloud fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#052e16
+    classDef field fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#451a03
+    class front you
     class daemon,ovpn priv
     class api,vpn cloud
-    class ewon,lan field
+    class site field
 ```
 
 HMS ships no eCatcher for Linux and no way to open a tunnel from a script: eCatcher is GUI-only with
