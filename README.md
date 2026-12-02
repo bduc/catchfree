@@ -62,7 +62,8 @@ LAN routing all verified against production Talk2M from Linux and from Windows (
 [Requirements](#requirements) · [Quick start](#quick-start) · [Usage](#usage) ·
 [Running as a service](#running-as-a-service) · [Upgrading](#upgrading) ·
 [Web UI](#web-ui) · [Desktop front end](#desktop-front-end) · [Architecture](#architecture) ·
-[Development](#development) · [Operational notes](#operational-notes) · [Not built yet](#not-built-yet)
+[Development](#development) · [Operational notes](#operational-notes) · [Not built yet](#not-built-yet) ·
+[License](#license)
 
 ## Requirements
 
@@ -587,3 +588,12 @@ java -jar cfr-0.152.jar xmlrpc-client-7.0.3.jar --outputdir src/xmlrpc-client --
 The jars live in `C:\Program Files (x86)\eCatcher-Talk2M\` on a Windows box with eCatcher installed.
 `xmlrpc-client` is effectively an unstripped SDK — the interfaces under
 `biz/ewon/talk2m/client/xmlrpc/*/` are the API documentation.
+
+## License
+
+Copyright 2026 Bart Duchesne. Licensed under the [Apache License, Version 2.0](LICENSE); see
+[NOTICE](NOTICE).
+
+catchfree is independent and not affiliated with or endorsed by HMS Networks. Talk2M, eCatcher and
+Ewon are HMS's trademarks, named only to say what this interoperates with. The licence covers this
+code, not your use of Talk2M, which HMS's own terms govern.
