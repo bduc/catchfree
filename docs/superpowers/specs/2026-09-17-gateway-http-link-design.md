@@ -39,14 +39,10 @@ two subjects. The user confirmed "Gateway" reads right, so nothing here renames 
 `[icon] name — <vpnIp> (<lanIp>) — description`, where the IPs are a `JSelectableLabel` and the
 **name** is a `JUrlLabel` pointing at `http://<vpnIp>:<httpPort>`.
 
-`ActiveConnectionTreeModel.java` decides that port:
-
-It starts from 80 and refines that only when the device's firewall filtering level is 3 or
-higher: it then takes the first predefined HTTP service among the device's permitted services and
-uses the start of that service's first port range, or no port at all if there is no such service.
-
-Port 80 unless the device's firewall filtering level is 3 or higher, and **no link at all** when
-filtering is that tight and no HTTP service is permitted.
+`ActiveConnectionTreeModel.java` decides that port. It is 80 unless the device's firewall
+filtering level is 3 or higher; then it is the start of the first port range of the first
+predefined HTTP service the device permits, and there is **no link at all** when filtering is that
+tight and no HTTP service is permitted.
 
 We take the default and not the refinement: `http://<gateway>`, port implicit. Reading the real port
 would mean a new `DeviceServiceInfo` call threaded through backend, daemon, bridge and both front

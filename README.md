@@ -1,6 +1,52 @@
 # catchfree
 
-A command-line Talk2M VPN client for Linux, reimplementing what HMS's **eCatcher** does on Windows.
+A Talk2M VPN client for Linux, reimplementing what HMS's **eCatcher** does on Windows: a scriptable
+CLI, a privileged service that holds the tunnel, a browser UI and a KDE tray/fleet window, all on top
+of stock OpenVPN.
+
+```mermaid
+flowchart LR
+    you([🧑‍🔧 You / a script])
+
+    subgraph user["Your user — unprivileged"]
+        direction TB
+        cli["⌨️ catchfree CLI"]
+        web["🌐 Web UI<br/>loopback HTTP + your browser"]
+        gui["🖥️ KDE tray + fleet window<br/>PyQt6"]
+    end
+
+    subgraph root["root — standard library only"]
+        daemon["🛡️ catchfreed<br/>session · tunnel · idle reaper"]
+        ovpn["🔒 openvpn<br/>dev tap"]
+    end
+
+    subgraph talk2m["Talk2M cloud"]
+        api["☁️ client.api.talk2m.com<br/>XML-RPC over HTTPS"]
+        vpn["🔀 client.vpnNN.talk2m.com<br/>OpenVPN server"]
+    end
+
+    subgraph site["Customer site"]
+        ewon["📟 Ewon"]
+        lan["🏭 Machine LAN<br/>PLCs · HMIs · drives"]
+    end
+
+    you --> cli & web & gui
+    cli & web & gui -- "JSON over a Unix socket<br/>password & key never leave" --> daemon
+    daemon -- "login · fleet · connectDevice" --> api
+    daemon -- "spawns, watches" --> ovpn
+    ovpn == "UDP 1194 / TCP" ==> vpn
+    vpn == "VPN" ==> ewon
+    ewon --- lan
+
+    classDef front fill:#e8f1fb,stroke:#3b7dd8,color:#0b2545
+    classDef priv fill:#fdecea,stroke:#c0392b,color:#4a0e0e
+    classDef cloud fill:#eef7ee,stroke:#2e8b57,color:#0f3d24
+    classDef field fill:#fff6e0,stroke:#d4a017,color:#4a3600
+    class cli,web,gui front
+    class daemon,ovpn priv
+    class api,vpn cloud
+    class ewon,lan field
+```
 
 HMS ships no eCatcher for Linux and no way to open a tunnel from a script: eCatcher is GUI-only with
 no CLI, and the documented APIs (M2Web, DataMailbox) are HTTP-level and cannot give IP access to a
@@ -11,12 +57,36 @@ the client certificate, any host with `openvpn` is a full eCatcher.
 Status: **working end to end.** Login, fleet enumeration, tunnel establishment, device connection and
 LAN routing all verified against production Talk2M from Linux and from Windows (2026-09-04).
 
+## Contents
+
+[Requirements](#requirements) · [Quick start](#quick-start) · [Usage](#usage) ·
+[Running as a service](#running-as-a-service) · [Upgrading](#upgrading) ·
+[Web UI](#web-ui) · [Desktop front end](#desktop-front-end) · [Architecture](#architecture) ·
+[Development](#development) · [Operational notes](#operational-notes) · [Not built yet](#not-built-yet)
+
 ## Requirements
 
 - Python 3.9+ (stdlib only — no pip install)
 - `openvpn` with tap support, and `iproute2` (`ip`)
 - root for `connect` (tap device + routes); `list` and `dump` need no privileges
 - A Talk2M account. **Use a dedicated user for automation** — see Operational notes.
+- Optional: PyQt6 (`python3-pyqt6`) for the desktop front end; [mise](https://mise.jdx.dev) for the
+  `mise run …` shortcuts. Neither is needed for anything else.
+
+## Quick start
+
+```bash
+git clone git@github.com:bduc/catchfree.git && cd catchfree
+./catchfree.py --backend fake list          # try it with canned data: no account, no network
+
+printf '{"account": "%s", "user": "%s", "password": "%s"}\n' ACCOUNT USER PASSWORD > ~/.catchfree.json
+chmod 600 ~/.catchfree.json
+./catchfree.py list                         # your real fleet
+sudo -E ./catchfree.py connect MACHINE-042  # a tunnel, in this terminal; Ctrl-C tears it down
+```
+
+For everyday use, install the service once (see [Running as a service](#running-as-a-service)):
+after that `connect` needs no sudo, and the tunnel outlives the terminal.
 
 ## Usage
 
@@ -330,21 +400,154 @@ terminal — the tunnel stays up and `catchfree status` still sees it. Only `dis
 menu, the window, the CLI or the web UI) tears one down. Closing the fleet window is not even
 quitting: the tray stays, the way a panel application behaves.
 
-## How it works
+## Architecture
 
+### The privilege boundary
+
+Exactly one process is privileged, and it is the only one that ever holds both the Talk2M password
+and the OpenVPN private key. Everything a person looks at runs as that person.
+
+```mermaid
+flowchart TB
+    subgraph fronts["① Front ends — run as you"]
+        direction LR
+        cli["catchfree CLI<br/><i>cli.py</i>"]
+        browser["Browser"] -- "token in a header<br/>Host + Origin checked" --> websrv["Web server<br/><i>web/server.py</i>"]
+        tray["Tray + fleet window<br/><i>desktop/</i>"]
+    end
+
+    bridge["Bridge — all front-end logic, no transport<br/><i>bridge.py</i>"]
+    svc["ServiceBackend<br/><i>service.py</i>"]
+
+    subgraph daemon["② catchfreed — root, stdlib only"]
+        direction LR
+        rpc["Socket server<br/><i>daemon.py</i>"] --> scrub{{"rpc.scrub<br/>on every frame out"}}
+        rpc --> direct["DirectBackend<br/><i>backend.py</i>"]
+        direct --> session["ConnectSession<br/><i>session.py</i>"]
+        session --> vpnpy["openvpn + routes<br/><i>vpn.py</i>"]
+        direct --> proto["Talk2M XML-RPC<br/><i>protocol.py</i>"]
+    end
+
+    websrv --> bridge
+    tray --> bridge
+    bridge --> svc
+    cli --> svc
+    svc -- "newline-delimited JSON<br/>/run/catchfree/sock · group catchfree" --> rpc
+
+    classDef front fill:#e8f1fb,stroke:#3b7dd8,color:#0b2545
+    classDef shared fill:#f3eefb,stroke:#7d4bd8,color:#24134a
+    classDef priv fill:#fdecea,stroke:#c0392b,color:#4a0e0e
+    class cli,browser,websrv,tray front
+    class bridge,svc shared
+    class rpc,scrub,direct,session,vpnpy,proto priv
 ```
-catchfree/  (catchfree.py is the entry point)
-  |  XML-RPC/HTTPS -> https://client.api.talk2m.com/clientServices/<Module>/index.php
-  |     login returns the session token AND the OpenVPN client certificate
-  |     getVpnServerEndPointInfo(deviceId) -> which client.vpnNN.talk2m.com to dial
-  |     connectDevice(deviceId)            -> the Ewon's VPN IP
-  |
-  +-> openvpn (dev tap, AES-256-GCM) to the Talk2M VPN server
-  +-> ip route add <ewon lan>/<mask> via <ewon vpn ip>
+
+| Rule | Why |
+|---|---|
+| The daemon and everything it imports is **standard library only** | No third-party code runs as root. PyQt6 lives in `catchfree/desktop/` and nowhere else. |
+| **`rpc.scrub`** runs on every frame leaving the daemon | Its clients are unprivileged; the password and the certificate's `pvk` never cross the socket. |
+| The socket is **group `catchfree`**, mode `0750` | Joining the group is what grants "may open tunnels". |
+| The web server takes its token **only in a request header** | Never a cookie, never in an `/api` query string: that is the whole CSRF defence. `Host` must match, foreign `Origin`s are refused, no CORS header is ever sent. |
+| An **idle reaper** ends a session after 30 minutes with no tunnel and no activity | A forgotten login does not stay open forever. |
+| **Quitting a front end never drops a tunnel** | The daemon owns it; only `disconnect` tears one down. |
+
+### What `connect` does
+
+The five steps below are the same five the CLI narrates, the web UI's checklist shows and the fleet
+window ticks off.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant You as catchfree connect
+    participant D as catchfreed
+    participant API as client.api.talk2m.com
+    participant O as openvpn
+    participant E as Ewon
+
+    Note over D,API: once per session
+    D->>API: Session.startAndGetInfoWithSecondStep
+    API-->>D: session token + OpenVPN client certificate
+
+    You->>D: connect MACHINE-042
+    rect rgb(232, 241, 251)
+    Note right of D: endpoint
+    D->>API: getVpnServerEndPointInfo(deviceId)
+    API-->>D: client.vpnNN.talk2m.com, UDP 1194 / TCP
+    end
+    rect rgb(253, 236, 234)
+    Note right of D: tunnel
+    D->>O: start — dev tap, comp-lzo, AES-256-GCM
+    O-->>D: tap0 has its address
+    end
+    rect rgb(238, 247, 238)
+    Note right of D: registered
+    D->>API: poll until Talk2M sees the user tunnel
+    end
+    rect rgb(255, 246, 224)
+    Note right of D: device
+    D->>API: Connection.connectDevice(deviceId)
+    API-->>D: the Ewon's VPN address
+    end
+    rect rgb(243, 238, 251)
+    Note right of D: route
+    D->>D: ip route add LAN via the Ewon<br/>(or /32 host routes if the LAN overlaps yours)
+    end
+    D-->>You: connected MACHINE-042 GATEWAY tap0
+    You->>E: ssh, a browser, your PLC software…
 ```
+
+### The code, by layer
+
+```mermaid
+flowchart LR
+    subgraph L1["Protocol"]
+        errors["errors.py<br/>fault → message"]
+        protocol["protocol.py<br/>XML-RPC, login"]
+    end
+    subgraph L2["Tunnel"]
+        vpn["vpn.py<br/>ovpn config, routes"]
+        sessionpy["session.py<br/>connect state machine"]
+        stats["stats.py<br/>counters, ping"]
+    end
+    subgraph L3["Backends"]
+        backend["backend.py<br/>Direct · Fake"]
+        service["service.py<br/>over the socket"]
+    end
+    subgraph L4["Front ends"]
+        cli["cli.py"]
+        bridge["bridge.py"]
+        webdir["web/"]
+        desktop["desktop/"]
+    end
+    L1 --> L2 --> L3 --> L4
+```
+
+`FakeBackend` speaks the same interface with canned data, which is how every front end, and the
+whole test suite, runs with no account (`--backend fake` / `CATCHFREE_BACKEND=fake`). The full
+module-by-module map is the layout table in [CLAUDE.md](CLAUDE.md).
 
 Everything about the protocol — call sequence, types, fault codes, and the traps that cost hours —
 is in **[PROTOCOL.md](PROTOCOL.md)**. Read it before changing the client.
+
+## Development
+
+```bash
+mise run check       # both suites plus a compile: everything that runs without an account
+mise run test        # python3 -m unittest discover -s tests -t . -q   (stdlib, no network, no root)
+mise run test:js     # node --test tests/js/*.test.js                  (no npm, no package.json)
+mise run canary      # ./catchfree.py list — the one live check; run it after touching transport or login
+mise run deploy      # refresh /usr/lib/catchfree and restart catchfreed (see Upgrading)
+```
+
+The suites never call Talk2M. The desktop tests run Qt under `QT_QPA_PLATFORM=offscreen` and skip
+when PyQt6 is absent; the JS tests skip when `node` is. `tests/README.md` describes what each file
+covers. `tools/fleetdemo.py` drives the fleet window against a generated 280-site fleet, offscreen,
+for measuring and screenshots.
+
+The one write to a Talk2M account is `disconnect --note`; `tests/test_direct_backend.py` pins the
+exact set of API calls the backend makes, so adding another one fails the suite rather than slipping
+through review.
 
 ## Operational notes
 
