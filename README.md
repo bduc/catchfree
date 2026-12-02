@@ -59,7 +59,7 @@ LAN routing all verified against production Talk2M from Linux and from Windows (
 ## Quick start
 
 ```bash
-git clone git@github.com:bduc/catchfree.git && cd catchfree
+git clone https://github.com/bduc/catchfree.git && cd catchfree
 ./catchfree.py --backend fake list          # try it with canned data: no account, no network
 
 printf '{"account": "%s", "user": "%s", "password": "%s"}\n' ACCOUNT USER PASSWORD > ~/.catchfree.json
