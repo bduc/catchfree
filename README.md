@@ -4,32 +4,6 @@ A Talk2M VPN client for Linux, reimplementing what HMS's **eCatcher** does on Wi
 CLI, a privileged service that holds the tunnel, a browser UI and a KDE tray/fleet window, all on top
 of stock OpenVPN.
 
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"nodeSpacing": 40, "rankSpacing": 55}}}%%
-flowchart TB
-    front["FRONT ENDS — run as you<br/>CLI · Web UI · KDE tray"]
-    daemon["CATCHFREED — root<br/>holds the session and the VPN key"]
-    api["TALK2M API<br/>client.api.talk2m.com"]
-    ovpn["OPENVPN<br/>tap0 on this machine"]
-    vpn["TALK2M VPN SERVER<br/>client.vpnNN.talk2m.com"]
-    site["EWON → MACHINE LAN<br/>PLCs · HMIs · drives"]
-
-    front -->|"Unix socket"| daemon
-    daemon -->|"login · connect"| api
-    daemon -->|"starts"| ovpn
-    ovpn ==>|"encrypted tunnel"| vpn
-    vpn ==> site
-
-    classDef you fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#0b1f4d
-    classDef priv fill:#fee2e2,stroke:#b91c1c,stroke-width:2px,color:#450a0a
-    classDef cloud fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#052e16
-    classDef field fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#451a03
-    class front you
-    class daemon,ovpn priv
-    class api,vpn cloud
-    class site field
-```
-
 HMS ships no eCatcher for Linux and no way to open a tunnel from a script: eCatcher is GUI-only with
 no CLI, and the documented APIs (M2Web, DataMailbox) are HTTP-level and cannot give IP access to a
 machine LAN. The tunnel underneath eCatcher is, however, stock OpenVPN — the Windows service, the TAP
