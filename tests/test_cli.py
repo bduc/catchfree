@@ -263,6 +263,19 @@ class ListOutputTests(unittest.TestCase):
                          "id name vpn ip lan firmware status last seen held by".split())
         self.assertTrue(any("MACHINE-042" in line for line in lines))
 
+    def test_list_json_prints_the_fleet_rows_and_nothing_else(self):
+        code, out, _err = self._run(
+            ["--backend", "fake", "--account", "A", "--user", "u", "--password", "p", "list", "--json"])
+        self.assertEqual(code, 0)
+        rows = json.loads(out)  # stdout is the JSON and only the JSON
+        self.assertEqual([r["name"] for r in rows],
+                         ["DRYER-2", "LINE-3", "MACHINE-042", "OVEN-12", "PUMP-7"])
+        machine = next(r for r in rows if r["name"] == "MACHINE-042")
+        for key in ("id", "status", "lastSeen", "firmware", "connectedUsers", "lanIp"):
+            self.assertIn(key, machine)
+        self.assertEqual(machine["status"], "online")
+        self.assertNotIn("userCertificate", out)
+
     def test_list_marks_a_pending_security_upgrade_distinctly_from_one_with_none(self):
         # backend.FAKE_DEVICES: PUMP-7 has a security upgrade pending, MACHINE-042
         # does not -- the whole point of showing firmware in `list` is being able

@@ -75,7 +75,10 @@ def build_parser():
     parser.add_argument("--socket", default=os.environ.get("CATCHFREE_SOCKET", DEFAULT_SOCKET),
                         help="path to the service socket (default %s)" % DEFAULT_SOCKET)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list", help="list the fleet").set_defaults(func=cmd_list)
+    p = sub.add_parser("list", help="list the fleet")
+    p.add_argument("--json", action="store_true",
+                   help="the same rows as JSON on stdout, for scripts (one fleet call, getters only)")
+    p.set_defaults(func=cmd_list)
     status = sub.add_parser("status", help="show the current connection")
     status.add_argument("--stats", action="store_true",
                         help="also show traffic counters and latency")
@@ -438,6 +441,13 @@ def cmd_list(backend, args):
     # firmware fields at all -- see format_firmware's own docstring -- still
     # lines the two live columns up the same way it always has.
     fleet = backend.fleet()
+    if getattr(args, "json", False):
+        # For scripts (KegFleet polls this): exactly the rows the table below
+        # is built from, nothing added and nothing fetched beyond the one
+        # fleet() call. dump is not this -- it makes more calls and carries the
+        # session block.
+        print(json.dumps(fleet, default=json_default, ensure_ascii=False))
+        return 0
     # held by trails every other column, appended rather than interleaved
     # among the "what it is doing right now" group (status/last seen) it
     # otherwise belongs with: it is the newest field here, and appending it
