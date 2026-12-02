@@ -24,7 +24,8 @@ from unittest import mock
 
 from catchfree.backend import FakeBackend
 from catchfree.bridge import Bridge
-from catchfree.errors import Talk2MError
+from catchfree.backend import LoginResult
+from catchfree.errors import Fault, Talk2MError, not_logged_in
 from catchfree.session import Event, State
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1154,6 +1155,130 @@ class LeftClickOpensTests(TrayTestCase):
         tray = self.build()
         self.assertTrue(tray._tray.receivers(tray._tray.activated) > 0,
                         "nothing is connected to activated")
+
+
+class ExpiringBackend(FakeBackend):
+    """A fake whose session can die under the tray, the way the daemon's does.
+
+    stats() is owner-only on the daemon, so behind a real ServiceBackend it is
+    the poll that first notices a restarted or reaped session; this mirrors
+    that. Every login() is recorded -- the arguments, never just a count -- so
+    a test can prove what the tray asked for and how often.
+    """
+
+    def __init__(self, **kwargs):
+        FakeBackend.__init__(self, delay=0, **kwargs)
+        self.logins = []
+        self.refuse = None        # a Fault to refuse every login with, or None
+        self.two_step = False     # answer the next login with an SMS demand
+
+    def login(self, account, user, password, sms_code=None, send_sms=False):
+        self.logins.append((account, user, password, sms_code, send_sms))
+        if self.refuse is not None:
+            raise Talk2MError(self.refuse.message, fault=self.refuse)
+        if self.two_step:
+            return LoginResult("two_step_required", [], {"primaryPhoneNumberTail": "42"})
+        return FakeBackend.login(self, account, user, password,
+                                 sms_code=sms_code, send_sms=send_sms)
+
+    def stats(self):
+        if not self._logged_in:
+            raise not_logged_in()
+        return FakeBackend.stats(self)
+
+    def expire(self):
+        self._logged_in = False
+
+
+STORED = ("test-account", "test-user", "stored-password")
+
+
+class ReloginTests(TrayTestCase):
+    """A session that ends under a running tray is logged in again, by itself.
+
+    The bug: `catchfree gui` logged in once, at startup, and had no way to do
+    it again -- after a daemon restart or an expired token, every connect
+    failed with "not logged in" until the whole tray was restarted. Now the
+    tray re-reads the stored credentials (the same ~/.catchfree.json /
+    CATCHFREE_* startup used, read afresh so the password is never kept) and
+    logs in ONCE per lost session. Never more: a refused login is reported,
+    not retried, because a loop of failed logins is how an account gets
+    locked.
+    """
+
+    def _tray(self, backend=None, credentials=lambda: STORED, **kwargs):
+        backend = backend if backend is not None else ExpiringBackend()
+        self.notified = []
+        tray = self.build(backend, credentials=credentials, **kwargs)
+        tray._notify = lambda error: self.notified.append(error)
+        tray.request_snapshot()
+        self.settle(tray)
+        return tray
+
+    def _lose_session(self, tray, polls=3):
+        self.backend.expire()
+        for _ in range(polls):
+            tray.request_snapshot()
+            self.settle(tray, rounds=3)
+
+    def test_a_lost_session_is_logged_in_again_from_the_stored_credentials(self):
+        tray = self._tray()
+        self._lose_session(tray)
+        self.assertEqual(len(self.backend.logins), 2)       # startup, then this
+        self.assertEqual(self.backend.logins[-1],
+                         ("test-account", "test-user", "stored-password", None, False))
+        self.assertTrue(tray._snapshot["loggedIn"])
+        self.assertEqual(self.notified, [])
+
+    def test_a_refused_login_is_reported_once_and_never_retried(self):
+        tray = self._tray()
+        self.backend.refuse = Fault(1050, "InvalidCredentials", "Wrong password.", "", "")
+        self._lose_session(tray, polls=5)
+        self.assertEqual(len(self.backend.logins), 2)
+        self.assertFalse(tray._snapshot["loggedIn"])
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn("Wrong password.", self.notified[0]["message"])
+
+    def test_the_password_never_reaches_the_notification(self):
+        tray = self._tray()
+        self.backend.refuse = Fault(None, "Unknown", "refused stored-password", "", "")
+        self._lose_session(tray)
+        self.assertNotIn("stored-password", repr(self.notified))
+
+    def test_each_lost_session_gets_its_own_one_attempt(self):
+        tray = self._tray()
+        self._lose_session(tray)
+        self._lose_session(tray)
+        self.assertEqual(len(self.backend.logins), 3)
+        self.assertTrue(tray._snapshot["loggedIn"])
+
+    def test_a_two_step_demand_is_handed_to_a_person_and_no_sms_is_sent(self):
+        tray = self._tray()
+        self.backend.two_step = True
+        self._lose_session(tray)
+        self.assertEqual(len(self.backend.logins), 2)
+        self.assertFalse(self.backend.logins[-1][4], "never send an SMS unasked")
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn("two-step", self.notified[0]["message"])
+
+    def test_no_stored_credentials_says_so_and_logs_nothing_in(self):
+        tray = self._tray(credentials=lambda: (None, None, None))
+        self._lose_session(tray)
+        self.assertEqual(len(self.backend.logins), 1)       # startup only
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn("Open catchfree", self.notified[0]["hint"])
+
+    def test_a_tray_that_never_logged_in_does_not_start_trying_now(self):
+        # A refused startup login has already cost one failed attempt; the
+        # session was never there to lose, so nothing here may add another.
+        backend = ExpiringBackend()
+        backend.refuse = Fault(1050, "InvalidCredentials", "Wrong password.", "", "")
+        tray = self._tray(backend)
+        for _ in range(3):
+            tray.request_snapshot()
+            self.settle(tray, rounds=3)
+        self.assertEqual(len(backend.logins), 1)
+        self.assertEqual(self.notified, [])
 
 
 class DisconnectNoteTests(TrayTestCase):

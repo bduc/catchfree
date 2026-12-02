@@ -1232,6 +1232,17 @@ def cmd_gui(args):
     return cmd_gui_background(args, front_end, backend, account, user, password)
 
 
+def _stored_credentials(args):
+    """-> a callable re-resolving (account, user, password) the way startup did.
+
+    What the tray logs in AGAIN with, after the session ends under it (see
+    tray.Tray._watch_session). Re-read on every call rather than captured
+    here, so the tray never holds the password between logins, and a password
+    changed in ~/.catchfree.json since startup is the one used.
+    """
+    return lambda: resolve_credentials(args, load_credentials(args.credentials))
+
+
 def _register_gui_running(tray):
     """Publish this gui in the URL-file directory, as `gui.json`.
 
@@ -1273,7 +1284,8 @@ def cmd_gui_foreground(args, front_end, backend, account, user, password):
         return front_end.run(backend, account=account, user=user, password=password,
                              sms_code=args.sms_code, send_sms=args.send_sms,
                              verbose=args.verbose, web_argv=_web_argv(args),
-                             ready=_register_gui_running)
+                             ready=_register_gui_running,
+                             credentials=_stored_credentials(args))
     except desktop_qt.Unavailable as exc:
         # The one failure mode qt.application() can still raise at this
         # point -- see tray.run()'s own docstring -- same handling cmd_gui
@@ -1318,7 +1330,8 @@ def cmd_gui_background(args, front_end, backend, account, user, password):
     if pid == 0:
         os.close(read_fd)
         _gui_child(write_fd, front_end, backend, account, user, password,
-                  args.sms_code, args.send_sms, args.verbose, _web_argv(args))
+                  args.sms_code, args.send_sms, args.verbose, _web_argv(args),
+                  credentials=_stored_credentials(args))
         os._exit(0)
 
     os.close(write_fd)
@@ -1354,7 +1367,7 @@ def cmd_gui_background(args, front_end, backend, account, user, password):
 
 
 def _gui_child(write_fd, front_end, backend, account, user, password,
-               sms_code, send_sms, verbose, web_argv):
+               sms_code, send_sms, verbose, web_argv, credentials=None):
     """The detached process itself: the child side of cmd_gui_background's
     fork. Shaped like _web_child -- see that function for what each setup
     step (setsid, the /dev/null redirects, the single-line pipe protocol) is
@@ -1419,7 +1432,7 @@ def _gui_child(write_fd, front_end, backend, account, user, password,
     try:
         front_end.run(backend, account=account, user=user, password=password,
                       sms_code=sms_code, send_sms=send_sms, verbose=verbose,
-                      web_argv=web_argv, ready=ready)
+                      web_argv=web_argv, ready=ready, credentials=credentials)
     except Exception as exc:
         _report({"ok": False, "message": str(exc)})
     finally:

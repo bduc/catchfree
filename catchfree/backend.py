@@ -17,7 +17,7 @@ from typing import List, NamedTuple, Optional
 
 from . import dump as dump_module
 from . import stats as stats_module
-from .errors import Fault, Talk2MError, describe_fault
+from .errors import Fault, Talk2MError, describe_fault, not_logged_in
 from .protocol import Talk2M
 from .session import ConnectSession, Event, State, STEPS
 
@@ -878,7 +878,7 @@ class DirectBackend(Backend):
 
     def _require_session(self):
         if self._session is None:
-            raise Talk2MError("not logged in")
+            raise not_logged_in()
         return self._session
 
     def _ensure_firmware(self):
@@ -896,20 +896,45 @@ class DirectBackend(Backend):
         return self._firmware
 
     def _ensure_users(self):
-        """This session's id -> {"userName", "fullName"} map, resolving once
-        if nobody has yet.
+        """This session's id -> {"userName", "fullName"} map, resolving each id
+        the first time it turns up holding a device.
 
         Only the ids that appear in connectedUserIds anywhere in this fleet's
         DeviceConnectionInfos are ever asked for (see _all_connected_user_ids)
         -- usually none, sometimes a handful, never the whole account's user
-        list, and never `email` (see _fetch_users). Cached for the life of the
-        session, same lifecycle as _ensure_firmware/_ensure_log_categories:
-        login() and logout() are what reset self._users to None again, not
-        this method.
+        list, and never `email` (see _fetch_users).
+
+        Once per ID, NOT once per session, and that distinction is the bug this
+        fixes. _ensure_firmware/_ensure_log_categories can resolve everything on
+        their first call because they ask about the whole fleet at once; this
+        one asks only about whoever happens to be connected, and _refresh_
+        connections has since made that set live. A colleague who connects an
+        hour into a session is an id the login snapshot never mentioned, so a
+        map built once and never added to has no name for them -- and, since
+        nothing re-reads it, still has none for the rest of the session. For
+        the daemon that is as long as the tunnel stays up: the row reads "user
+        366823" all day.
+
+        An id is asked about at most once either way, so this cannot turn into
+        a per-fleet() round trip -- the same "do not hammer a role-gated or
+        flaky call" rule _refresh_connections/_fetch_firmware follow. That
+        means recording the ones that came back with nothing (a role gate, an
+        id Talk2M's own answer never mentioned) as a None entry rather than
+        leaving them absent: absent reads as "not asked yet" and would ask
+        again on every single call. The cost is that an id whose lookup failed
+        keeps its raw id until the next login even if the failure was
+        momentary -- the same trade every other best-effort fetch in this
+        module already makes, and the old behaviour for every id.
+
+        Reset by login()/logout(), not by this method.
         """
         if self._users is None:
-            ids = _all_connected_user_ids(self._api.startup or {})
-            self._users = _fetch_users(self._api, ids)
+            self._users = {}
+        unresolved = _all_connected_user_ids(self._api.startup or {}) - set(self._users)
+        if unresolved:
+            fetched = _fetch_users(self._api, unresolved)
+            for user_id in unresolved:
+                self._users[user_id] = fetched.get(user_id)
         return self._users
 
     def _refresh_connections(self):
@@ -1352,7 +1377,7 @@ class FakeBackend(Backend):
 
     def _require_login(self):
         if not self._logged_in:
-            raise Talk2MError("not logged in")
+            raise not_logged_in()
 
     def fleet(self):
         # Matches DirectBackend.fleet()'s own _require_session() call --

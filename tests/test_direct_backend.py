@@ -918,8 +918,8 @@ class UserFakeApi(FakeApi):
     exactly.
     """
 
-    def __init__(self, response=None, user_infos=None, fail=False):
-        super().__init__(response)
+    def __init__(self, response=None, user_infos=None, fail=False, **kwargs):
+        super().__init__(response, **kwargs)
         self.user_infos = user_infos if user_infos is not None else []
         self.fail = fail
         self.calls = []
@@ -940,9 +940,10 @@ class UserFakeApi(FakeApi):
         return self.user_infos
 
 
-def make_user_backend(response=None, **kwargs):
+def make_user_backend(response=None, clock=None, **kwargs):
     api = UserFakeApi(response=response, **kwargs)
-    backend = DirectBackend(api_factory=lambda server: api)
+    backend = DirectBackend(api_factory=lambda server: api,
+                            **({"clock": clock} if clock is not None else {}))
     return backend, api
 
 
@@ -1055,6 +1056,70 @@ class HolderTests(unittest.TestCase):
         from catchfree import backend as backend_module
         found = set(re.findall(r'"User"\)\.(\w+)', inspect.getsource(backend_module)))
         self.assertEqual(found, {"getInfos"})
+
+
+STARTUP_HELD_BY_NOBODY = copy.deepcopy(STARTUP_WITH_HOLDERS)
+for _info in STARTUP_HELD_BY_NOBODY["DeviceConnectionInfos"]:
+    _info["connectedUserIds"] = []
+del _info
+
+
+class HolderArrivingLaterTests(unittest.TestCase):
+    """A holder who first appears AFTER login still gets a name.
+
+    _ensure_users was written when DeviceConnectionInfos was a login-time
+    snapshot nothing ever refreshed, so "which ids need a name" really was
+    fixed for the session. _refresh_connections then made connectedUserIds
+    live (CONNECTION_INFO_TTL) without the name cache following, and an id
+    first seen by a later refresh was never asked about -- it kept its raw id
+    ("user 366823") for the whole life of the session, which for the daemon is
+    as long as the tunnel.
+    """
+
+    JAN_ARRIVES = [
+        {"deviceId": 1, "vpnIp": None, "connectionStatus": 3, "connectedUserIds": []},
+        {"deviceId": 2, "vpnIp": None, "connectionStatus": 3, "connectedUserIds": [58204]},
+    ]
+
+    def _backend_where_jan_connects_after_login(self, **kwargs):
+        now = [1000.0]
+        backend, api = make_user_backend(
+            response=STARTUP_HELD_BY_NOBODY, clock=lambda: now[0],
+            connections_response=self.JAN_ARRIVES,
+            user_infos=[{"id": 58204, "userName": "jpeeters", "fullName": "Jan Peeters"}],
+            **kwargs)
+        backend.login("Acme", "bob", "hunter2")
+        now[0] += CONNECTION_INFO_TTL + 0.5   # the refresh that brings Jan in
+        return backend, api
+
+    def test_a_holder_seen_first_by_a_refresh_is_named(self):
+        backend, _api = self._backend_where_jan_connects_after_login()
+        row = [r for r in backend.fleet() if r["id"] == 2][0]
+        holder = {h["id"]: h for h in row["connectedUsers"]}[58204]
+        self.assertEqual(holder["name"], "Jan Peeters")
+
+    def test_an_id_already_resolved_is_never_asked_about_twice(self):
+        backend, api = self._backend_where_jan_connects_after_login()
+        backend.fleet()
+        asked = len(api.calls)
+        backend.fleet()
+        backend.fleet()
+        self.assertEqual(len(api.calls), asked,
+                         "a holder whose name is already known must not be re-requested")
+
+    def test_an_id_getInfos_will_not_name_is_asked_about_once_and_no_more(self):
+        # 58204 is a holder Talk2M refuses to name here. Asking again on every
+        # fleet() call for as long as they hold the device is exactly the
+        # hammering _refresh_connections/_fetch_firmware already refuse to do.
+        backend, api = self._backend_where_jan_connects_after_login(fail=True)
+        backend.fleet()
+        backend.fleet()
+        backend.fleet()
+        self.assertEqual(len(api.calls), 1)
+        row = [r for r in backend.fleet() if r["id"] == 2][0]
+        holder = {h["id"]: h for h in row["connectedUsers"]}[58204]
+        self.assertIsNone(holder["name"], "never a guess, and never a blank -- the id stands")
+        self.assertEqual(holder["id"], 58204)
 
 
 class LogFakeApi(FakeApi):

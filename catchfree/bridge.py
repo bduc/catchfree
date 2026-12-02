@@ -38,7 +38,7 @@ import time
 
 from . import stats as stats_module
 from .backend import DEVICE_LOG_LINES
-from .errors import Talk2MError
+from .errors import SESSION_LOST, Talk2MError
 from .service import ServiceBackend, check_skew, describe_skew
 from .session import State, STEPS
 
@@ -478,7 +478,12 @@ class Bridge(object):
         # Tri-state, not a bool: None means "never probed", so snapshot() knows
         # to ask once; True/False is the cached answer after that. See
         # _probe_logged_in() for what "ask" means and why it is safe to cache.
+        # True is NOT forever: _saw() drops it back to False the moment any
+        # call is refused for want of a session.
         self._logged_in = None
+        # When _probe_logged_in last asked, or when _saw() last found the
+        # session gone -- the clock a False answer is re-checked against.
+        self._probed_at = None
         # Tri-state like _logged_in, for the same reason: the daemon's own
         # hello() cannot change mid-session short of an actual restart -- an
         # edge case not worth another round trip on every poll -- so it is
@@ -586,7 +591,8 @@ class Bridge(object):
         try:
             status = self._backend.status()
             service_ok = True
-        except Talk2MError:
+        except Talk2MError as exc:
+            self._saw(exc)
             status = None
             service_ok = False
         except Exception as exc:
@@ -595,7 +601,10 @@ class Bridge(object):
             service_ok = False
         try:
             statistics = self._backend.stats()
-        except Talk2MError:
+        except Talk2MError as exc:
+            # The daemon answers stats() owner-only, so behind a ServiceBackend
+            # this is the poll that notices a restarted or reaped session first.
+            self._saw(exc)
             statistics = stats_module.idle_stats()
         except Exception as exc:
             _diagnostic("snapshot.stats", exc)
@@ -621,6 +630,10 @@ class Bridge(object):
         # of connect events) from turning into one fleet() round trip each.
         if logged_in:
             self._refresh_fleet()
+            # Read again: the refresh is often the call that finds the session
+            # gone (an expired token, a restarted daemon -- see _saw), and this
+            # snapshot is the one that should say so.
+            logged_in = bool(self._logged_in)
         return {
             "state": (status or {}).get("state", State.IDLE),
             "status": status,
@@ -819,13 +832,35 @@ class Bridge(object):
             self._fleet_refreshed_at = now
         try:
             fleet = self._backend.fleet()
-        except Talk2MError:
+        except Talk2MError as exc:
+            self._saw(exc)
             return
         except Exception as exc:
             _diagnostic("snapshot.fleet", exc)
             return
         with self._fleet_lock:
             self._fleet = fleet
+
+    def _saw(self, exc):
+        """Note a refusal; if it says the session is gone, stop saying it is not.
+
+        Without this, _logged_in went True once and stayed True for the life of
+        the Bridge: a daemon restart, the daemon's idle reaper, or Talk2M
+        expiring the token all left snapshot() reporting a logged-in session
+        over a frozen fleet, while every action failed with "not logged in" --
+        the web UI never showed its login screen again, and the tray had no
+        transition to react to. Only the SESSION_LOST faults count: a device
+        someone else holds, or a role-gated read, says nothing about the
+        session that asked.
+
+        Also stamps the re-probe clock, so the first probe of the now-False
+        answer waits out the same interval as every later one (see
+        _probe_logged_in).
+        """
+        fault = getattr(exc, "fault", None)
+        if fault is not None and fault.name in SESSION_LOST:
+            self._logged_in = False
+            self._probed_at = self._clock()
 
     def _probe_logged_in(self, service_ok):
         """Whether a Talk2M session exists, discovered rather than remembered.
@@ -854,14 +889,19 @@ class Bridge(object):
 
         Cached in self._logged_in once known, because snapshot() is called on
         every render and every pushed event -- polling fleet() that often
-        would turn a render into an RPC storm. Not cached, and not even
+        would turn a render into an RPC storm. True is cached until _saw()
+        hears that the session is gone; False is re-asked at most once every
+        _FLEET_REFRESH_INTERVAL, because a session can come back without this
+        Bridge doing anything -- the web UI's login screen, or `catchfree
+        list`, logging the same daemon in -- and a tray whose own re-login
+        could not finish (two-step, say) depends on noticing exactly that. Not cached, and not even
         attempted, while the service itself is not answering (`service_ok`
         False): a down daemon says nothing about whether a session exists once
         it comes back, and caching False here would strand a Bridge that
         happened to render its first snapshot while the daemon was briefly
         unreachable on the login screen for the rest of this window's life.
         Once login() succeeds it sets self._logged_in itself (see login()),
-        so this is never called again for the rest of that Bridge's life.
+        so this is not called again until the session is lost.
 
         There is no logout() on Bridge today (see the class docstring: close()
         is release, not logout, and nothing in app.js's wiring calls one) --
@@ -873,10 +913,15 @@ class Bridge(object):
         this file) -- degrades to "not logged in", the safe reading for a
         method that decides whether the login screen shows.
         """
-        if self._logged_in is not None:
-            return self._logged_in
+        if self._logged_in:
+            return True
         if not service_ok:
             return False
+        now = self._clock()
+        if self._logged_in is False and self._probed_at is not None \
+                and now - self._probed_at < _FLEET_REFRESH_INTERVAL:
+            return False
+        self._probed_at = now
         try:
             self._store_fleet(self._backend.fleet())
             self._logged_in = True
@@ -902,6 +947,7 @@ class Bridge(object):
         try:
             return {"ok": True, "result": self._backend.status()}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("status", exc)
@@ -911,6 +957,7 @@ class Bridge(object):
         try:
             return {"ok": True, "result": self._backend.stats()}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("stats", exc)
@@ -927,6 +974,7 @@ class Bridge(object):
             self._store_fleet(rows)
             return {"ok": True, "rows": list(rows)}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("fleet", exc)
@@ -937,6 +985,7 @@ class Bridge(object):
             rows = [_event_dict(e) for e in self._backend.logs(limit)]
             return {"ok": True, "rows": rows}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("logs", exc)
@@ -953,6 +1002,7 @@ class Bridge(object):
         try:
             return {"ok": True, "result": self._backend.device_log(device_id, limit=limit)}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("device_log", exc)
@@ -962,6 +1012,7 @@ class Bridge(object):
         try:
             return {"ok": True, "categories": list(self._backend.log_categories())}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("log_categories", exc)
@@ -1077,6 +1128,7 @@ class Bridge(object):
         try:
             result = self._backend.connect(device_id)
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("connect", exc)
@@ -1092,6 +1144,7 @@ class Bridge(object):
         try:
             self._backend.disconnect()
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("disconnect", exc)
@@ -1117,6 +1170,7 @@ class Bridge(object):
                                                   categories=categories or ())
             return {"ok": True, "result": result}
         except Talk2MError as exc:
+            self._saw(exc)
             return _error(exc)
         except Exception as exc:
             _diagnostic("add_device_log", exc)

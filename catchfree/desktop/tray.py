@@ -99,6 +99,11 @@ RECENT_MEMORY = fleet_module.RECENT_MEMORY
 # says why), and a self-describing tag keeps it that way.
 DEVICE_LOG_TAG = "device-log:"
 
+# What the tray says when a session it had is gone and it cannot simply log
+# in again. "Open catchfree" is the menu item that reaches the web UI, which
+# has a real login form -- the one place a person can type a two-step code.
+RELOGIN_HINT = "Open catchfree to log in."
+
 _STOP = object()
 
 
@@ -108,8 +113,9 @@ def _warn(where, exc):
     Mirrors bridge.py's _diagnostic, including using str(exc) rather than
     repr(): the same redaction rules apply to anything this process prints,
     and repr() escapes text in a way that defeats a literal replace. Nothing
-    secret should reach here -- the tray never handles a password -- but the
-    habit is the point.
+    secret should reach here -- the tray's one password, the stored one it
+    logs in again with (see Tray._relogin_blocking), never leaves the call
+    that read it -- but the habit is the point.
     """
     print("warning: tray: %s: %s: %s" % (where, type(exc).__name__, exc),
           file=sys.stderr)
@@ -239,6 +245,9 @@ class Tray(QObject):
       _recent     device ids this front end has connected to, most recent first
       _note_dialog   the open disconnect-note dialog, or None -- see
                      _open_note_prompt and note.py's own header
+      _had_session   the last snapshot said logged in -- what makes a
+                     logged-out one a LOST session rather than a never-had one
+      _relogin_spent this lost session has had its one re-login attempt
 
     THE FLEET WINDOW SHARES ALL OF IT. `window.py` holds no Bridge, no worker
     and no session; it renders what `apply_snapshot`/`apply_event` hand it and
@@ -250,9 +259,18 @@ class Tray(QObject):
     """
 
     def __init__(self, bridge, relay, worker, parent=None,
-                 opener=None, launcher=None, web_argv=(), recent=()):
+                 opener=None, launcher=None, web_argv=(), recent=(),
+                 credentials=None):
         QObject.__init__(self, parent)
         self._bridge = bridge
+        # -> (account, user, password), read afresh from ~/.catchfree.json /
+        # CATCHFREE_* each time it is called, or None for "nothing to log in
+        # again with". A callable rather than the values so that the password
+        # is never kept on this object: it exists only inside the one worker
+        # call that logs in with it (see _relogin_blocking).
+        self._credentials = credentials
+        self._had_session = False
+        self._relogin_spent = False
         self._relay = relay
         self._worker = worker
         # Injected so the tests never open a browser or spawn a process, and
@@ -770,6 +788,7 @@ class Tray(QObject):
                     # ONLY place a successful attempt's placeholder is dropped
                     # -- see _on_event for why the first event must not do it.
                     self._pending = None
+                    self._watch_session(result)
                     if self._window is not None:
                         # The traffic graph's one sample, and the only place
                         # anything is ever recorded into it: a POLL, never an
@@ -836,6 +855,8 @@ class Tray(QObject):
                 # ui.notePrompt against the `prompt` it captured locally.
                 if dialog is not None and dialog is self._note_dialog:
                     self._apply_note_result(dialog, result)
+            elif tag == "relogin":
+                self._apply_relogin_result(result)
             elif tag == "open" and isinstance(result, str) and result:
                 # A string here is the one thing _open_web_blocking returns on
                 # failure; an exception falls through to the warning below.
@@ -845,6 +866,88 @@ class Tray(QObject):
             self._refresh_menu()
         except Exception as exc:                  # noqa: BLE001 - deliberate
             _warn("worker-done", exc)
+
+    # -- a session that ended under the tray
+
+    def _watch_session(self, snapshot):
+        """Log in again, once, when a session this tray had is gone.
+
+        `catchfree gui` used to log in at startup and never again, so a daemon
+        restart (a deploy, a reboot of the service), the daemon's idle reaper,
+        or Talk2M expiring the token left a tray whose every connect failed
+        with "not logged in" until it was restarted by hand. Bridge now reports
+        the loss (see Bridge._saw); this is what answers it.
+
+        ONE attempt per lost session, and that is the rule that matters most
+        here: a refused login is reported and never retried, because a tray
+        retrying a wrong stored password every five seconds is how an account
+        collects a lockout. Only a TRANSITION counts -- a tray whose startup
+        login was refused never had a session, has already spent its one
+        failed attempt, and must not add a second now. A session that comes
+        back by any route (this attempt, or the web UI's login form) resets
+        both flags, so the next loss gets its own attempt.
+
+        Not while the service itself is down: that is not a lost session but
+        an unanswered question, and logging in to a daemon that is not there
+        would only burn the attempt.
+        """
+        if snapshot.get("loggedIn"):
+            self._had_session = True
+            self._relogin_spent = False
+            return
+        if not snapshot.get("serviceOk") or not self._had_session \
+                or self._relogin_spent:
+            return
+        self._had_session = False
+        self._relogin_spent = True
+        self._worker.submit("relogin", self._relogin_blocking)
+
+    def _relogin_blocking(self):
+        """Read the stored credentials and log in with them. -> a Bridge envelope.
+
+        CALLED ON THE WORKER THREAD. The password is a local of this frame and
+        of the Bridge.login it is handed to, which redacts it from anything it
+        returns -- never an attribute, never in the result, never logged. Never
+        sends an SMS: a code nobody asked for is not something to trigger from
+        a timer, so a two-step account is handed to a person instead (see
+        _apply_relogin_result).
+        """
+        try:
+            account, user, password = self._credentials() if self._credentials else \
+                (None, None, None)
+        except Exception as exc:          # noqa: BLE001 - a bad file is a message
+            return {"ok": False, "error": {
+                "message": "The Talk2M session has ended, and the stored "
+                           "credentials could not be read (%s)." % type(exc).__name__,
+                "hint": RELOGIN_HINT}}
+        if not (account and user and password):
+            return {"ok": False, "error": {
+                "message": "The Talk2M session has ended.",
+                "hint": "No stored credentials to log in again with. " + RELOGIN_HINT}}
+        return self._bridge.login(account, user, password)
+
+    def _apply_relogin_result(self, result):
+        """ON THE GUI THREAD. Success is quiet; anything else is said once."""
+        if isinstance(result, dict) and result.get("ok"):
+            if self._window is not None:
+                self._window.set_error(None)
+            self.request_snapshot()
+            return
+        if isinstance(result, dict) and result.get("twoStep") is not None:
+            error = {"message": "The Talk2M session has ended, and logging in "
+                                "again needs a two-step code.",
+                     "hint": RELOGIN_HINT}
+        elif isinstance(result, dict):
+            refused = result.get("error") or {}
+            error = {"message": "The Talk2M session has ended, and logging in "
+                                "again was refused: %s"
+                                % (refused.get("message") or "no reason given"),
+                     "hint": refused.get("hint") or RELOGIN_HINT}
+        else:
+            return                        # an exception: _on_worker_done warns
+        self._notify(error)
+        if self._window is not None:
+            self._window.set_error(error)
 
     # -- the disconnect note: CLAUDE.md's one write (Device.addLogLine)
     #
@@ -1015,7 +1118,7 @@ def _launch_web_daemon(argv_extra=()):
 
 def build(backend, account=None, user=None, password=None, sms_code=None,
           send_sms=False, opener=None, launcher=None, web_argv=(),
-          with_window=True, hide_on_close=True):
+          with_window=True, hide_on_close=True, credentials=None):
     """Wire a Tray, and its window, to a backend. Everything but the event loop.
 
     Order matters and is the reason this is a function rather than four lines
@@ -1038,6 +1141,11 @@ def build(backend, account=None, user=None, password=None, sms_code=None,
     did. Doing it here rather than lazily is what puts the right devices in
     the menu before the icon is ever shown.
 
+    `credentials`, when given, is how the tray logs in AGAIN after the
+    session ends under it -- a callable that re-reads the same stored
+    credentials, rather than this call's own password, which is not kept
+    (see Tray._watch_session).
+
     -> (tray, window), where window is None when `with_window` is False.
     """
     relay = EventRelay()
@@ -1050,7 +1158,7 @@ def build(backend, account=None, user=None, password=None, sms_code=None,
     settings = bridge.get_settings()
     recent = fleet_module.recent_ids((settings.get("settings") or {}).get("recentDevices", ""))
     tray = Tray(bridge, relay, worker, opener=opener, launcher=launcher,
-                web_argv=web_argv, recent=recent)
+                web_argv=web_argv, recent=recent, credentials=credentials)
     window = None
     if with_window:
         window = window_module.FleetWindow(steps=bridge.steps(),
@@ -1060,7 +1168,8 @@ def build(backend, account=None, user=None, password=None, sms_code=None,
 
 
 def run(backend, account=None, user=None, password=None, sms_code=None,
-        send_sms=False, verbose=False, argv=None, web_argv=(), ready=None):
+        send_sms=False, verbose=False, argv=None, web_argv=(), ready=None,
+        credentials=None):
     """`catchfree gui`: the tray and its window, until Quit. -> an exit code.
 
     Raises qt.Unavailable for the one failure mode that can still be raised at
@@ -1098,7 +1207,7 @@ def run(backend, account=None, user=None, password=None, sms_code=None,
               "only.", file=sys.stderr)
     tray, window = build(backend, account=account, user=user, password=password,
                          sms_code=sms_code, send_sms=send_sms, web_argv=web_argv,
-                         hide_on_close=have_tray)
+                         hide_on_close=have_tray, credentials=credentials)
     tray.show(with_icon=have_tray)
     if not have_tray and window is not None:
         window.show()

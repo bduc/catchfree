@@ -26,6 +26,25 @@ class Talk2MError(Exception):
         self.fault = fault
 
 
+# The fault names that mean "there is no session any more", whoever noticed:
+# the daemon (NotLoggedIn, after a restart or the idle reaper), a backend with
+# nothing logged in (NotLoggedIn too -- see not_logged_in), or Talk2M itself
+# expiring the token (InvalidToken/SessionExpired). Every other refusal is
+# about the thing that was asked for, not about the session asking.
+SESSION_LOST = frozenset(("NotLoggedIn", "InvalidToken", "SessionExpired"))
+
+
+def not_logged_in():
+    """The error a backend raises when asked for something before a login.
+
+    The same NotLoggedIn fault the daemon already sends for the same case, so a
+    front end tells "the session is gone" apart from every other refusal by
+    name, not by matching the English.
+    """
+    return Talk2MError("not logged in",
+                       fault=Fault(None, "NotLoggedIn", "not logged in", "", ""))
+
+
 # name -> (what happened, what to do about it)
 FAULTS = {
     "InvalidClient": (

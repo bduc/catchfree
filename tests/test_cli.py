@@ -74,6 +74,27 @@ class FaultyLoginBackend(FakeBackend):
                           fault=describe_fault(1001, "InvalidClient"))
 
 
+class StoredCredentialsTests(unittest.TestCase):
+    """What `catchfree gui` logs in AGAIN with, once a session ends under it."""
+
+    def test_the_file_is_read_afresh_on_every_call(self):
+        # Re-read, not captured: the tray never holds the password between
+        # logins, and a password changed since startup is the one it uses.
+        directory = tempfile.mkdtemp(prefix="catchfree-cli-test-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "creds.json")
+        args = argparse.Namespace(credentials=path, account=None, user=None, password=None)
+        credentials = cli._stored_credentials(args)
+        self.assertEqual(credentials(), (None, None, None))
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"account": "acme", "user": "bob", "password": "first"}, fh)
+        os.chmod(path, 0o600)
+        self.assertEqual(credentials(), ("acme", "bob", "first"))
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"account": "acme", "user": "bob", "password": "second"}, fh)
+        self.assertEqual(credentials(), ("acme", "bob", "second"))
+
+
 class ParserTests(unittest.TestCase):
     def test_the_three_original_subcommands_survive(self):
         parser = cli.build_parser()

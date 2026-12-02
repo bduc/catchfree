@@ -985,6 +985,94 @@ class FleetRefreshThrottleTests(unittest.TestCase):
             self.assertTrue(result["fleet"])
 
 
+class ExpiringFleetBackend(CountingFleetBackend):
+    """fleet() answers with whatever fault `expire_with` holds, once set.
+
+    Talk2M's own expiry (1051 InvalidToken) arrives on a call that otherwise
+    works -- the backend still holds a session object, so FakeBackend's own
+    logout() is the wrong model for it.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super(ExpiringFleetBackend, self).__init__(*args, **kwargs)
+        self.expire_with = None
+
+    def fleet(self):
+        if self.expire_with is not None:
+            self.fleet_calls += 1
+            raise Talk2MError(self.expire_with.message, fault=self.expire_with)
+        return super(ExpiringFleetBackend, self).fleet()
+
+
+class SessionLossTests(unittest.TestCase):
+    """A session that dies under a running Bridge must stop reading "logged in".
+
+    The bug: _logged_in was set True by login() (or the first probe) and never
+    cleared, so when the daemon restarted, reaped the session, or Talk2M
+    expired the token, snapshot() went on saying loggedIn: True over a frozen
+    fleet while every action failed with "not logged in" -- the web UI never
+    showed its login screen again, and the tray had nothing to react to.
+    """
+
+    def _bridge(self, backend=None):
+        now = [1000.0]
+        backend = backend if backend is not None else ExpiringFleetBackend()
+        bridge = Bridge(backend, clock=lambda: now[0])
+        bridge.login("test-account", "test-user", "test-password")
+        return bridge, backend, now
+
+    def test_a_session_the_backend_dropped_reads_logged_out_once_the_fleet_refreshes(self):
+        bridge, backend, now = self._bridge()
+        backend.logout()
+        now[0] += bridge_module._FLEET_REFRESH_INTERVAL + 1
+        self.assertFalse(bridge.snapshot()["loggedIn"])
+
+    def test_an_action_refused_for_no_session_reads_logged_out_at_once(self):
+        bridge, backend, _now = self._bridge()
+        backend.logout()
+        result = bridge.connect(DEVICE)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "NotLoggedIn")
+        self.assertFalse(bridge.snapshot()["loggedIn"])
+
+    def test_talk2m_expiring_the_token_reads_logged_out(self):
+        for name in ("InvalidToken", "SessionExpired"):
+            with self.subTest(name=name):
+                bridge, backend, now = self._bridge()
+                backend.expire_with = Fault(1051, name, "expired", "", "")
+                now[0] += bridge_module._FLEET_REFRESH_INTERVAL + 1
+                self.assertFalse(bridge.snapshot()["loggedIn"])
+
+    def test_any_other_refusal_leaves_the_session_alone(self):
+        bridge, _backend, _now = self._bridge(ExplodingBackend())
+        self.assertFalse(bridge.connect(DEVICE)["ok"])
+        self.assertTrue(bridge.snapshot()["loggedIn"])
+
+    def test_a_session_regained_elsewhere_is_noticed_without_hammering(self):
+        # Logged out here, then logged back in by someone else on the same
+        # daemon -- the web UI's own login screen, or `catchfree list`. The
+        # Bridge has to find that out by itself, but at the fleet refresh's
+        # own pace, never once per snapshot().
+        bridge, backend, now = self._bridge()
+        backend.logout()
+        bridge.connect(DEVICE)
+        backend.login("test-account", "test-user", "test-password")
+        calls = backend.fleet_calls
+        for _ in range(5):
+            self.assertFalse(bridge.snapshot()["loggedIn"])
+        self.assertEqual(backend.fleet_calls, calls)
+        now[0] += bridge_module._FLEET_REFRESH_INTERVAL + 1
+        self.assertTrue(bridge.snapshot()["loggedIn"])
+        self.assertEqual(backend.fleet_calls, calls + 1)
+
+    def test_logging_in_again_restores_it(self):
+        bridge, backend, _now = self._bridge()
+        backend.logout()
+        bridge.connect(DEVICE)
+        self.assertTrue(bridge.login("test-account", "test-user", "test-password")["ok"])
+        self.assertTrue(bridge.snapshot()["loggedIn"])
+
+
 class StartupLoginTests(unittest.TestCase):
     """default_account/default_user and startup_login(): the auto-login this
     task adds, so a GUI backed by ~/.catchfree.json (or CATCHFREE_ACCOUNT/
